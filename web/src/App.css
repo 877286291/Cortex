@@ -1,0 +1,108 @@
+/* ── Stitch 风格：轻量 markdown 渲染 ────────────────────────────── */
+
+.stitch-markdown {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  color: #334155;
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.stitch-markdown p {
+  margin: 0;
+  color: #334155;
+}
+
+.stitch-markdown strong {
+  color: #0f172a;
+  font-weight: 600;
+}
+
+.stitch-markdown .stitch-heading {
+  font-weight: 700;
+  color: #0f172a;
+  font-size: 12px;
+  letter-spacing: -0.01em;
+  margin-top: 2px;
+}
+
+.stitch-markdown ul {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  list-style: disc;
+  color: #334155;
+}
+
+.stitch-markdown li::marker {
+  color: #94a3b8;
+}
+
+.stitch-markdown .stitch-quote {
+  border-left: 2px solid #e2e8f0;
+  padding: 2px 0 2px 10px;
+  color: #64748b;
+}
+
+.stitch-markdown .stitch-code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: #1d4ed8;
+  background: rgba(255, 255, 255, 0.8);
+  border: 1px solid rgba(191, 219, 254, 0.6);
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+
+/* 表格（markdown 管道语法） */
+.stitch-markdown .stitch-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(90px, 1fr));
+  border-bottom: 1px solid #f1f5f9;
+}
+.stitch-markdown .stitch-row:first-of-type {
+  background: rgba(248, 250, 252, 0.9);
+  border-radius: 8px 8px 0 0;
+  border-top: 1px solid #e2e8f0;
+}
+.stitch-markdown .stitch-row:last-of-type {
+  border-bottom: 1px solid #e2e8f0;
+  border-radius: 0 0 8px 8px;
+}
+.stitch-markdown .stitch-row:not(:first-of-type) {
+  border-top: 1px solid #e2e8f0;
+}
+.stitch-markdown .stitch-cell {
+  padding: 8px 16px;
+  font-size: 11px;
+  color: #334155;
+  word-break: break-word;
+}
+.stitch-markdown .stitch-row:first-of-type .stitch-cell {
+  font-weight: 600;
+  color: #475569;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  font-size: 10px;
+}
+
+/* 代码块（VS Code 质感，与设计稿一致） */
+.stitch-pre {
+  margin: 0;
+  background: #0b1324;
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-size: 11px;
+  line-height: 1.6;
+  color: #e2e8f0;
+  font-family: var(--font-mono);
+  overflow-x: auto;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+.stitch-pre span[style*="pre-wrap"],
+.stitch-pre .whitespace-pre-wrap {
+  white-space: pre-wrap;
+}

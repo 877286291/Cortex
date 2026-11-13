@@ -1,0 +1,59 @@
+import { createTool } from '@mastra/core/tools';
+import { z } from 'zod';
+import type { Agent } from '@mastra/core/agent';
+
+/**
+ * Delegation helpers.
+ *
+ * A "tool" that forwards a task to another Mastra agent and returns its
+ * text answer. This is how the coordinator routes work to the planner and
+ * the analyst — a simple, explicit, inspectable delegation pattern that
+ * works over the same AG-UI stream as everything else.
+ */
+function makeDelegationTool(
+  id: string,
+  title: string,
+  description: string,
+  agent: Agent,
+) {
+  return createTool({
+    id,
+    title,
+    description,
+    inputSchema: z.object({
+      task: z
+        .string()
+        .min(1)
+        .describe('The specific, self-contained task to hand to this specialist'),
+    }),
+    outputSchema: z.object({
+      answer: z.string(),
+    }),
+    execute: async ({ task }) => {
+      const result = await agent.generate([{ role: 'user', content: task }]);
+      return { answer: result.text ?? '' };
+    },
+  });
+}
+
+/** Factory — takes the two specialist agents and returns the delegation tools. */
+export function makeDelegationTools(agents: {
+  planner: Agent;
+  analyst: Agent;
+}) {
+  const planTask = makeDelegationTool(
+    'planTask',
+    'Delegate to Planner',
+    'Hand a goal to the Planner specialist. It returns a tight, ordered plan of concrete steps. Use when the user asks for a plan, roadmap, or breakdown of how to do something.',
+    agents.planner,
+  );
+
+  const researchTask = makeDelegationTool(
+    'researchTask',
+    'Delegate to Analyst',
+    'Hand a focused question or computation to the Analyst specialist. It uses web-search and calculator tools to return a factual answer. Use for lookups, definitions, or math.',
+    agents.analyst,
+  );
+
+  return { planTask, researchTask };
+}
