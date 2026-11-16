@@ -3,6 +3,9 @@ import { registerCopilotKit } from '@ag-ui/mastra/copilotkit';
 import { coordinatorAgent } from '../agents/coordinator';
 import { plannerAgent } from '../agents/planner';
 import { analystAgent } from '../agents/analyst';
+import { workspaceRoutes } from '../workspace';
+import { setAuthContext } from '../auth/users';
+import { authRoutes } from '../auth/routes';
 
 /**
  * Cortex — a small multi-agent platform.
@@ -28,9 +31,16 @@ export const mastra = new Mastra({
     apiRoutes: [
       registerCopilotKit({
         path: '/copilotkit',
-        // Resource id used to scope per-conversation memory.
+        // Resource id used to scope per-conversation memory (per-user override
+        // happens in setContext via MASTRA_RESOURCE_ID_KEY).
         resourceId: 'cortex-demo-user',
+        // Resolve the acting user (session cookie → x-user-id → demo) and stamp
+        // id + name + per-user memory resource into the request context, so the
+        // exec tool and memory act on the right user.
+        setContext: setAuthContext,
       }),
+      ...authRoutes,
+      ...workspaceRoutes,
     ],
   },
 });

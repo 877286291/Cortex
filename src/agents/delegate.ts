@@ -1,6 +1,7 @@
 import { createTool } from '@mastra/core/tools';
 import { z } from 'zod';
 import type { Agent } from '@mastra/core/agent';
+import type { RequestContext } from '@mastra/core/request-context';
 
 /**
  * Delegation helpers.
@@ -9,6 +10,10 @@ import type { Agent } from '@mastra/core/agent';
  * text answer. This is how the coordinator routes work to the planner and
  * the analyst — a simple, explicit, inspectable delegation pattern that
  * works over the same AG-UI stream as everything else.
+ *
+ * The caller's `requestContext` (carrying the authenticated user id) is
+ * forwarded to the sub-agent so its tools can act on the right per-user
+ * workspace.
  */
 function makeDelegationTool(
   id: string,
@@ -29,8 +34,10 @@ function makeDelegationTool(
     outputSchema: z.object({
       answer: z.string(),
     }),
-    execute: async ({ task }) => {
-      const result = await agent.generate([{ role: 'user', content: task }]);
+    execute: async ({ task }, { requestContext }: { requestContext?: RequestContext }) => {
+      const result = await agent.generate([{ role: 'user', content: task }], {
+        ...(requestContext ? { requestContext } : {}),
+      });
       return { answer: result.text ?? '' };
     },
   });
@@ -51,7 +58,7 @@ export function makeDelegationTools(agents: {
   const researchTask = makeDelegationTool(
     'researchTask',
     'Delegate to Analyst',
-    'Hand a focused question or computation to the Analyst specialist. It uses web-search and calculator tools to return a factual answer. Use for lookups, definitions, or math.',
+    'Hand a focused question, computation, or shell command to the Analyst specialist. It uses web-search, calculator, and exec (run commands) tools to return a factual answer or command output. Use for lookups, definitions, math, or running/inspecting commands.',
     agents.analyst,
   );
 

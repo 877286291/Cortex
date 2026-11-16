@@ -1,6 +1,6 @@
 import { Agent } from '@mastra/core/agent';
 import { mainModel } from '../llm';
-import { webSearchTool, calculatorTool } from '../tools';
+import { webSearchTool, calculatorTool, execTool } from '../tools';
 
 /**
  * Analyst — the "hands" of the system.
@@ -20,6 +20,7 @@ export const analystAgent = new Agent({
     'Tools:',
     '- webSearch: look up definitions / background facts.',
     '- calculator: compute any arithmetic (prefer it over mental math).',
+    '- exec: run a shell command on the server and return its output (use for system inspection, file listing, versions, scripts, etc.).',
     '',
     'Guidelines:',
     '- Use tools before guessing when the task involves facts or numbers.',
@@ -29,5 +30,5 @@ export const analystAgent = new Agent({
   ].join('\n'),
   model: mainModel(),
   // Keys become the tool names shown in the UI, so use clean names.
-  tools: { webSearch: webSearchTool, calculator: calculatorTool },
+  tools: { webSearch: webSearchTool, calculator: calculatorTool, exec: execTool },
 });

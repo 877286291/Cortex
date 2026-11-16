@@ -25,6 +25,16 @@ export default defineConfig({
         target: 'http://localhost:4111',
         changeOrigin: true,
       },
+      // Auth + workspace routes are same-origin so the session cookie is
+      // carried automatically (no CORS, no token juggling in the frontend).
+      '/auth': {
+        target: 'http://localhost:4111',
+        changeOrigin: true,
+      },
+      '/workspace': {
+        target: 'http://localhost:4111',
+        changeOrigin: true,
+      },
     },
   },
 })

@@ -11,7 +11,6 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
-  Settings,
   Moon,
   Sun,
   LogOut,
@@ -19,12 +18,15 @@ import {
   Minimize2,
   X,
   FileText,
+  Loader2,
 } from 'lucide-react';
 import { CopilotKit, CopilotChat } from '@copilotkit/react-core/v2';
 import type { CopilotChatLabels } from '@copilotkit/react-core/v2';
 import { StitchMessageView, type StitchMessage } from '@/stitch-message-view';
 import { StitchInputArea } from '@/stitch-input-area';
 import { useDismiss } from '@/use-dismiss';
+import { useAuth } from '@/use-auth';
+import { AuthScreen } from '@/auth-screen';
 import './App.css';
 
 /**
@@ -40,7 +42,7 @@ import './App.css';
 const AGENTS = [
   {
     id: 'coordinatorAgent',
-    label: '协调者',
+    label: 'Cortex',
   },
 ] as const;
 
@@ -83,6 +85,8 @@ function SessionSidebar({
   onToggleCollapsed,
   theme,
   onToggleTheme,
+  user,
+  onLogout,
 }: {
   onNewChat: () => void;
   items: HistItem[];
@@ -92,6 +96,8 @@ function SessionSidebar({
   onToggleCollapsed: () => void;
   theme: 'light' | 'dark';
   onToggleTheme: () => void;
+  user: { id: string; name: string } | null;
+  onLogout: () => void;
 }) {
   const [notifOpen, setNotifOpen] = useState(false);
   const [acctOpen, setAcctOpen] = useState(false);
@@ -189,7 +195,7 @@ function SessionSidebar({
             </div>
           </div>
 
-          {/* 底部：Aurora 用户卡 + 消息中心 */}
+          {/* 底部：用户卡 + 消息中心 */}
           <div className="p-3 border-t border-[#f2f2f2] flex items-center gap-2 shrink-0">
             <div className="relative flex items-center gap-2.5 min-w-0 flex-1" ref={acctBox}>
               <button
@@ -198,33 +204,30 @@ function SessionSidebar({
                 title="账户设置"
               >
                 <div className="w-8 h-8 rounded-full bg-black text-white flex items-center justify-center text-xs font-medium shrink-0">
-                  侯
+                  {user?.name?.slice(0, 1) || '?'}
                 </div>
                 <div className="min-w-0">
-                  <p className="text-sm font-medium text-black/90 truncate">houyj-dn-sy</p>
-                  <p className="text-xs text-black/40 truncate">Aurora</p>
+                  <p className="text-sm font-medium text-black/90 truncate">{user?.id ?? '未登录'}</p>
+                  <p className="text-xs text-black/40 truncate">{user?.name ?? 'Aurora'}</p>
                 </div>
               </button>
               {acctOpen && (
                 <div className="absolute bottom-12 left-0 w-60 rounded-xl border border-[#e6e6e6] bg-white shadow-[0_8px_24px_-8px_rgba(0,0,0,0.12)] p-1.5 z-30">
+                  <div className="px-2.5 py-2">
+                    <p className="text-[10px] text-black/30 font-mono">已登录</p>
+                    <p className="text-sm font-medium text-black/90 truncate">{user?.name}</p>
+                    <p className="text-xs text-black/40 truncate">{user?.id}</p>
+                  </div>
+                  <div className="h-px bg-[#f2f2f2] my-1" />
                   <button
                     type="button"
                     onClick={() => {
-                      navigator.clipboard?.writeText('houyj-dn-sy').catch(() => {});
+                      navigator.clipboard?.writeText(user?.id ?? '').catch(() => {});
                       setAcctOpen(false);
                     }}
                     className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-[#f7f7f7] text-sm text-black/90 transition-colors"
                   >
                     <Copy className="w-4 h-4 text-black/50" /> 复制用户 ID
-                  </button>
-                  <div className="h-px bg-[#f2f2f2] my-1" />
-                  <button
-                    type="button"
-                    onClick={() => setAcctOpen(false)}
-                    className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-[#f7f7f7] text-sm text-black/90 transition-colors"
-                  >
-                    <Settings className="w-4 h-4 text-black/50" /> 设置
-                    <span className="ml-auto text-[10px] text-black/30 font-mono">TODO(backend)</span>
                   </button>
                   <button
                     type="button"
@@ -236,11 +239,13 @@ function SessionSidebar({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setAcctOpen(false)}
+                    onClick={() => {
+                      setAcctOpen(false);
+                      onLogout();
+                    }}
                     className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-[#f7f7f7] text-sm text-black/90 transition-colors"
                   >
                     <LogOut className="w-4 h-4 text-black/50" /> 退出登录
-                    <span className="ml-auto text-[10px] text-black/30 font-mono">TODO(backend)</span>
                   </button>
                 </div>
               )}
@@ -481,8 +486,8 @@ function StitchChat({
   );
 }
 
-/* ── 主组件 ──────────────────────────────────────────────────────── */
-export default function App() {
+/* ── 主组件（已登录后的工作台） ──────────────────────────────────── */
+function AuthedApp({ user, onLogout }: { user: { id: string; name: string }; onLogout: () => void }) {
   const agentId: AgentId = 'coordinatorAgent';
   const [sessionKey, setSessionKey] = useState(0);
   const [history, setHistory] = useState<Record<string, HistItem[]>>({});
@@ -536,7 +541,7 @@ export default function App() {
   );
 
   return (
-    <CopilotKit key={sessionKey} runtimeUrl="/copilotkit" agent={agentId}>
+    <CopilotKit key={`${user.id}:${sessionKey}`} runtimeUrl="/copilotkit" agent={agentId}>
       <div className="h-full flex flex-col overflow-hidden text-black bg-white select-none">
         {/* 主体两栏（无全局顶栏 / 底部状态条，对照 WorkBuddy） */}
         <div className="flex-1 flex overflow-hidden min-h-0">
@@ -554,6 +559,8 @@ export default function App() {
             onToggleCollapsed={() => setCollapsed((v) => !v)}
             theme={theme}
             onToggleTheme={toggleTheme}
+            user={user}
+            onLogout={onLogout}
           />
           <StitchChat
             agentId={agentId}
@@ -565,4 +572,30 @@ export default function App() {
       </div>
     </CopilotKit>
   );
+}
+
+/* ── 入口：登录闸门 ─────────────────────────────────────────────── */
+export default function App() {
+  const { user, loading, logout } = useAuth();
+
+  if (loading) {
+    return (
+      <div className="h-full w-full flex items-center justify-center bg-white">
+        <div className="flex items-center gap-2.5 text-black/50">
+          <Loader2 className="w-5 h-5 animate-spin" />
+          <span className="text-[14px]">加载工作空间…</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <div className="h-full w-full bg-white">
+        <AuthScreen />
+      </div>
+    );
+  }
+
+  return <AuthedApp user={user} onLogout={() => void logout()} />;
 }
