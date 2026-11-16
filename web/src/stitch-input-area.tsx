@@ -1,16 +1,35 @@
-import { memo, useEffect, useRef } from 'react';
-import { Paperclip, Zap, ArrowRight, Square } from 'lucide-react';
+import { memo, useEffect, useRef, useState } from 'react';
+import { ArrowUp, Square, Plus, ChevronDown, Paperclip, FileText, Users, Wand2 } from 'lucide-react';
 import type { CopilotChatInputProps } from '@copilotkit/react-core/v2';
+import { useDismiss } from '@/use-dismiss';
 
 export interface InputReporter {
   reportUser: (text: string) => void;
 }
 
-/**
- * Stitch 设计的输入区：扁平内嵌于视口底部。
- * 接收 CopilotChat 的 input slot props（value / onChange / onSubmitMessage / isRunning），
- * 保留真实发送/停止能力。
+/*
+ * 模型列表（视觉对齐 WorkBuddy：名称 + 倍率）。
+ * TODO(backend): 当前为展示占位，选中仅更新按钮文案；
+ * 真实模型切换需要把所选 model 传给 /copilotkit runtime（Mastra 侧按 model 路由到 192.168.0.6:8000 的不同 model）。
  */
+const MODELS: { id: string; name: string; rate: string }[] = [
+  { id: 'quick', name: '快速', rate: '0.21x' },
+  { id: 'balanced', name: '均衡', rate: '0.65x' },
+  { id: 'ultimate', name: '极致', rate: '1.20x' },
+  { id: 'qwen', name: 'qwen3.8-27b', rate: '1.00x' },
+];
+
+/*
+ * 「+ 更多操作」菜单项（视觉对齐 WorkBuddy 添加上下文菜单）。
+ * TODO(backend): 文件/图片上传、@ 提及 agent、/ 技能指令 均待后端能力接入，当前为占位。
+ */
+const CONTEXT_ITEMS: { icon: React.ReactNode; label: string; hint: string }[] = [
+  { icon: <Paperclip className="w-4 h-4" />, label: '添加文件', hint: 'TODO(backend)' },
+  { icon: <FileText className="w-4 h-4" />, label: '插入图片', hint: 'TODO(backend)' },
+  { icon: <Users className="w-4 h-4" />, label: '提及智能体', hint: 'TODO(backend)' },
+  { icon: <Wand2 className="w-4 h-4" />, label: '调用技能', hint: 'TODO(backend)' },
+];
+
 export const StitchInputArea = memo(function StitchInputArea({
   value,
   onChange,
@@ -19,8 +38,18 @@ export const StitchInputArea = memo(function StitchInputArea({
   isRunning,
   reporter,
   className,
-}: CopilotChatInputProps & { reporter?: InputReporter }) {
+  frameClassName,
+}: CopilotChatInputProps & {
+  reporter?: InputReporter;
+  /** 外层宽度框架：欢迎屏默认满宽；会话页传 'max-w-[867px] mx-auto' 与消息列同轴居中 */
+  frameClassName?: string;
+}) {
   const taRef = useRef<HTMLTextAreaElement>(null);
+  const [modelOpen, setModelOpen] = useState(false);
+  const [ctxOpen, setCtxOpen] = useState(false);
+  const [model, setModel] = useState(MODELS[0]);
+  const modelBox = useDismiss(modelOpen, () => setModelOpen(false));
+  const ctxBox = useDismiss(ctxOpen, () => setCtxOpen(false));
 
   // 提交时把用户消息上报给左栏"最近会话"
   const submit = () => {
@@ -46,52 +75,113 @@ export const StitchInputArea = memo(function StitchInputArea({
   }, [value]);
 
   return (
-    <div className={`p-4 bg-white/90 backdrop-blur-md border-t border-slate-200/60 shrink-0 ${className ?? ''}`}>
-      <div className="max-w-3xl mx-auto">
-        <div className="relative bg-slate-50/70 hover:bg-slate-50 focus-within:bg-white border border-slate-200 focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-500/15 rounded-2xl p-3 shadow-xs hover:shadow-sm transition-all">
+    <div className={`pointer-events-none ${className ?? ''}`}>
+      <div className={`pointer-events-auto ${frameClassName ?? 'w-full'}`}>
+        <div className="bg-white border border-[#e6e6e6] rounded-[24px] shadow-[0_16px_32px_-8px_rgba(0,0,0,0.03),0_2px_4px_-4px_rgba(0,0,0,0.06)] focus-within:border-[#d9d9d9] focus-within:shadow-[0_16px_40px_-8px_rgba(0,0,0,0.06),0_2px_4px_-4px_rgba(0,0,0,0.08)] transition-all">
           <textarea
             ref={taRef}
             rows={2}
             value={value}
             onChange={(e) => onChange?.(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder="向智能体提问，或让它执行查询 / 分析 / 计算…"
-            className="w-full bg-transparent border-0 p-1 text-xs text-slate-800 placeholder-slate-400 focus:ring-0 focus:outline-none resize-none leading-relaxed"
+            placeholder="今天帮你做些什么？@ 添加上下文，/调用技能与指令"
+            className="w-full bg-transparent border-0 px-4 pt-4 pb-2 text-[15px] text-black/90 placeholder-black/40 focus:ring-0 focus:outline-none resize-none leading-relaxed"
           />
-          <div className="flex items-center justify-between pt-2 mt-1 border-t border-slate-200/60">
-            <div className="flex items-center gap-1.5">
-              <button type="button" className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 rounded-lg transition-colors" title="上传附件或参考文档">
-                <Paperclip className="w-4 h-4" />
+          {/* 底部工具行：左「更多操作」· 右「模型 + 发送」 */}
+          <div className="flex items-center px-3 pb-3 pt-1">
+            {/* 更多操作（+ 添加上下文菜单） */}
+            <div className="relative" ref={ctxBox}>
+              <button
+                type="button"
+                onClick={() => {
+                  setCtxOpen((v) => !v);
+                  setModelOpen(false);
+                }}
+                className={`h-8 w-8 rounded-full flex items-center justify-center transition-colors ${
+                  ctxOpen ? 'bg-[#f2f2f2] text-black' : 'text-black/60 hover:bg-[#f2f2f2]'
+                }`}
+                title="添加上下文"
+              >
+                <Plus className="w-[18px] h-[18px]" />
               </button>
-              <button type="button" className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 rounded-lg transition-colors" title="快捷指令">
-                <Zap className="w-4 h-4" />
-              </button>
-              <div className="h-3 w-px bg-slate-200 mx-0.5" />
-              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-white border border-slate-200/80 text-[10px] text-slate-600 font-medium shadow-2xs">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                <span>qwen3.8-27b · 局域网</span>
-              </span>
+              {ctxOpen && (
+                <div className="absolute bottom-10 left-0 w-56 rounded-xl border border-[#e6e6e6] bg-white shadow-[0_8px_24px_-8px_rgba(0,0,0,0.12)] p-1.5 z-30">
+                  <p className="px-2.5 py-1.5 text-xs text-black/40">添加上下文</p>
+                  {CONTEXT_ITEMS.map((it) => (
+                    <button
+                      key={it.label}
+                      type="button"
+                      onClick={() => setCtxOpen(false)}
+                      className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-[#f7f7f7] text-sm text-black/90 transition-colors"
+                    >
+                      <span className="text-black/50">{it.icon}</span>
+                      <span>{it.label}</span>
+                      <span className="ml-auto text-[10px] text-black/30 font-mono">{it.hint}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
-            <div className="flex items-center gap-2.5">
-              <span className="text-[11px] text-slate-400 hidden sm:inline-block">Enter 发送 · Shift + Enter 换行</span>
+
+            <div className="ml-auto flex items-center gap-2">
+              {/* 模型选择器（下拉，对齐 WorkBuddy：名称 + 倍率） */}
+              <div className="relative" ref={modelBox}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setModelOpen((v) => !v);
+                    setCtxOpen(false);
+                  }}
+                  className="h-8 px-2.5 rounded-full text-sm text-black/90 flex items-center gap-1 hover:bg-[#f2f2f2] transition-colors"
+                  title="选择模型"
+                >
+                  <span>{model.name}</span>
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 text-black/40 transition-transform ${modelOpen ? 'rotate-180' : ''}`}
+                  />
+                </button>
+                {modelOpen && (
+                  <div className="absolute bottom-10 right-0 w-60 max-h-80 overflow-y-auto rounded-xl border border-[#e6e6e6] bg-white shadow-[0_8px_24px_-8px_rgba(0,0,0,0.12)] p-1.5 z-30">
+                    <p className="px-2.5 py-1.5 text-xs text-black/40">选择模型</p>
+                    {MODELS.map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => {
+                          setModel(m);
+                          setModelOpen(false);
+                          // TODO(backend): 将 m.id 传给 runtime 切换真实模型
+                        }}
+                        className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-sm transition-colors ${
+                          m.id === model.id ? 'bg-[#f2f2f2] text-black font-medium' : 'text-black/90 hover:bg-[#f7f7f7]'
+                        }`}
+                      >
+                        <span className="truncate">{m.name}</span>
+                        <span className="ml-auto font-mono text-[11px] text-black/40 shrink-0">{m.rate}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
               {isRunning ? (
                 <button
                   type="button"
                   onClick={() => onStop?.()}
-                  className="h-8 w-8 rounded-xl bg-slate-700 hover:bg-slate-800 text-white flex items-center justify-center shadow-sm transition-all active:scale-95"
+                  className="h-8 w-8 rounded-full bg-black text-white flex items-center justify-center transition-transform active:scale-95"
                   title="停止生成"
                 >
-                  <Square className="w-3.5 h-3.5 fill-current" />
+                  <Square className="w-3 h-3 fill-current" />
                 </button>
               ) : (
                 <button
                   type="button"
                   onClick={submit}
                   disabled={!value?.trim()}
-                  className="h-8 w-8 rounded-xl bg-gradient-to-r from-blue-600 to-blue-700 hover:from-blue-500 hover:to-blue-600 disabled:opacity-40 disabled:hover:from-blue-600 disabled:hover:to-blue-700 text-white flex items-center justify-center shadow-sm shadow-blue-500/25 transition-all active:scale-95 ring-1 ring-blue-500/30"
+                  className="h-8 w-8 rounded-full bg-black text-white flex items-center justify-center transition-all active:scale-95 disabled:bg-black/20 disabled:cursor-default"
                   title="发送消息"
                 >
-                  <ArrowRight className="w-4 h-4 stroke-[2.5]" />
+                  <ArrowUp className="w-4 h-4 stroke-[2.5]" />
                 </button>
               )}
             </div>

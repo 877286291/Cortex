@@ -1,44 +1,50 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useState, useEffect, type ReactNode } from 'react';
 import {
   Zap,
-  Search,
   Plus,
-  FileText,
-  Terminal,
-  Database,
-  Settings,
-  Share2,
-  Download,
-  Folder,
-  Moon,
+  Search,
+  PanelLeftClose,
+  PanelLeft,
+  PanelRightOpen,
+  PanelRightClose,
+  Bell,
   ChevronDown,
-  ChevronRight,
+  ChevronUp,
+  Copy,
+  Settings,
+  Moon,
+  Sun,
+  LogOut,
+  Maximize2,
+  Minimize2,
   X,
-  Box,
-  Wrench,
+  FileText,
 } from 'lucide-react';
-import { CopilotKit, CopilotChat, useConfigureSuggestions } from '@copilotkit/react-core/v2';
+import { CopilotKit, CopilotChat } from '@copilotkit/react-core/v2';
 import type { CopilotChatLabels } from '@copilotkit/react-core/v2';
-import { StitchMessageView } from '@/stitch-message-view';
+import { StitchMessageView, type StitchMessage } from '@/stitch-message-view';
 import { StitchInputArea } from '@/stitch-input-area';
+import { useDismiss } from '@/use-dismiss';
 import './App.css';
 
 /**
- * 严格按照 Stitch "Design Optimization Project" 实现（企业级智能体工作台 · 极简流式版），
- * 技术栈：shadcn/ui + Tailwind v4（开源、源码可复制）。
- * 聊天区通过 CopilotKit v2 slots 注入 Stitch 风格的消息流 / 输入框 / 建议，保留真实对话能力。
+ * Cortex 智能体工作台 · WorkBuddy 风格（1:1 结构 + 纯中性黑白，实测对齐）。
+ *
+ * 关键结构（对照 www.workbuddy.cn/app 实测）：
+ *  - 没有全局顶栏 / 底部状态条；主区从顶部铺满。
+ *  - 侧栏 280px：品牌+图标 / 导航 tab（新建任务·专家·资料库·更多）/ 最近 / Aurora 用户卡。
+ *  - 欢迎屏：标题(居中) → 功能入口 chips(左对齐换行) → composer(960) → 建议(纵向左对齐)。
+ *  - 会话页：轻量顶栏（标题在左 + 右侧图标），消息区走 CopilotKit v2 默认 ScrollView 自动钉底。
+ *  - 配色：边 #e6e6e6，填充 #f2f2f2/#f7f7f7/#ebebeb，文字 black/90·70·50·40，唯一彩色 = 红点 #f64041。
  */
 const AGENTS = [
   {
     id: 'coordinatorAgent',
     label: '协调者',
-    emoji: '🧭',
   },
 ] as const;
 
 type AgentId = (typeof AGENTS)[number]['id'];
-
-const MODEL_ID = 'qwen3.8-27b';
 
 const ZH_LABELS: Partial<CopilotChatLabels> = {
   welcomeMessageText: '你好，今天想聊点什么？',
@@ -46,107 +52,230 @@ const ZH_LABELS: Partial<CopilotChatLabels> = {
   chatScrollToBottomLabel: '滚动到底部',
 };
 
-/** 呼吸状态点 */
-function LiveDot({ className = 'bg-emerald-500', ping = 'bg-emerald-400' }: { className?: string; ping?: string }) {
-  return (
-    <span className="relative flex h-2 w-2">
-      <span className={`animate-ping absolute inline-flex h-full w-full rounded-full ${ping} opacity-75`} />
-      <span className={`relative inline-flex rounded-full h-2 w-2 ${className}`} />
-    </span>
-  );
-}
-
-/* ── 左栏：会话历史（今天/昨天 分组 + 时间戳） ───────────────────── */
+/* ── 侧栏 ───────────────────────────────────────────────────────── */
 interface HistItem {
   title: string;
   agent: string;
   turns: number;
   time: string;
 }
-const INITIAL_HISTORY: Record<string, HistItem[]> = {
-  coordinatorAgent: [
-    { title: '查询 SKU A-1024 警戒库存', agent: '协调者', turns: 3, time: '14:32' },
-    { title: '生成 11 月库存周报', agent: '协调者', turns: 5, time: '11:08' },
-    { title: '调整安全阈值到 120', agent: '协调者', turns: 2, time: '09:45' },
-  ],
-};
+
+const NAV: { label: string; icon?: ReactNode; action?: boolean; hint?: string }[] = [
+  { label: '新建对话', icon: <Plus className="w-4 h-4" />, action: true },
+  { label: '专家·技能·连接器', hint: 'TODO(backend)' },
+  { label: '资料库', hint: 'TODO(backend)' },
+  { label: '更多', hint: 'TODO(backend)' },
+];
+
+/* 消息中心占位通知（TODO(backend)：接真实通知） */
+const NOTIFS = [
+  { id: 'n1', title: '积分到账 +500', time: '2 小时前', read: false },
+  { id: 'n2', title: '模型更新：qwen3.8-27b 上线', time: '昨天', read: false },
+  { id: 'n3', title: '欢迎使用 Cortex 多智能体平台', time: '3 天前', read: true },
+];
 
 function SessionSidebar({
   onNewChat,
   items,
+  activeIndex = 0,
+  onSelect,
+  collapsed,
+  onToggleCollapsed,
+  theme,
+  onToggleTheme,
 }: {
   onNewChat: () => void;
   items: HistItem[];
+  activeIndex?: number;
+  onSelect?: (i: number) => void;
+  collapsed: boolean;
+  onToggleCollapsed: () => void;
+  theme: 'light' | 'dark';
+  onToggleTheme: () => void;
 }) {
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [acctOpen, setAcctOpen] = useState(false);
+  const notifBox = useDismiss(notifOpen, () => setNotifOpen(false));
+  const acctBox = useDismiss(acctOpen, () => setAcctOpen(false));
+
+  const iconBtn =
+    'h-8 w-8 rounded-lg hover:bg-[#f2f2f2] flex items-center justify-center text-black/60 transition-colors';
+
   return (
-    <aside className="w-60 bg-slate-50/40 border-r border-slate-200/70 flex flex-col shrink-0">
-        {/* 新建会话 */}
-        <div className="p-3 border-b border-slate-200/60">
-          <button
-            onClick={onNewChat}
-            className="w-full h-10 bg-gradient-to-r from-blue-600 to-blue-700 hover:from-blue-500 hover:to-blue-600 text-white rounded-xl flex items-center justify-between px-3.5 font-medium text-xs transition-all shadow-sm shadow-blue-600/20 active:scale-[0.98] group ring-1 ring-blue-500/30"
-          >
-            <div className="flex items-center gap-2">
-              <Plus className="w-4 h-4 stroke-[2.5] text-white transition-transform group-hover:rotate-90 duration-300" />
-              <span className="font-medium tracking-tight">新建对话</span>
+    <aside
+      className={`bg-white border-r border-[#e6e6e6] flex flex-col shrink-0 transition-[width] duration-200 ${
+        collapsed ? 'w-14' : 'w-[280px]'
+      }`}
+    >
+      {/* 顶行：品牌 + 图标 */}
+      <div className={`h-[52px] flex items-center gap-2 shrink-0 ${collapsed ? 'px-2 justify-center' : 'px-3'}`}>
+        {collapsed ? (
+          <div className="h-6 w-6 rounded-md bg-black flex items-center justify-center shrink-0" title="Cortex">
+            <Zap className="w-3.5 h-3.5 text-white" fill="white" />
+          </div>
+        ) : (
+          <>
+            <div className="flex items-center gap-2 min-w-0">
+              <div className="h-6 w-6 rounded-md bg-black flex items-center justify-center shrink-0">
+                <Zap className="w-3.5 h-3.5 text-white" fill="white" />
+              </div>
+              <span className="text-sm font-semibold text-black tracking-tight truncate">Cortex</span>
             </div>
-            <kbd className="text-[10px] bg-blue-700/60 group-hover:bg-blue-700 px-1.5 py-0.5 rounded text-blue-100 font-mono border border-blue-400/20">⌘N</kbd>
+            <div className="ml-auto flex items-center gap-0.5">
+              <button className={iconBtn} title="搜索（TODO(backend)）">
+                <Search className="w-[18px] h-[18px]" />
+              </button>
+              <button className={iconBtn} onClick={onToggleCollapsed} title="收起侧边栏">
+                <PanelLeftClose className="w-[18px] h-[18px]" />
+              </button>
+            </div>
+          </>
+        )}
+      </div>
+
+      {/* 收起态：仅导航图标 */}
+      {collapsed ? (
+        <div className="px-2 py-2 space-y-1">
+          <button className={`${iconBtn} mx-auto`} onClick={onNewChat} title="新建对话">
+            <Plus className="w-[18px] h-[18px]" />
+          </button>
+          <div className="h-px bg-[#f2f2f2] my-1" />
+          <button className={`${iconBtn} mx-auto`} onClick={onToggleCollapsed} title="展开侧边栏">
+            <PanelLeft className="w-[18px] h-[18px]" />
           </button>
         </div>
+      ) : (
+        <>
+          {/* 导航 tab */}
+          <div className="px-3 pb-2 space-y-0.5 shrink-0">
+            {NAV.map((n, i) => (
+              <button
+                key={n.label}
+                onClick={n.action ? onNewChat : undefined}
+                className={`w-full h-8 rounded-lg flex items-center gap-2 px-3 text-sm transition-colors ${
+                  i === 0 ? 'bg-[#f2f2f2] text-black font-medium' : 'text-black/70 hover:bg-[#f7f7f7]'
+                }`}
+                title={n.hint}
+              >
+                {n.icon}
+                <span className="truncate">{n.label}</span>
+                {n.hint && <span className="ml-auto text-[10px] text-black/30 font-mono">TODO</span>}
+              </button>
+            ))}
+          </div>
 
-        {/* 会话历史 */}
-        <div className="flex-1 overflow-y-auto px-2 py-3 space-y-4 text-xs">
-          <div>
-            <div className="px-3 py-1 text-[10px] font-bold text-slate-400 tracking-wider uppercase">今天</div>
-            <div className="space-y-1 mt-1">
+          {/* 最近会话（可点切换） */}
+          <div className="flex-1 overflow-y-auto px-3 py-2">
+            <div className="px-2 py-1 text-xs font-medium text-black/40">最近</div>
+            <div className="space-y-0.5 mt-0.5">
               {items.map((it, i) => (
-                <div
+                <button
                   key={`${it.title}-${i}`}
-                  className={`group relative flex items-center justify-between px-3 py-2 rounded-xl cursor-pointer transition-all ${
-                    i === 0
-                      ? 'border border-blue-200/70 bg-white text-slate-900 shadow-sm shadow-blue-500/5'
-                      : 'hover:bg-white hover:border-slate-200/70 border border-transparent text-slate-700 hover:shadow-2xs'
+                  onClick={() => onSelect?.(i)}
+                  className={`group relative w-full flex items-center gap-1.5 px-3 py-2 rounded-lg transition-all text-left ${
+                    i === activeIndex ? 'bg-[#f2f2f2]' : 'hover:bg-[#f7f7f7]'
                   }`}
                 >
-                  {i === 0 && <div className="absolute left-0 top-2 bottom-2 w-1 bg-blue-600 rounded-r-full" />}
-                  <div className="flex items-start gap-2.5 truncate pl-1">
-                    <span className={`w-1.5 h-1.5 rounded-full mt-1.5 shrink-0 transition-colors ${i === 0 ? 'bg-blue-600 animate-pulse' : 'bg-slate-300 group-hover:bg-slate-400'}`} />
-                    <div className="truncate">
-                      <p className={`truncate text-xs ${i === 0 ? 'font-semibold text-slate-900' : 'font-normal text-slate-800 group-hover:text-slate-950'}`}>{it.title}</p>
-                      <p className={`text-[11px] mt-0.5 ${i === 0 ? 'text-blue-600/80 font-medium' : 'text-slate-400'}`}>
-                        {it.agent} · {it.turns} 轮{it.turns === 1 ? '交互' : ''}
-                      </p>
-                    </div>
-                  </div>
-                  <span className={`font-mono text-[10px] shrink-0 self-start mt-0.5 ${i === 0 ? 'text-blue-600 font-medium' : 'text-slate-400'}`}>{it.time}</span>
-                </div>
+                  {i === activeIndex && <span className="w-1.5 h-1.5 rounded-full bg-[#f64041] shrink-0" />}
+                  <p className={`truncate text-sm leading-tight ${i === activeIndex ? 'text-black font-medium' : 'text-black/70'}`}>
+                    {it.title}
+                  </p>
+                  <span className="ml-auto font-mono text-[11px] text-black/30 shrink-0">{it.time}</span>
+                </button>
               ))}
               {items.length === 0 && (
-                <div className="px-3 py-2 text-[11px] text-slate-400">暂无会话，开始新的对话吧</div>
+                <div className="px-2 py-2 text-sm text-black/40">暂无会话，开始新的对话吧</div>
               )}
             </div>
           </div>
-        </div>
 
-        {/* 底部：企业账号 */}
-        <div className="p-3 border-t border-slate-200/70 bg-white/70 flex items-center justify-between">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-blue-100 to-indigo-100 text-blue-700 font-bold text-xs flex items-center justify-center shrink-0 border border-blue-200/60 shadow-2xs">
-              侯
+          {/* 底部：Aurora 用户卡 + 消息中心 */}
+          <div className="p-3 border-t border-[#f2f2f2] flex items-center gap-2 shrink-0">
+            <div className="relative flex items-center gap-2.5 min-w-0 flex-1" ref={acctBox}>
+              <button
+                onClick={() => setAcctOpen((v) => !v)}
+                className="flex items-center gap-2.5 min-w-0 flex-1 text-left hover:opacity-90 transition-opacity"
+                title="账户设置"
+              >
+                <div className="w-8 h-8 rounded-full bg-black text-white flex items-center justify-center text-xs font-medium shrink-0">
+                  侯
+                </div>
+                <div className="min-w-0">
+                  <p className="text-sm font-medium text-black/90 truncate">houyj-dn-sy</p>
+                  <p className="text-xs text-black/40 truncate">Aurora</p>
+                </div>
+              </button>
+              {acctOpen && (
+                <div className="absolute bottom-12 left-0 w-60 rounded-xl border border-[#e6e6e6] bg-white shadow-[0_8px_24px_-8px_rgba(0,0,0,0.12)] p-1.5 z-30">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText('houyj-dn-sy').catch(() => {});
+                      setAcctOpen(false);
+                    }}
+                    className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-[#f7f7f7] text-sm text-black/90 transition-colors"
+                  >
+                    <Copy className="w-4 h-4 text-black/50" /> 复制用户 ID
+                  </button>
+                  <div className="h-px bg-[#f2f2f2] my-1" />
+                  <button
+                    type="button"
+                    onClick={() => setAcctOpen(false)}
+                    className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-[#f7f7f7] text-sm text-black/90 transition-colors"
+                  >
+                    <Settings className="w-4 h-4 text-black/50" /> 设置
+                    <span className="ml-auto text-[10px] text-black/30 font-mono">TODO(backend)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onToggleTheme}
+                    className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-[#f7f7f7] text-sm text-black/90 transition-colors"
+                  >
+                    {theme === 'light' ? <Moon className="w-4 h-4 text-black/50" /> : <Sun className="w-4 h-4 text-black/50" />}
+                    {theme === 'light' ? '深色模式' : '浅色模式'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAcctOpen(false)}
+                    className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-[#f7f7f7] text-sm text-black/90 transition-colors"
+                  >
+                    <LogOut className="w-4 h-4 text-black/50" /> 退出登录
+                    <span className="ml-auto text-[10px] text-black/30 font-mono">TODO(backend)</span>
+                  </button>
+                </div>
+              )}
             </div>
-            <div className="truncate">
-              <p className="text-xs font-semibold text-slate-800 truncate leading-tight">houyj-dn-sy</p>
-              <p className="text-[10px] text-emerald-600 font-medium mt-0.5 flex items-center gap-1.5">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 inline-block ring-2 ring-emerald-100" />
-                企业版 · 已连接
-              </p>
+            <div className="relative" ref={notifBox}>
+              <button className={iconBtn} onClick={() => setNotifOpen((v) => !v)} title="消息中心">
+                <Bell className="w-[18px] h-[18px]" />
+              </button>
+              {notifOpen && (
+                <div className="absolute bottom-10 right-0 w-80 rounded-xl border border-[#e6e6e6] bg-white shadow-[0_8px_24px_-8px_rgba(0,0,0,0.12)] z-30">
+                  <div className="px-3.5 py-2.5 border-b border-[#f2f2f2] flex items-center justify-between">
+                    <span className="text-sm font-semibold text-black">消息中心</span>
+                    <span className="text-[10px] text-black/30 font-mono">TODO(backend)</span>
+                  </div>
+                  <div className="max-h-72 overflow-y-auto p-1.5">
+                    {NOTIFS.map((n) => (
+                      <div
+                        key={n.id}
+                        className={`flex items-start gap-2.5 px-2.5 py-2 rounded-lg ${n.read ? '' : 'bg-[#f7f7f7]'}`}
+                      >
+                        <span className={`mt-1.5 w-1.5 h-1.5 rounded-full shrink-0 ${n.read ? 'bg-black/20' : 'bg-[#f64041]'}`} />
+                        <div className="min-w-0">
+                          <p className="text-sm text-black/90 leading-snug">{n.title}</p>
+                          <p className="text-xs text-black/40 mt-0.5">{n.time}</p>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
-          <button className="text-slate-400 hover:text-slate-700 p-1.5 rounded-lg hover:bg-slate-100 transition-colors border border-transparent hover:border-slate-200/60" title="设置与选项">
-            <Settings className="w-4 h-4" />
-          </button>
-        </div>
-      </aside>
+        </>
+      )}
+    </aside>
   );
 }
 
@@ -155,276 +284,200 @@ function nowStr() {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
-/* ── 中央聊天区：用 slots 注入 Stitch 样式 ───────────────────────── */
-function StitchChat({
-  agentId,
-  reportUser,
+/* ── 会话页轻量顶栏（对照 WorkBuddy workbuddy-topbar-options） ── */
+function ConversationTopBar({
+  title,
+  searchOpen,
+  searchQuery,
+  searchCount,
+  onToggleSearch,
+  onSearchQuery,
+  panelOpen,
+  onTogglePanel,
+  fullscreen,
+  onToggleFullscreen,
 }: {
-  agentId: AgentId;
-  reportUser: (text: string) => void;
+  title: string;
+  searchOpen: boolean;
+  searchQuery: string;
+  searchCount: number;
+  onToggleSearch: () => void;
+  onSearchQuery: (q: string) => void;
+  panelOpen: boolean;
+  onTogglePanel: () => void;
+  fullscreen: boolean;
+  onToggleFullscreen: () => void;
 }) {
-  const active = AGENTS.find((a) => a.id === agentId)!;
-
-  const suggestions = useMemo(
-    () => [
-      { title: '帮我调研一下本地大模型推理方案', message: '帮我调研一下本地大模型推理方案，对比主流框架并给出选型建议。' },
-      { title: '算一下 17*23 等于多少', message: '算一下 17*23 等于多少？' },
-    ],
-    [agentId],
-  );
-
-  // v2 的建议走 hook 配置（按 agentId 切换，常驻显示）
-  useConfigureSuggestions(
-    {
-      suggestions: suggestions.map((s) => ({ ...s, isLoading: false })),
-      available: 'always',
-    },
-    [agentId],
-  );
-
-  // 输入区：把真实 slot props 与"上报会话"能力合成
-  const inputSlot = useCallback(
-    (props: Record<string, unknown>) => (
-      <StitchInputArea {...(props as object)} reporter={{ reportUser }} />
-    ),
-    [reportUser],
-  );
-
+  const btn =
+    'h-8 w-8 rounded-lg hover:bg-[#f2f2f2] flex items-center justify-center text-black/60 hover:text-black/90 transition-colors';
+  const icon = 'w-[18px] h-[18px]';
   return (
-    <main className="flex-1 bg-white flex flex-col overflow-hidden min-w-0">
-      {/* 对话顶栏元数据条 */}
-      <div className="h-12 px-6 border-b border-slate-200/70 flex items-center justify-between shrink-0 bg-white">
-        <div className="flex items-center gap-3">
-          <div className="w-6 h-6 rounded bg-blue-50 text-blue-600 flex items-center justify-center shrink-0">
-            <Box className="w-3.5 h-3.5" />
-          </div>
-          <div className="flex items-center gap-2">
-            <h2 className="text-xs font-semibold text-slate-900">{active.label}</h2>
-            <span className="inline-flex items-center gap-1 text-[10px] text-emerald-600 font-medium">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-              在线
-            </span>
-            <span className="text-slate-300">·</span>
-            <span className="text-[11px] text-slate-400 font-mono">{MODEL_ID}</span>
-          </div>
-        </div>
-        <div className="flex items-center gap-2">
-          <span className="text-xs text-slate-500 flex items-center gap-1.5 py-1 px-2 rounded hover:bg-slate-50">
-            <Wrench className="w-3.5 h-3.5 text-slate-400" />
-            <span>3 工具已挂载</span>
-          </span>
-          <div className="h-3 w-px bg-slate-200" />
-          <button className="p-1.5 rounded text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors" title="分享">
-            <Share2 className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      </div>
-
-      {/* 消息流 + 建议 + 输入区（CopilotKit slots） */}
-      <div className="flex-1 flex flex-col min-h-0">
-        <CopilotChat
-          agentId={agentId}
-          labels={ZH_LABELS}
-          messageView={StitchMessageView as any}
-          input={inputSlot as any}
-          welcomeScreen={false}
-          suggestionView={((props: {
-            suggestions: { title: string; message: string }[];
-            onSelectSuggestion?: (s: { title: string; message: string }, i: number) => void;
-          }) => (
-            <div className="max-w-3xl w-full mx-auto px-8 flex flex-wrap gap-2">
-              {props.suggestions.map((s, i) => (
-                <button
-                  key={i}
-                  onClick={() => props.onSelectSuggestion?.(s, i)}
-                  className="px-3.5 py-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 font-medium text-xs border border-blue-200/80 transition-all shadow-2xs hover:shadow-xs active:scale-[0.98]"
-                >
-                  {s.title}
-                </button>
-              ))}
-            </div>
-          )) as any}
-          children={({ messageView, input, suggestionView }) => (
-            <div className="flex-1 flex flex-col min-h-0">
-              <div className="flex-1 overflow-hidden min-h-0">
-                {messageView}
-                <div className="px-8 pb-2">{suggestionView}</div>
-              </div>
-              {input}
-            </div>
-          )}
-        />
-      </div>
-    </main>
-  );
-}
-
-/* ── 右栏：文件工作区（目录树 + 深色代码预览） ───────────────────── */
-function WorkspacePanel() {
-  const [tab, setTab] = useState<'files' | 'terminal'>('files');
-  const [openReports, setOpenReports] = useState(true);
-
-  const csvLines = [
-    { n: 1, text: '# SKU 库存快照 · 2026-11-12 14:32', cls: 'text-slate-400 italic' },
-    { n: 2, text: 'sku,warehouse,qty,threshold', cls: 'text-slate-600 font-semibold' },
-    { n: 3, text: 'A-1024,华东仓,82,100', cls: 'text-slate-700' },
-    { n: 4, text: 'A-1024,华南仓,31,100', cls: 'text-slate-700', warn: true },
-    { n: 5, text: 'A-1024,华北仓,15,100', cls: 'text-rose-700', alert: true },
-    { n: 6, text: 'B-2048,华东仓,210,150', cls: 'text-slate-700' },
-    { n: 7, text: 'B-2048,西南仓,44,150', cls: 'text-slate-700' },
-    { n: 8, text: 'C-4096,华南仓,56,80', cls: 'text-slate-700' },
-    { n: 9, text: '... 共 12 条记录', cls: 'text-slate-400' },
-  ];
-
-  return (
-    <aside className="w-96 bg-white flex flex-col shrink-0 overflow-hidden border-l border-slate-200/70" data-purpose="workspace-panel">
-      {/* 分段标签头 */}
-      <div className="h-12 px-3 flex items-center justify-between bg-slate-50/60 border-b border-slate-200/70 shrink-0">
-        <div className="flex items-center gap-1 p-0.5 bg-slate-200/50 rounded-lg text-xs font-medium text-slate-600">
-          <button
-            onClick={() => setTab('files')}
-            className={`px-2.5 py-1 rounded-md flex items-center gap-1.5 transition-colors ${tab === 'files' ? 'bg-white text-blue-600 font-semibold shadow-2xs' : 'hover:text-slate-800'}`}
-          >
-            <FileText className="w-3.5 h-3.5" />
-            <span>文件</span>
-          </button>
-          <button
-            onClick={() => setTab('terminal')}
-            className={`px-2.5 py-1 rounded-md flex items-center gap-1.5 transition-colors ${tab === 'terminal' ? 'bg-white text-blue-600 font-semibold shadow-2xs' : 'hover:text-slate-800'}`}
-          >
-            <Terminal className="w-3.5 h-3.5" />
-            <span>终端</span>
-          </button>
-        </div>
-        <button className="text-slate-400 hover:text-slate-600 p-1.5 rounded-lg hover:bg-slate-200/50 transition-colors">
-          <X className="w-3.5 h-3.5" />
+    <header className="h-[56px] px-6 flex items-center gap-3 shrink-0 relative">
+      <span className="text-base font-semibold text-black truncate min-w-0">{title}</span>
+      <div className="ml-auto flex items-center gap-1">
+        <button className={btn} title="对话内搜索" onClick={onToggleSearch}>
+          <Search className={icon} />
+        </button>
+        <button className={btn} title={panelOpen ? '收起右侧面板' : '打开右侧面板'} onClick={onTogglePanel}>
+          {panelOpen ? <PanelRightClose className={icon} /> : <PanelRightOpen className={icon} />}
+        </button>
+        <button className={btn} title={fullscreen ? '退出全屏' : '进入全屏'} onClick={onToggleFullscreen}>
+          {fullscreen ? <Minimize2 className={icon} /> : <Maximize2 className={icon} />}
         </button>
       </div>
 
-      {tab === 'files' ? (
-        <>
-          {/* 文件目录树 */}
-          <div className="p-3 bg-white border-b border-slate-200/60 shrink-0">
-            <div className="flex items-center justify-between text-xs text-slate-500 mb-2 font-medium px-1">
-              <div className="flex items-center gap-1.5">
-                <Folder className="w-3.5 h-3.5 text-blue-500" fill="#dbeafe" />
-                <span className="text-slate-800 font-semibold text-xs tracking-tight">workspace</span>
-              </div>
-              <span className="text-[10px] text-slate-400 font-mono bg-slate-100 px-1.5 py-0.2 rounded-full">3 个文件</span>
-            </div>
-            <div className="space-y-0.5 text-xs">
-              <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-blue-50/80 text-blue-700 font-medium cursor-pointer border border-blue-200/60 shadow-2xs">
-                <div className="flex items-center gap-2 truncate">
-                  <FileText className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                  <span className="truncate font-medium">inventory.csv</span>
-                </div>
-                <span className="font-mono text-[10px] text-blue-500 font-semibold">1.2KB</span>
-              </div>
-              <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg hover:bg-slate-50 text-slate-600 cursor-pointer transition-colors">
-                <div className="flex items-center gap-2 truncate">
-                  <FileText className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                  <span className="truncate">policy.md</span>
-                </div>
-                <span className="font-mono text-[10px] text-slate-400">3.4KB</span>
-              </div>
-              <div className="pl-1">
-                <button onClick={() => setOpenReports((v) => !v)} className="flex items-center gap-1.5 py-1 px-1 text-slate-600 font-medium cursor-pointer hover:text-slate-900 transition-colors w-full">
-                  {openReports ? <ChevronDown className="w-3 h-3 text-slate-400" /> : <ChevronRight className="w-3 h-3 text-slate-400" />}
-                  <span>reports</span>
-                </button>
-                {openReports && (
-                  <div className="pl-5 flex items-center justify-between py-1 px-2 text-slate-600 hover:text-slate-900 rounded-md hover:bg-slate-50 cursor-pointer transition-colors">
-                    <span className="truncate text-[11px] font-mono">2026-11-12.md</span>
-                    <span className="font-mono text-[10px] text-slate-400">8.1KB</span>
-                  </div>
-                )}
-              </div>
-            </div>
+      {/* 对话内搜索浮层 */}
+      {searchOpen && (
+        <div className="absolute right-6 top-11 z-50 w-72 rounded-xl border border-[#e6e6e6] bg-white shadow-[0_12px_32px_rgba(0,0,0,0.14)] p-2.5 flex flex-col gap-2">
+          <div className="relative">
+            <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-black/40" />
+            <input
+              autoFocus
+              value={searchQuery}
+              onChange={(e) => onSearchQuery(e.target.value)}
+              onKeyDown={(e) => e.key === 'Escape' && onToggleSearch()}
+              placeholder="在对话中搜索"
+              className="w-full h-9 pl-9 pr-3 rounded-lg bg-[#f7f7f7] border-0 text-[13px] text-black outline-none placeholder:text-black/40"
+            />
           </div>
-          {/* 代码预览（浅色极简，与企业主题一致） */}
-          <div className="flex-1 flex flex-col min-h-0 bg-slate-50/60">
-            <div className="px-3 py-2 bg-white border-b border-slate-200/80 flex items-center justify-between text-xs shrink-0">
-              <div className="flex items-center gap-2">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 ring-2 ring-emerald-100" />
-                <span className="font-mono text-slate-800 text-[11px] font-semibold tracking-tight">inventory.csv</span>
-                <span className="text-[10px] text-slate-500 bg-slate-100 border border-slate-200/60 px-1.5 py-0.2 rounded font-mono">agent 写入</span>
-              </div>
-              <button className="text-slate-500 hover:text-slate-800 px-2 py-0.5 rounded hover:bg-slate-100 text-[10px] flex items-center gap-1.5 font-medium transition-colors">
-                <Download className="w-3 h-3" />
-                下载
+          <div className="flex items-center gap-1">
+            <span className="text-[12px] text-black/45 min-w-[54px]">
+              {searchQuery ? `${searchCount} 处匹配` : '输入关键词'}
+            </span>
+            <div className="ml-auto flex items-center gap-0.5">
+              <button
+                className="h-7 w-7 rounded-md hover:bg-[#f2f2f2] flex items-center justify-center text-black/60"
+                title="上一个"
+                onClick={() => document.querySelectorAll('.stitch-mark')[Math.max(0, searchCount - 1)]?.scrollIntoView({ behavior: 'smooth', block: 'center' })}
+              >
+                <ChevronUp className="w-4 h-4" />
               </button>
-            </div>
-            <div className="flex-1 overflow-auto font-mono text-[11px] leading-5 p-2.5 select-text">
-              {csvLines.map((l) => (
-                <div
-                  key={l.n}
-                  className={
-                    l.alert
-                      ? 'flex bg-rose-50/80 border-l-2 border-rose-400 rounded-r px-1.5 py-0.2 my-0.5'
-                      : l.warn
-                        ? 'flex bg-amber-50/70 border-l-2 border-amber-300 rounded-r px-1.5 py-0.2'
-                        : 'flex hover:bg-white px-1.5 py-0.2 rounded'
-                  }
-                >
-                  <span
-                    className={`w-6 text-right pr-3 select-none font-mono shrink-0 ${
-                      l.alert ? 'text-rose-400 font-medium' : 'text-slate-400'
-                    }`}
-                  >
-                    {l.n}
-                  </span>
-                  <span className={l.alert ? 'text-rose-700' : l.cls}>
-                    {l.alert ? (
-                      <>
-                        A-1024,华北仓,
-                        <span className="font-bold underline decoration-rose-300 underline-offset-2">15</span>,100
-                        <span className="text-[10px] text-rose-600 bg-white border border-rose-200/70 px-1.5 py-0.2 rounded ml-2 font-sans font-medium">
-                          低于安全阈值
-                        </span>
-                      </>
-                    ) : l.warn ? (
-                      <>
-                        A-1024,华南仓,
-                        <span className="text-amber-600 font-medium">31</span>,100
-                      </>
-                    ) : (
-                      l.text
-                    )}
-                  </span>
-                </div>
-              ))}
-            </div>
-            <div className="px-3 py-1.5 bg-white border-t border-slate-200/80 flex items-center justify-between text-[10px] text-slate-500 font-mono shrink-0">
-              <span className="flex items-center gap-1.5">
-                <span className="w-1.5 h-1.5 rounded-full bg-blue-500" /> UTF-8 · CSV · 校验通过
-              </span>
-              <span className="text-emerald-600 font-medium flex items-center gap-1">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" /> Agent 已锁定写入
-              </span>
-            </div>
-          </div>
-        </>
-      ) : (
-        <div className="flex-1 flex flex-col min-h-0 bg-[#0b1324] text-slate-200">
-          <div className="px-3 py-2 bg-[#080d1a] border-b border-slate-800 flex items-center gap-2 text-xs shrink-0">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 ring-2 ring-emerald-400/20" />
-            <span className="font-mono text-slate-200 text-[11px] font-semibold">bash</span>
-            <span className="text-[10px] text-slate-400">· 本地</span>
-          </div>
-          <div className="flex-1 overflow-auto font-mono text-[11px] leading-5 p-3 select-text">
-            <div className="text-slate-400">$ curl -s http://192.168.0.6:8000/v1/models</div>
-            <div className="text-slate-300">{"{ \"data\": [ { \"id\": \"qwen3.8-27b\" } ] }"}</div>
-            <div className="text-emerald-400 mt-2">✓ 模型服务已连接</div>
-            <div className="text-slate-400 mt-3">$ curl -s http://localhost:4111/health</div>
-            <div className="text-slate-300">{"{ \"success\": true }"}</div>
-            <div className="text-emerald-400 mt-1">✓ Mastra 运行中 (0.0.0.0:4111)</div>
-            <div className="text-slate-500 mt-3">
-              <span className="animate-pulse">▍</span>
+              <button
+                className="h-7 w-7 rounded-md hover:bg-[#f2f2f2] flex items-center justify-center text-black/60"
+                title="下一个"
+                onClick={() => document.querySelector('.stitch-mark')?.scrollIntoView({ behavior: 'smooth', block: 'center' })}
+              >
+                <ChevronDown className="w-4 h-4" />
+              </button>
+              <button className="h-7 w-7 rounded-md hover:bg-[#f2f2f2] flex items-center justify-center text-black/60" title="关闭" onClick={onToggleSearch}>
+                <X className="w-4 h-4" />
+              </button>
             </div>
           </div>
         </div>
       )}
-    </aside>
+    </header>
+  );
+}
+
+/* ── 中央聊天区 ───────────────────────────────────────────────────── */
+function StitchChat({
+  agentId,
+  reportUser,
+  sessionTitle,
+  showTopBar,
+}: {
+  agentId: AgentId;
+  reportUser: (text: string) => void;
+  sessionTitle: string;
+  showTopBar: boolean;
+}) {
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [panelOpen, setPanelOpen] = useState(false);
+  const [fullscreen, setFullscreen] = useState(false);
+
+  const inputSlot = useCallback(
+    (props: Record<string, unknown>) => (
+      <StitchInputArea
+        {...(props as object)}
+        reporter={{ reportUser }}
+        frameClassName={showTopBar ? 'max-w-[867px] mx-auto' : 'w-full'}
+      />
+    ),
+    [reportUser, showTopBar],
+  );
+
+  // 对话内搜索：messageView 透传 searchQuery；统计高亮数
+  const [searchCount, setSearchCount] = useState(0);
+  const messageView = useCallback(
+    (props: unknown) => (
+      <StitchMessageView {...(props as { messages: StitchMessage[]; searchQuery?: string; isRunning?: boolean })} searchQuery={searchOpen ? searchQuery : ''} />
+    ),
+    [searchOpen, searchQuery],
+  );
+  useEffect(() => {
+    if (!searchOpen || !searchQuery) {
+      setSearchCount(0);
+      return;
+    }
+    const n = document.querySelectorAll('.stitch-mark').length;
+    setSearchCount(n);
+  }, [searchOpen, searchQuery, fullscreen]);
+
+  return (
+    <div className={`flex-1 flex overflow-hidden min-w-0 ${fullscreen ? 'fixed inset-0 z-[100] bg-white' : ''}`}>
+      <main className="flex-1 bg-white flex flex-col overflow-hidden min-w-0">
+        {showTopBar && (
+          <ConversationTopBar
+            title={sessionTitle}
+            searchOpen={searchOpen}
+            searchQuery={searchQuery}
+            searchCount={searchCount}
+            onToggleSearch={() => setSearchOpen((v) => !v)}
+            onSearchQuery={setSearchQuery}
+            panelOpen={panelOpen}
+            onTogglePanel={() => setPanelOpen((v) => !v)}
+            fullscreen={fullscreen}
+            onToggleFullscreen={() => setFullscreen((v) => !v)}
+          />
+        )}
+        <div className="flex-1 flex flex-col min-h-0">
+        <CopilotChat
+          agentId={agentId}
+          labels={ZH_LABELS}
+          messageView={messageView as any}
+          input={inputSlot as any}
+          welcomeScreen={((props: { input?: ReactNode }) => (
+            <div className="flex-1 min-h-0 overflow-y-auto">
+              <div className="min-h-full w-full flex flex-col items-center justify-center px-8 py-10">
+                <div className="w-full max-w-[960px] flex flex-col">
+                  {/* 标题（居中） */}
+                  <h1 className="self-center text-[30px] font-semibold text-black leading-[42px] tracking-tight">
+                    Cortex，我帮你
+                  </h1>
+
+                  {/* composer */}
+                  <div className="mt-6 w-full">{props.input}</div>
+                </div>
+              </div>
+            </div>
+          )) as any}
+        />
+      </div>
+      </main>
+
+      {/* 右侧产物面板（对照 WorkBuddy 右侧抽屉） */}
+      {panelOpen && (
+        <aside className="w-[360px] shrink-0 border-l border-[#e6e6e6] bg-white flex flex-col">
+          <div className="h-12 px-4 flex items-center justify-between shrink-0 border-b border-[#f2f2f2]">
+            <span className="text-sm font-medium text-black/90">产物</span>
+            <button className="h-7 w-7 rounded-md hover:bg-[#f2f2f2] flex items-center justify-center text-black/50" onClick={() => setPanelOpen(false)} title="收起右侧面板">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="flex-1 overflow-y-auto p-3">
+            <div className="rounded-xl border border-dashed border-[#e6e6e6] bg-[#fafafa] h-full min-h-[240px] flex flex-col items-center justify-center text-center px-6 gap-2">
+              <div className="w-10 h-10 rounded-lg bg-white border border-[#e6e6e6] flex items-center justify-center">
+                <FileText className="w-5 h-5 text-black/35" />
+              </div>
+              <p className="text-[13px] text-black/45">暂无产物</p>
+              <p className="text-xs text-black/30">生成的文件、文档、代码会出现在这里</p>
+            </div>
+          </div>
+        </aside>
+      )}
+    </div>
   );
 }
 
@@ -432,10 +485,23 @@ function WorkspacePanel() {
 export default function App() {
   const agentId: AgentId = 'coordinatorAgent';
   const [sessionKey, setSessionKey] = useState(0);
-  const [history, setHistory] = useState<Record<string, HistItem[]>>(INITIAL_HISTORY);
+  const [history, setHistory] = useState<Record<string, HistItem[]>>({});
+  const [sessionTitle, setSessionTitle] = useState('新会话');
+  const [collapsed, setCollapsed] = useState(false);
+  const [theme, setTheme] = useState<'light' | 'dark'>('light');
+  const [activeSession, setActiveSession] = useState(0);
   const active = AGENTS.find((a) => a.id === agentId)!;
+  const items = history[agentId] ?? [];
 
-  // 用户发消息 → 左栏"最近会话"置顶新条目
+  // 主题：dark class 挂到 <html>（Tailwind v4 需配 @custom-variant，当前仅切 class 占位）
+  const toggleTheme = useCallback(() => {
+    setTheme((t) => {
+      const next = t === 'light' ? 'dark' : 'light';
+      document.documentElement.classList.toggle('dark', next === 'dark');
+      return next;
+    });
+  }, []);
+
   const reportUser = useCallback(
     (text: string) => {
       setHistory((h) => {
@@ -450,125 +516,52 @@ export default function App() {
         next[agentId] = list.slice(0, 6);
         return next;
       });
+      setActiveSession(0);
+      setSessionTitle((t) =>
+        t === '新会话' ? (text.length > 20 ? text.slice(0, 20) + '…' : text) : t,
+      );
     },
     [agentId, active.label],
   );
 
+  // 切换历史会话：TODO(backend) 重新加载对应会话的完整消息（当前仅高亮 + 标题，
+  // 因为 CopilotKit 会话消息未在本地持久化，无法真实回放到旧会话）
+  const selectSession = useCallback(
+    (i: number) => {
+      setActiveSession(i);
+      const it = items[i];
+      if (it) setSessionTitle(it.title);
+    },
+    [items],
+  );
+
   return (
-    // sessionKey 变化时整个 provider 重新挂载 → 开启全新会话
     <CopilotKit key={sessionKey} runtimeUrl="/copilotkit" agent={agentId}>
-      <div className="h-full flex flex-col overflow-hidden text-slate-800 bg-white select-none">
-        {/* ── 全局顶栏 ─────────────────────────────────────────── */}
-        <header className="h-16 border-b border-slate-200/60 bg-white/90 backdrop-blur-md px-6 flex items-center justify-between z-20 shrink-0">
-          <div className="flex items-center gap-4">
-            <div className="flex items-center gap-2.5 group cursor-pointer">
-              <div className="h-8 w-8 rounded-xl bg-gradient-to-tr from-blue-600 via-blue-500 to-sky-400 flex items-center justify-center text-white shadow-md shadow-blue-500/20 ring-1 ring-white/30 transition-transform group-hover:scale-105 duration-200">
-                <Zap className="w-4 h-4" />
-              </div>
-              <span className="font-bold text-slate-900 tracking-tight text-sm flex items-center gap-1.5">
-                Agent 平台
-                <span className="px-1.5 py-0.2 text-[9px] font-semibold text-blue-600 bg-blue-50 border border-blue-200/60 rounded font-mono">PRO</span>
-              </span>
-            </div>
-            <div className="h-4 w-px bg-slate-200/80" />
-            {/* 智能体切换 + 会话编号 */}
-            <div className="flex items-center gap-2 text-xs text-slate-600 font-medium">
-              <button className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-slate-50/80 hover:bg-slate-100 text-slate-700 transition-all border border-slate-200/60 shadow-2xs hover:shadow-xs hover:border-slate-300/80">
-                <LiveDot className="bg-blue-600" ping="bg-blue-400" />
-                <span className="font-medium text-slate-800 tracking-tight">{active.emoji} {active.label}</span>
-                <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
-              </button>
-              <span className="text-slate-300">/</span>
-              <span className="font-mono text-slate-600 bg-slate-50/70 border border-slate-200/60 px-2 py-0.5 rounded-md text-[11px] font-medium tracking-tight shadow-2xs">
-                会话 #{String(sessionKey).padStart(4, '0')}
-              </span>
-            </div>
-          </div>
-
-          {/* 中间：全局搜索 */}
-          <div className="w-1/3 max-w-md relative hidden md:block">
-            <div className="relative flex items-center group">
-              <Search className="w-4 h-4 text-slate-400 group-focus-within:text-blue-500 absolute left-3.5 pointer-events-none transition-colors" />
-              <input
-                className="w-full pl-9 pr-12 py-2 bg-slate-50/70 hover:bg-slate-100/70 focus:bg-white text-xs border border-slate-200/70 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all text-slate-700 placeholder-slate-400 shadow-2xs"
-                placeholder="搜索 Agent、会话、文件、函数..."
-                type="text"
-                readOnly
-              />
-              <kbd className="absolute right-2.5 px-1.5 py-0.5 text-[10px] font-mono font-medium text-slate-400 bg-white border border-slate-200/80 rounded-md shadow-2xs">⌘K</kbd>
-            </div>
-          </div>
-
-          {/* 右侧：模型状态 + 主题 + 用户 */}
-          <div className="flex items-center gap-3.5">
-            <div className="hidden xl:flex items-center gap-2 px-3 py-1.5 rounded-full text-xs text-slate-600 bg-slate-50/80 border border-slate-200/60 shadow-2xs">
-              <span className="inline-flex items-center gap-1.5">
-                <LiveDot />
-                <span className="font-mono text-slate-700 font-semibold text-[11px]">{MODEL_ID}</span>
-              </span>
-              <span className="text-slate-300">·</span>
-              <span className="text-slate-500 text-[11px]">
-                延迟 <span className="font-mono text-emerald-600 font-semibold">320ms</span>
-              </span>
-            </div>
-            <button className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-500 hover:text-slate-700 hover:bg-slate-100 transition-all border border-transparent hover:border-slate-200/60 shadow-2xs" title="切换外观模式">
-              <Moon className="w-4 h-4" />
-            </button>
-            <div className="flex items-center gap-2 pl-1">
-              <div className="relative cursor-pointer group">
-                <div className="w-8 h-8 rounded-full bg-gradient-to-br from-blue-600 to-indigo-600 flex items-center justify-center text-white font-medium text-xs shadow-sm ring-2 ring-blue-100 transition-transform group-hover:scale-105">
-                  侯
-                </div>
-                <span className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-500 border-2 border-white ring-1 ring-emerald-500/20" />
-              </div>
-            </div>
-          </div>
-        </header>
-
-        {/* ── 主体三栏 ─────────────────────────────────────────── */}
-        <div className="flex-1 flex overflow-hidden divide-x divide-slate-200/80">
+      <div className="h-full flex flex-col overflow-hidden text-black bg-white select-none">
+        {/* 主体两栏（无全局顶栏 / 底部状态条，对照 WorkBuddy） */}
+        <div className="flex-1 flex overflow-hidden min-h-0">
           <SessionSidebar
             onNewChat={() => {
               setHistory((h) => ({ ...h, [agentId]: [] }));
+              setSessionTitle('新会话');
+              setActiveSession(0);
               setSessionKey((k) => k + 1);
             }}
-            items={history[agentId] ?? []}
+            items={items}
+            activeIndex={activeSession}
+            onSelect={selectSession}
+            collapsed={collapsed}
+            onToggleCollapsed={() => setCollapsed((v) => !v)}
+            theme={theme}
+            onToggleTheme={toggleTheme}
           />
-          <StitchChat agentId={agentId} reportUser={reportUser} />
-          <WorkspacePanel />
+          <StitchChat
+            agentId={agentId}
+            reportUser={reportUser}
+            sessionTitle={sessionTitle}
+            showTopBar={items.length > 0}
+          />
         </div>
-
-        {/* ── 底部遥测状态条 ────────────────────────────────────── */}
-        <footer className="h-9 bg-white/90 backdrop-blur-md border-t border-slate-200/60 px-6 flex items-center justify-between text-xs text-slate-500 shrink-0 z-10">
-          <div className="flex items-center gap-5">
-            <div className="flex items-center gap-2">
-              <LiveDot />
-              <span className="text-slate-700 font-semibold text-xs">已连接</span>
-              <span className="font-mono text-slate-400 text-[11px]">192.168.0.6:8000</span>
-            </div>
-            <div className="h-3 w-px bg-slate-200/80" />
-            <div className="flex items-center gap-2">
-              <Database className="w-3.5 h-3.5 text-blue-500" />
-              <span className="text-slate-600">
-                向量库 <strong className="font-mono text-slate-800 font-semibold">pgvector</strong>
-              </span>
-              <span className="font-mono text-slate-400 text-[11px]">· 1,284 chunks</span>
-            </div>
-          </div>
-          <div className="flex items-center gap-3 font-mono text-[11px]">
-            <span className="text-slate-500">
-              本轮 <strong className="text-slate-700 font-semibold">1,842</strong> tokens
-            </span>
-            <span className="text-slate-300">·</span>
-            <span className="text-slate-500">
-              延迟 <strong className="text-emerald-600 font-semibold">320ms</strong>
-            </span>
-            <span className="text-slate-300">·</span>
-            <span className="text-slate-500">
-              GPU Load <strong className="text-slate-700 font-semibold">42%</strong>
-            </span>
-          </div>
-        </footer>
       </div>
     </CopilotKit>
   );
