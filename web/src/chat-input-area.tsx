@@ -32,7 +32,7 @@ const CONTEXT_ITEMS: { icon: React.ReactNode; label: string; hint: string; actio
   { icon: <Wand2 className="w-4 h-4" />, label: '调用技能', hint: 'TODO(backend)' },
 ];
 
-export const StitchInputArea = memo(function StitchInputArea({
+export const ChatInputArea = memo(function ChatInputArea({
   value,
   onChange,
   onSubmitMessage,

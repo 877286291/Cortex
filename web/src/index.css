@@ -105,7 +105,7 @@ body {
   font-family: var(--font-sans);
 }
 
-/* ── CopilotKit v2 chat: match the Stitch design's cobalt brand ────────── */
+/* ── CopilotKit v2 chat: cobalt brand ────────────────────────────── */
 [data-copilotkit] {
   --primary: #2563eb;
   --primary-foreground: #ffffff;

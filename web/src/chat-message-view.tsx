@@ -27,7 +27,7 @@ function renderInline(text: string, keyPrefix: string, searchQuery = ''): ReactN
   let k = 0;
   while ((m = re.exec(text)) !== null) {
     if (m.index > last) nodes.push(highlight(text.slice(last, m.index), searchQuery, `${keyPrefix}t${k}`));
-    if (m[1]) nodes.push(<code key={`${keyPrefix}c${k++}`} className="stitch-code">{m[1].slice(1, -1)}</code>);
+    if (m[1]) nodes.push(<code key={`${keyPrefix}c${k++}`} className="chat-code">{m[1].slice(1, -1)}</code>);
     else nodes.push(<strong key={`${keyPrefix}b${k++}`}>{m[2].slice(2, -2)}</strong>);
     last = m.index + m[0].length;
   }
@@ -43,12 +43,12 @@ function highlight(text: string, q: string, keyPrefix: string): ReactNode {
   const out: ReactNode[] = [];
   parts.forEach((p, i) => {
     if (p) out.push(p);
-    if (i < parts.length - 1) out.push(<mark key={`${keyPrefix}m${i}`} className="stitch-mark">{q}</mark>);
+    if (i < parts.length - 1) out.push(<mark key={`${keyPrefix}m${i}`} className="chat-mark">{q}</mark>);
   });
   return out;
 }
 
-export const StitchMarkdown = ({ content, searchQuery = '' }: { content: string; searchQuery?: string }) => {
+export const ChatMarkdown = ({ content, searchQuery = '' }: { content: string; searchQuery?: string }) => {
   const blocks = content.split(/```/);
   const out: ReactNode[] = [];
   for (let b = 0; b < blocks.length; b++) {
@@ -57,7 +57,7 @@ export const StitchMarkdown = ({ content, searchQuery = '' }: { content: string;
       // 代码块
       const lines = block.replace(/^\w*\n/, '').split('\n');
       out.push(
-        <pre key={`pre${b}`} className="stitch-pre">
+        <pre key={`pre${b}`} className="chat-pre">
           {lines.map((l, i) => (
             <div key={i} className="flex">
               <span className="w-7 text-right pr-3 select-none text-white/40">{i + 1}</span>
@@ -102,9 +102,9 @@ export const StitchMarkdown = ({ content, searchQuery = '' }: { content: string;
         flushList(`ul${b}-${i}`);
         const cells = line.slice(1, -1).split('|').map((c) => c.trim());
         out.push(
-          <div key={`tbl${b}-${i}`} className="stitch-row">
+          <div key={`tbl${b}-${i}`} className="chat-row">
             {cells.map((c, ci) => (
-              <span key={ci} className="stitch-cell">
+              <span key={ci} className="chat-cell">
                 {renderInline(c, `${b}${i}${ci}`, searchQuery)}
               </span>
             ))}
@@ -117,7 +117,7 @@ export const StitchMarkdown = ({ content, searchQuery = '' }: { content: string;
         flushPara(`p${b}-${i}`);
         flushList(`ul${b}-${i}`);
         out.push(
-          <div key={`h${b}-${i}`} className="stitch-heading">
+          <div key={`h${b}-${i}`} className="chat-heading">
             {renderInline(h[2], `${b}-${i}`, searchQuery)}
           </div>,
         );
@@ -133,7 +133,7 @@ export const StitchMarkdown = ({ content, searchQuery = '' }: { content: string;
         flushPara(`p${b}-${i}`);
         flushList(`ul${b}-${i}`);
         out.push(
-          <div key={`q${b}-${i}`} className="stitch-quote">
+          <div key={`q${b}-${i}`} className="chat-quote">
             {renderInline(line.slice(2), `${b}-${i}`, searchQuery)}
           </div>,
         );
@@ -144,7 +144,7 @@ export const StitchMarkdown = ({ content, searchQuery = '' }: { content: string;
     flushPara(`p${b}-end`);
     flushList(`ul${b}-end`);
   }
-  return <div className="stitch-markdown">{out}</div>;
+  return <div className="chat-markdown">{out}</div>;
 }
 
 /* ── 计时状态（模块级：CopilotKit 每次更新都会重挂载 messageView，必须放组件外才不丢） ── */
@@ -294,7 +294,7 @@ function ProcessRow({ item }: { item: ProcessItem }) {
         {item.tc.args ? (
           <div>
             <div className="text-[11px] text-black/35 mb-1">调用参数</div>
-            <pre className="stitch-pre !py-2 !text-[12px]">{prettyArgs(item.tc.args)}</pre>
+            <pre className= "chat-pre !py-2 !text-[12px]">{prettyArgs(item.tc.args)}</pre>
           </div>
         ) : null}
         {item.result ? (
@@ -439,7 +439,7 @@ function normToolCall(tc: RawToolCall, i: number): { id: string; functionName: s
   };
 }
 
-export interface StitchMessage {
+export interface ChatMessage {
   id: string;
   role: string;
   content: unknown;
@@ -449,12 +449,12 @@ export interface StitchMessage {
 }
 
 /* ── 消息视图 slot（替换 CopilotChat 默认 messageView） ── */
-export const StitchMessageView = memo(function StitchMessageView({
+export const ChatMessageView = memo(function ChatMessageView({
   messages,
   searchQuery = '',
   isRunning,
 }: {
-  messages: StitchMessage[];
+  messages: ChatMessage[];
   searchQuery?: string;
   /** CopilotKit 经 slot 透传的运行态：本轮 run 是否在进行（含工具执行期恒为真）。 */
   isRunning?: boolean;
@@ -575,7 +575,7 @@ export const StitchMessageView = memo(function StitchMessageView({
                   {showThinking ? (
                     <ThinkingBody startedAt={startedAt} />
                   ) : g.text ? (
-                    <StitchMarkdown content={g.text} searchQuery={searchQuery} />
+                    <ChatMarkdown content={g.text} searchQuery={searchQuery} />
                   ) : null}
                 </div>
                 {/* 底部操作行 + 状态：本轮已结束且有文字 → 显示真实耗时 */}

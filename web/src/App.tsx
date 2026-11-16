@@ -14,19 +14,17 @@ import {
   Moon,
   Sun,
   LogOut,
-  Maximize2,
-  Minimize2,
   X,
-  FileText,
   Loader2,
 } from 'lucide-react';
 import { CopilotKit, CopilotChat } from '@copilotkit/react-core/v2';
 import type { CopilotChatLabels } from '@copilotkit/react-core/v2';
-import { StitchMessageView, type StitchMessage } from '@/stitch-message-view';
-import { StitchInputArea } from '@/stitch-input-area';
+import { ChatMessageView, type ChatMessage } from '@/chat-message-view';
+import { ChatInputArea } from '@/chat-input-area';
 import { useDismiss } from '@/use-dismiss';
 import { useAuth } from '@/use-auth';
 import { AuthScreen } from '@/auth-screen';
+import { WorkspaceTabs } from '@/workspace-panel';
 import './App.css';
 
 /**
@@ -299,8 +297,6 @@ function ConversationTopBar({
   onSearchQuery,
   panelOpen,
   onTogglePanel,
-  fullscreen,
-  onToggleFullscreen,
 }: {
   title: string;
   searchOpen: boolean;
@@ -310,8 +306,6 @@ function ConversationTopBar({
   onSearchQuery: (q: string) => void;
   panelOpen: boolean;
   onTogglePanel: () => void;
-  fullscreen: boolean;
-  onToggleFullscreen: () => void;
 }) {
   const btn =
     'h-8 w-8 rounded-lg hover:bg-[#f2f2f2] flex items-center justify-center text-black/60 hover:text-black/90 transition-colors';
@@ -323,11 +317,8 @@ function ConversationTopBar({
         <button className={btn} title="对话内搜索" onClick={onToggleSearch}>
           <Search className={icon} />
         </button>
-        <button className={btn} title={panelOpen ? '收起右侧面板' : '打开右侧面板'} onClick={onTogglePanel}>
+        <button className={btn} title={panelOpen ? '收起工作区面板' : '打开工作区面板'} onClick={onTogglePanel}>
           {panelOpen ? <PanelRightClose className={icon} /> : <PanelRightOpen className={icon} />}
-        </button>
-        <button className={btn} title={fullscreen ? '退出全屏' : '进入全屏'} onClick={onToggleFullscreen}>
-          {fullscreen ? <Minimize2 className={icon} /> : <Maximize2 className={icon} />}
         </button>
       </div>
 
@@ -353,14 +344,14 @@ function ConversationTopBar({
               <button
                 className="h-7 w-7 rounded-md hover:bg-[#f2f2f2] flex items-center justify-center text-black/60"
                 title="上一个"
-                onClick={() => document.querySelectorAll('.stitch-mark')[Math.max(0, searchCount - 1)]?.scrollIntoView({ behavior: 'smooth', block: 'center' })}
+                onClick={() => document.querySelectorAll('.chat-mark')[Math.max(0, searchCount - 1)]?.scrollIntoView({ behavior: 'smooth', block: 'center' })}
               >
                 <ChevronUp className="w-4 h-4" />
               </button>
               <button
                 className="h-7 w-7 rounded-md hover:bg-[#f2f2f2] flex items-center justify-center text-black/60"
                 title="下一个"
-                onClick={() => document.querySelector('.stitch-mark')?.scrollIntoView({ behavior: 'smooth', block: 'center' })}
+                onClick={() => document.querySelector('.chat-mark')?.scrollIntoView({ behavior: 'smooth', block: 'center' })}
               >
                 <ChevronDown className="w-4 h-4" />
               </button>
@@ -376,25 +367,29 @@ function ConversationTopBar({
 }
 
 /* ── 中央聊天区 ───────────────────────────────────────────────────── */
-function StitchChat({
+function ChatArea({
   agentId,
   reportUser,
   sessionTitle,
   showTopBar,
+  rightSlot,
+  onToggleRail,
+  railOpen,
 }: {
   agentId: AgentId;
   reportUser: (text: string) => void;
   sessionTitle: string;
   showTopBar: boolean;
+  rightSlot?: ReactNode;
+  onToggleRail: () => void;
+  railOpen: boolean;
 }) {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
-  const [panelOpen, setPanelOpen] = useState(false);
-  const [fullscreen, setFullscreen] = useState(false);
 
   const inputSlot = useCallback(
     (props: Record<string, unknown>) => (
-      <StitchInputArea
+      <ChatInputArea
         {...(props as object)}
         reporter={{ reportUser }}
         frameClassName={showTopBar ? 'max-w-[867px] mx-auto' : 'w-full'}
@@ -407,7 +402,7 @@ function StitchChat({
   const [searchCount, setSearchCount] = useState(0);
   const messageView = useCallback(
     (props: unknown) => (
-      <StitchMessageView {...(props as { messages: StitchMessage[]; searchQuery?: string; isRunning?: boolean })} searchQuery={searchOpen ? searchQuery : ''} />
+      <ChatMessageView {...(props as { messages: ChatMessage[]; searchQuery?: string; isRunning?: boolean })} searchQuery={searchOpen ? searchQuery : ''} />
     ),
     [searchOpen, searchQuery],
   );
@@ -416,12 +411,12 @@ function StitchChat({
       setSearchCount(0);
       return;
     }
-    const n = document.querySelectorAll('.stitch-mark').length;
+    const n = document.querySelectorAll('.chat-mark').length;
     setSearchCount(n);
-  }, [searchOpen, searchQuery, fullscreen]);
+  }, [searchOpen, searchQuery]);
 
   return (
-    <div className={`flex-1 flex overflow-hidden min-w-0 ${fullscreen ? 'fixed inset-0 z-[100] bg-white' : ''}`}>
+    <div className="flex-1 flex overflow-hidden min-w-0">
       <main className="flex-1 bg-white flex flex-col overflow-hidden min-w-0">
         {showTopBar && (
           <ConversationTopBar
@@ -431,10 +426,8 @@ function StitchChat({
             searchCount={searchCount}
             onToggleSearch={() => setSearchOpen((v) => !v)}
             onSearchQuery={setSearchQuery}
-            panelOpen={panelOpen}
-            onTogglePanel={() => setPanelOpen((v) => !v)}
-            fullscreen={fullscreen}
-            onToggleFullscreen={() => setFullscreen((v) => !v)}
+            panelOpen={railOpen}
+            onTogglePanel={onToggleRail}
           />
         )}
         <div className="flex-1 flex flex-col min-h-0">
@@ -462,27 +455,51 @@ function StitchChat({
       </div>
       </main>
 
-      {/* 右侧产物面板（对照 WorkBuddy 右侧抽屉） */}
-      {panelOpen && (
-        <aside className="w-[360px] shrink-0 border-l border-[#e6e6e6] bg-white flex flex-col">
-          <div className="h-12 px-4 flex items-center justify-between shrink-0 border-b border-[#f2f2f2]">
-            <span className="text-sm font-medium text-black/90">产物</span>
-            <button className="h-7 w-7 rounded-md hover:bg-[#f2f2f2] flex items-center justify-center text-black/50" onClick={() => setPanelOpen(false)} title="收起右侧面板">
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-          <div className="flex-1 overflow-y-auto p-3">
-            <div className="rounded-xl border border-dashed border-[#e6e6e6] bg-[#fafafa] h-full min-h-[240px] flex flex-col items-center justify-center text-center px-6 gap-2">
-              <div className="w-10 h-10 rounded-lg bg-white border border-[#e6e6e6] flex items-center justify-center">
-                <FileText className="w-5 h-5 text-black/35" />
-              </div>
-              <p className="text-[13px] text-black/45">暂无产物</p>
-              <p className="text-xs text-black/30">生成的文件、文档、代码会出现在这里</p>
-            </div>
-          </div>
-        </aside>
-      )}
+      {/* 右侧工作区：窄操作栏 + 按需弹出的工作空间/终端（第三列，可隐藏） */}
+      {rightSlot}
     </div>
+  );
+}
+
+/* ── 可拖列分隔条：拖动调整其右侧那一列的宽度 ──────────────────── */
+function ColumnResizer({
+  current,
+  onWidth,
+  onReset,
+  min = 140,
+  max = 640,
+}: {
+  current: number;
+  onWidth: (w: number) => void;
+  onReset: () => void;
+  min?: number;
+  max?: number;
+}) {
+  const start = (e: React.PointerEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = current;
+    const move = (ev: PointerEvent) => {
+      // 鼠标向左 → 列变宽
+      const next = Math.max(min, Math.min(max, startW + (startX - ev.clientX)));
+      onWidth(next);
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      document.body.style.cursor = '';
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+    document.body.style.cursor = 'col-resize';
+  };
+  return (
+    <div
+      className="w-1 shrink-0 cursor-col-resize hover:bg-[#dcdcdc] active:bg-[#d0d0d0] transition-colors"
+      onPointerDown={start}
+      onDoubleClick={onReset}
+      title="拖动调整宽度（双击复位）"
+    />
   );
 }
 
@@ -495,8 +512,41 @@ function AuthedApp({ user, onLogout }: { user: { id: string; name: string }; onL
   const [collapsed, setCollapsed] = useState(false);
   const [theme, setTheme] = useState<'light' | 'dark'>('light');
   const [activeSession, setActiveSession] = useState(0);
+  // 全屏：状态提升到这里，全屏按钮放在第三列（工作区标签栏）
+  const [fullscreen, setFullscreen] = useState(false);
+  // 右侧工作区标签栏：wsOpen=是否显示；wsView=工作空间/终端；activeFile=当前打开的文件标签(null=无)
+  const [wsOpen, setWsOpen] = useState(true);
+  const [wsView, setWsView] = useState<'workspace' | 'terminal'>('workspace');
+  const [activeFile, setActiveFile] = useState<string | null>(null);
+  const [fileTabs, setFileTabs] = useState<string[]>([]);
+  // 标签列可拖宽度
+  const [viewWidth, setViewWidth] = useState(440);
   const active = AGENTS.find((a) => a.id === agentId)!;
   const items = history[agentId] ?? [];
+
+  // 点「工作空间 / 终端」标签 → 切到该视图（文件标签关闭高亮，仍保留）
+  const selectWsView = useCallback((v: 'workspace' | 'terminal') => {
+    setWsOpen(true);
+    setWsView(v);
+    setActiveFile(null);
+  }, []);
+
+  // 点文件（或产物）→ 新开/激活一个文件标签
+  const openFileTab = useCallback((path: string) => {
+    setWsOpen(true);
+    setFileTabs((tabs) => (tabs.includes(path) ? tabs : [...tabs, path]));
+    setActiveFile(path);
+  }, []);
+
+  // 关闭一个文件标签；若关闭的是当前激活的，回退到工作空间
+  const closeFileTab = useCallback((path: string) => {
+    setFileTabs((tabs) => tabs.filter((p) => p !== path));
+    setActiveFile((cur) => {
+      if (cur !== path) return cur;
+      return null;
+    });
+    setWsView('workspace');
+  }, []);
 
   // 主题：dark class 挂到 <html>（Tailwind v4 需配 @custom-variant，当前仅切 class 占位）
   const toggleTheme = useCallback(() => {
@@ -562,11 +612,39 @@ function AuthedApp({ user, onLogout }: { user: { id: string; name: string }; onL
             user={user}
             onLogout={onLogout}
           />
-          <StitchChat
+          <ChatArea
             agentId={agentId}
             reportUser={reportUser}
             sessionTitle={sessionTitle}
-            showTopBar={items.length > 0}
+            showTopBar
+            railOpen={wsOpen}
+            onToggleRail={() => setWsOpen((v) => !v)}
+            rightSlot={
+              wsOpen ? (
+                <>
+                  {/* 标签列左缘：拖动调宽 */}
+                  <ColumnResizer
+                    current={viewWidth}
+                    onWidth={setViewWidth}
+                    onReset={() => setViewWidth(440)}
+                    min={320}
+                    max={720}
+                  />
+                  <WorkspaceTabs
+                    width={viewWidth}
+                    activeView={wsView}
+                    activeFile={activeFile}
+                    fileTabs={fileTabs}
+                    onSelectView={selectWsView}
+                    onSelectFile={openFileTab}
+                    onCloseFile={closeFileTab}
+                    onClose={() => setWsOpen(false)}
+                    fullscreen={fullscreen}
+                    onToggleFullscreen={() => setFullscreen((v) => !v)}
+                  />
+                </>
+              ) : null
+            }
           />
         </div>
       </div>

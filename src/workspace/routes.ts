@@ -1,6 +1,14 @@
 import type { ApiRoute, ContextWithMastra } from '@mastra/core/server';
 import type { RequestContext } from '@mastra/core/request-context';
-import { uploadFile, listFiles, WorkspaceError, sanitizeUserId } from './workspace';
+import {
+  uploadFile,
+  listFiles,
+  listTree,
+  readWorkspaceFile,
+  execInWorkspace,
+  WorkspaceError,
+  sanitizeUserId,
+} from './workspace';
 import { resolveIdentity } from '../auth/users';
 
 /**
@@ -72,4 +80,85 @@ const listRoute: ApiRoute = {
   },
 };
 
-export const workspaceRoutes: ApiRoute[] = [uploadRoute, listRoute];
+/**
+ * The tree / file / exec routes operate on the user's *own* container.
+ * They must run against an authenticated session and must not fall back to
+ * the anonymous `demo` identity — otherwise an unauthenticated caller could
+ * browse files or run arbitrary commands in a workspace.
+ */
+function requireAuthUser(c: any): string {
+  const identity = resolveIdentity(c.req);
+  if (!identity.authenticated) {
+    throw Object.assign(new Error('authentication required'), { status: 401 });
+  }
+  return identity.userId;
+}
+
+/** Directory tree: GET /workspace/:userId/tree?depth=n */
+const treeRoute: ApiRoute = {
+  path: '/workspace/:userId/tree',
+  method: 'GET',
+  handler: async (c: any) => {
+    try {
+      const userId = requireAuthUser(c);
+      const depth = Number(c.req.query('depth')) || undefined;
+      const { tree } = await listTree(userId, { depth });
+      return json(200, { user: userId, tree });
+    } catch (e: any) {
+      const status = e?.status ?? (e instanceof WorkspaceError ? 400 : 500);
+      return json(status, { error: e?.message ?? 'tree failed' });
+    }
+  },
+};
+
+/** File preview: GET /workspace/:userId/file?path=rel/path.txt */
+const fileRoute: ApiRoute = {
+  path: '/workspace/:userId/file',
+  method: 'GET',
+  handler: async (c: any) => {
+    try {
+      const userId = requireAuthUser(c);
+      const rel = String(c.req.query('path') ?? '');
+      const out = await readWorkspaceFile(userId, rel);
+      return json(200, out);
+    } catch (e: any) {
+      const status = e?.status ?? (e instanceof WorkspaceError ? 400 : 500);
+      return json(status, { error: e?.message ?? 'read failed' });
+    }
+  },
+};
+
+/**
+ * Terminal exec: POST /workspace/:userId/exec  { command, timeoutMs? }
+ * Runs the command inside the user's workspace container and returns the
+ * ExecResult (stdout / stderr / exitCode / timedOut / durationMs).
+ */
+const execRoute: ApiRoute = {
+  path: '/workspace/:userId/exec',
+  method: 'POST',
+  handler: async (c: any) => {
+    try {
+      const userId = requireAuthUser(c);
+      const body = (await c.req.json().catch(() => ({}))) as {
+        command?: string;
+        timeoutMs?: number;
+      };
+      const result = await execInWorkspace(userId, {
+        command: body.command ?? '',
+        timeoutMs: body.timeoutMs,
+      });
+      return json(200, result);
+    } catch (e: any) {
+      const status = e?.status ?? (e instanceof WorkspaceError ? 400 : 500);
+      return json(status, { error: e?.message ?? 'exec failed' });
+    }
+  },
+};
+
+export const workspaceRoutes: ApiRoute[] = [
+  uploadRoute,
+  listRoute,
+  treeRoute,
+  fileRoute,
+  execRoute,
+];
