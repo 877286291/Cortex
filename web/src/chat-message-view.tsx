@@ -572,7 +572,7 @@ export const ChatMessageView = memo(function ChatMessageView({
                   {/* 过程轨迹：按时序的思考 + 工具调用（对照 WorkBuddy cr-collapse 外层，默认收起） */}
                   {g.items.length ? <ProcessCollapse items={g.items} running={isCurrent && running} elapsedMs={elapsed} /> : null}
                   {/* 正文（15px / 行高 1.75，对照 WorkBuddy cr-markdown p） */}
-                  {showThinking ? (
+                  {showThinking && g.items.length === 0 ? (
                     <ThinkingBody startedAt={startedAt} />
                   ) : g.text ? (
                     <ChatMarkdown content={g.text} searchQuery={searchQuery} />
