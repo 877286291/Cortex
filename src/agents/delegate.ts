@@ -43,10 +43,11 @@ function makeDelegationTool(
   });
 }
 
-/** Factory — takes the two specialist agents and returns the delegation tools. */
+/** Factory — takes the specialist agents and returns the delegation tools.
+ * `analyst` is optional: when omitted, only the planning tool is returned. */
 export function makeDelegationTools(agents: {
   planner: Agent;
-  analyst: Agent;
+  analyst?: Agent;
 }) {
   const planTask = makeDelegationTool(
     'planTask',
@@ -54,6 +55,8 @@ export function makeDelegationTools(agents: {
     'Hand a goal to the Planner specialist. It returns a tight, ordered plan of concrete steps. Use when the user asks for a plan, roadmap, or breakdown of how to do something.',
     agents.planner,
   );
+
+  if (!agents.analyst) return { planTask };
 
   const researchTask = makeDelegationTool(
     'researchTask',
