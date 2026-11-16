@@ -18,8 +18,10 @@ function routeUserId(c: {
   const identity = resolveIdentity(c.req);
   if (identity.authenticated) return identity.userId;
   const param = c.req.param('userId');
+  // "me" is a sentinel meaning "the acting user" (works for the demo fallback too)
+  if (param === 'me' || !param) return identity.userId;
   try {
-    return sanitizeUserId(String(param || identity.userId));
+    return sanitizeUserId(String(param));
   } catch {
     return identity.userId;
   }
