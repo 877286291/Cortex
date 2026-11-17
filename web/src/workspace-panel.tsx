@@ -670,7 +670,7 @@ function TerminalTab() {
         {lines.map((l, i) =>
           l.kind === 'cmd' ? (
             <div key={i} className="whitespace-pre-wrap break-words">
-              <span className="text-indigo-600 font-medium">{prompt}</span>{' '}
+              <span className="text-cyan-700 font-medium">{prompt}</span>{' '}
               <span className="text-black">{l.text}</span>
             </div>
           ) : (

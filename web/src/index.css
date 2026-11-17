@@ -21,16 +21,25 @@
 /*
  * ── Cortex Modern Tech tokens（来源：docs/stitch_cortex_ai_agent_workspace
  *    /cortex_workbench_design_system.md）──
- * 浅主题：porcelain 白 + slate 灰阶层级 + electric-indigo 主色
- * 深主题：obsidian-slate 底 + 亮 indigo 主色
+ * 浅主题：porcelain 白 + slate 灰阶层级 + deep-cyan 主色
+ * 深主题：obsidian-slate 底 + 亮 cyan 主色
  */
 :root {
   color-scheme: light;
-  /* 主色（浅） */
-  --primary: #4338ca;
-  --primary-fg: #ffffff;
-  --primary-soft: #eef2ff;
-  --primary-soft-fg: #312e81;
+  /* 主色（浅）：deep cyan — 贴合"智能体工作台/终端"性格，
+     与 accent 同族，告别 AI SaaS 默认 indigo 紫。
+     基础 token 用 --brand*：CopilotKit 运行时往 [data-copilotkit] 注入
+     shadcn 的 --primary（近黑），同名自引用会形成循环而失效，
+     所以聊天区覆盖（见下方 html [data-copilotkit]）须引用 --brand。 */
+  --brand: #0e7490;
+  --brand-fg: #ffffff;
+  --brand-soft: #ecfeff;
+  --brand-soft-fg: #155e75;
+  /* 旧名别名：App.css 等处的 var(--primary-*) 直引继续有效 */
+  --primary: var(--brand);
+  --primary-fg: var(--brand-fg);
+  --primary-soft: var(--brand-soft);
+  --primary-soft-fg: var(--brand-soft-fg);
   /* 表面层级（浅） */
   --surface: #fafafc;
   --surface-2: #f4f5f8;
@@ -51,7 +60,8 @@
   --warn: #f59e0b;
   --err: #ef4444;
   --info: #3b82f6;
-  --accent: #06b6d4;
+  /* 与主色同族，统一青色体系 */
+  --accent: #0e7490;
   /* 终端（深色，与主题无关） */
   --term-bg: #0d1117;
   --term-text: #c9d1d9;
@@ -64,11 +74,15 @@
 
 .dark {
   color-scheme: dark;
-  /* 主色（深） */
-  --primary: #818cf8;
-  --primary-fg: #1e1b4b;
-  --primary-soft: #312e81;
-  --primary-soft-fg: #eef2ff;
+  /* 主色（深）：bright cyan，亮档保证深底上的存在感 */
+  --brand: #22d3ee;
+  --brand-fg: #164e63;
+  --brand-soft: #164e63;
+  --brand-soft-fg: #67e8f9;
+  --primary: var(--brand);
+  --primary-fg: var(--brand-fg);
+  --primary-soft: var(--brand-soft);
+  --primary-soft-fg: var(--brand-soft-fg);
   /* 表面层级（深） */
   --surface: #0b0f17;
   --surface-2: #111622;
@@ -149,18 +163,22 @@ body {
   color: var(--ink);
 }
 
-/* ── CopilotKit v2 chat：跟随 token，不再写死 cobalt ─────────────── */
-[data-copilotkit] {
-  --primary: var(--primary);
-  --primary-foreground: var(--primary-fg);
-  --ring: var(--primary);
+/* ── CopilotKit v2 chat：跟随 token ───────────────
+   CopilotKit 运行时会注入自己的 shadcn 主题（[data-copilotkit] { --primary:
+   oklch(20.5% 0 0) … }，近黑）；且 --primary: var(--primary) 自引用是循环、
+   声明变无效，无法"跟随"。故基础 token 重命名为 --brand*，此处用更高
+   特异性的 html [data-copilotkit] 引用 var(--brand)（非循环）盖回去。 */
+html [data-copilotkit] {
+  --primary: var(--brand);
+  --primary-foreground: var(--brand-fg);
+  --ring: var(--brand);
   --background: var(--surface);
   --foreground: var(--ink);
   --muted-foreground: var(--ink-soft);
   --border: var(--line-soft);
   --input: var(--line-soft);
-  --accent: var(--primary-soft);
-  --accent-foreground: var(--primary-soft-fg);
+  --accent: var(--brand-soft);
+  --accent-foreground: var(--brand-soft-fg);
   --font-sans: var(--font-sans);
   --font-mono: var(--font-mono);
 }
