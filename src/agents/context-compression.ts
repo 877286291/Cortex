@@ -22,6 +22,8 @@
  */
 import { Agent } from '@mastra/core/agent';
 import { mainModel, LLM_INFO } from '../llm';
+import { recordConversation } from '../workspace/conversation-store';
+import { CORTEX_USER_ID_KEY } from '../workspace/workspace';
 
 /** Rough token estimate: CJK chars ~1 token each, other text ~4 chars/token. */
 function estimateTextTokens(text: string): number {
@@ -214,6 +216,19 @@ async function runSummarizer(messages: { role: string; content: string }[]): Pro
  * Drop-in Agent subclass with inbound-history compaction. Register an
  * instance of this class with Mastra exactly like a regular Agent.
  */
+
+/** Find the most recent user message text in an incoming message list. */
+function lastUserText(messages: any): string {
+  if (!Array.isArray(messages)) return '';
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m?.role !== 'user') continue;
+    const { text } = messageToText(m);
+    if (text.trim()) return text;
+  }
+  return '';
+}
+
 export class ContextCompressingAgent extends Agent {
   constructor(config: any) {
     // The base Agent constructor performs the real config validation.
@@ -225,12 +240,62 @@ export class ContextCompressingAgent extends Agent {
     return typeof t === 'string' && t ? t : undefined;
   }
 
-  override async stream(messages: any, options?: any) {
+  private actorIdFrom(options?: any): string | undefined {
+    const v = options?.requestContext?.get?.(CORTEX_USER_ID_KEY);
+    return typeof v === 'string' && v ? v : undefined;
+  }
+
+  /**
+   * Fire-and-forget: persist this turn (user question + assistant answer) into
+   * the per-user conversation history, so `conversation_search` can recall it
+   * later. Recording must never delay or fail the agent's reply, so we build the
+   * promise first, detach it, and only log on failure.
+   */
+  private record(
+    userId: string | undefined,
+    threadId: string | undefined,
+    userText: string,
+    assistantText: string,
+  ): void {
+    if (!userId) return;
+    const p = recordConversation(userId, { threadId, userText, assistantText });
+    Promise.resolve(p).catch((e) => {
+      console.warn('[conversation-store] record failed:', e instanceof Error ? e.message : e);
+    });
+  }
+
+  /**
+   * Compact inbound history, then stream exactly like the base agent.
+   *
+   * IMPORTANT: return the original `MastraModelOutput` object from
+   * `super.stream()` untouched. The AG-UI/CopilotKit runtime consumes
+   * `response.fullStream` (a ReadableStream) and later reads
+   * `response.text` / `usage` / `finishReason` for the finished run. Wrapping
+   * the parts in our own AsyncGenerator (as this used to) replaced that
+   * object with a bare generator, so `response.fullStream` was `undefined`
+   * and every run died with "Cannot read properties of undefined
+   * (reading 'Symbol(Symbol.asyncIterator)')".
+   *
+   * History recording uses the output's `text` promise instead of tapping
+   * the stream, so it stays transparent.
+   */
+  override async stream(messages: any, options?: any): Promise<any> {
     const compacted = await compactMessages(
       Array.isArray(messages) ? messages : [messages],
       this.threadFrom(options),
     );
-    return super.stream(compacted, options);
+    const output = await super.stream(compacted, options);
+    const userId = this.actorIdFrom(options);
+    const threadId = this.threadFrom(options);
+    const userText = lastUserText(compacted);
+    // Fire-and-forget: resolve the final text once the run completes, then
+    // persist the turn. Recording must never delay or fail the reply.
+    void Promise.resolve((output as any)?.text)
+      .then((t: string | undefined) => this.record(userId, threadId, userText, t ?? ''))
+      .catch((e) => {
+        console.warn('[conversation-store] record failed:', e instanceof Error ? e.message : e);
+      });
+    return output;
   }
 
   override async generate(messages: any, options?: any) {
@@ -238,6 +303,11 @@ export class ContextCompressingAgent extends Agent {
       Array.isArray(messages) ? messages : [messages],
       this.threadFrom(options),
     );
-    return super.generate(compacted, options);
+    const userId = this.actorIdFrom(options);
+    const threadId = this.threadFrom(options);
+    const userText = lastUserText(compacted);
+    const result = await super.generate(compacted, options);
+    this.record(userId, threadId, userText, result?.text ?? '');
+    return result;
   }
 }

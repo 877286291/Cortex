@@ -174,6 +174,28 @@ function offlineSearch(query: string, maxResults: number) {
     .map(({ entry, score: s }) => ({ title: entry.title, url: entry.url, snippet: entry.snippet, relevance: s }));
 }
 
+/* -- Core (reused by webSearch tool + domain_search) -------------------- */
+
+export interface WebSearchHit {
+  title: string;
+  url: string;
+  snippet: string;
+  source: 'web' | 'offline';
+}
+
+/** Live-then-offline search, returning clean hits. Shared with domain_search. */
+export async function searchWeb(query: string, maxResults = 3): Promise<WebSearchHit[]> {
+  if (process.env.CORTEX_WEB_SEARCH !== 'offline') {
+    try {
+      const live = await liveSearch(query, maxResults);
+      return live.map((r) => ({ ...r, source: 'web' as const }));
+    } catch (e) {
+      console.warn('[webSearch] live search failed, falling back to offline KB:', e instanceof Error ? e.message : e);
+    }
+  }
+  return offlineSearch(query, maxResults).map((r) => ({ ...r, source: 'offline' as const }));
+}
+
 export const webSearchTool = createTool({
   id: 'webSearch',
   title: 'Web Search',
@@ -198,14 +220,6 @@ export const webSearchTool = createTool({
     }),
   ),
   execute: async ({ query, maxResults = 3 }) => {
-    if (process.env.CORTEX_WEB_SEARCH !== 'offline') {
-      try {
-        const live = await liveSearch(query, maxResults);
-        return live.map((r) => ({ ...r, source: 'web' as const }));
-      } catch (e) {
-        console.warn('[webSearch] live search failed, falling back to offline KB:', e instanceof Error ? e.message : e);
-      }
-    }
-    return offlineSearch(query, maxResults).map((r) => ({ ...r, source: 'offline' as const }));
+    return searchWeb(query, maxResults);
   },
 });

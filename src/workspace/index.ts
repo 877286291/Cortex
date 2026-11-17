@@ -14,3 +14,9 @@ export {
   type WorkspaceNode,
 } from './workspace';
 export { workspaceRoutes } from './routes';
+export {
+  recordConversation,
+  searchConversation,
+  type ConversationEntry,
+  type SearchHit,
+} from './conversation-store';
