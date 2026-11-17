@@ -32,18 +32,18 @@ export function AuthScreen() {
   };
 
   const field =
-    'w-full h-11 px-3.5 rounded-lg border border-[#e6e6e6] bg-white text-[14px] text-black placeholder:text-black/30 focus:outline-none focus:border-black/50 transition-colors';
-  const label = 'block text-[13px] text-black/60 mb-1.5';
+    'w-full h-11 px-3.5 rounded-lg border border-line-soft bg-surface text-[14px] text-ink placeholder:text-ink-faint focus:outline-none focus:border-primary transition-colors';
+  const label = 'block text-[13px] text-ink-soft mb-1.5';
 
   return (
-    <div className="h-full w-full flex items-center justify-center bg-white px-6">
+    <div className="h-full w-full flex items-center justify-center bg-surface px-6">
       <div className="w-full max-w-[380px] flex flex-col">
         <div className="flex flex-col items-center mb-8">
-          <div className="w-11 h-11 rounded-full bg-black flex items-center justify-center mb-3">
-            <Zap className="w-5 h-5 text-white" />
+          <div className="h-11 w-11 rounded-2xl bg-primary flex items-center justify-center mb-3">
+            <Zap className="w-5 h-5 text-primary-fg" fill="currentColor" />
           </div>
-          <h1 className="text-[22px] font-semibold text-black tracking-tight">Cortex</h1>
-          <p className="mt-1 text-[13px] text-black/45">
+          <h1 className="font-display text-[22px] font-bold text-ink tracking-tight">Cortex</h1>
+          <p className="mt-1 text-[13px] text-ink-soft">
             {mode === 'login' ? '登录你的工作空间' : '创建你的工作空间'}
           </p>
         </div>
@@ -78,25 +78,25 @@ export function AuthScreen() {
             />
           </div>
 
-          {err && <p className="text-[13px] text-[#f64041]">{err}</p>}
+          {err && <p className="text-[13px] text-err">{err}</p>}
 
           <button
             type="submit"
             disabled={busy}
-            className="h-11 rounded-lg bg-black text-white text-[14px] font-medium hover:opacity-90 disabled:opacity-60 transition-opacity flex items-center justify-center gap-2"
+            className="h-11 rounded-lg bg-primary text-primary-fg text-[14px] font-medium hover:opacity-90 disabled:opacity-60 transition-opacity flex items-center justify-center gap-2"
           >
             {busy && <Loader2 className="w-4 h-4 animate-spin" />}
             {mode === 'login' ? '登录' : '注册并进入'}
           </button>
         </form>
 
-        <div className="mt-5 text-center text-[13px] text-black/45">
+        <div className="mt-5 text-center text-[13px] text-ink-soft">
           {mode === 'login' ? (
             <>
               还没有账号？{' '}
               <button
                 type="button"
-                className="text-black/90 font-medium hover:underline"
+                className="text-primary font-medium hover:underline"
                 onClick={() => {
                   setMode('register');
                   setLocalError(null);
@@ -110,7 +110,7 @@ export function AuthScreen() {
               已有账号？{' '}
               <button
                 type="button"
-                className="text-black/90 font-medium hover:underline"
+                className="text-primary font-medium hover:underline"
                 onClick={() => {
                   setMode('login');
                   setLocalError(null);

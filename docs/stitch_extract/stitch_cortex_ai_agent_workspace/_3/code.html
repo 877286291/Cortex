@@ -1,0 +1,509 @@
+<!DOCTYPE html><html lang="zh-CN"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>文件查看 — Cortex 多智能体工作台</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'accent': '#06B6D4',
+        'success': '#10B981',
+        'warning': '#F59E0B',
+        'error': '#EF4444',
+        'info': '#3B82F6',
+        'light-primary': '#4338CA',
+        'light-on-primary': '#FFFFFF',
+        'light-primary-container': '#EEF2FF',
+        'light-on-primary-container': '#312E81',
+        'light-surface': '#FAFAFC',
+        'light-surface-container-low': '#F4F5F8',
+        'light-surface-container': '#ECEEF2',
+        'light-surface-container-high': '#E2E5EB',
+        'light-on-surface': '#0F172A',
+        'light-on-surface-variant': '#64748B',
+        'light-outline': '#CBD5E1',
+        'light-outline-variant': '#E2E8F0',
+        'dark-primary': '#818CF8',
+        'dark-on-primary': '#1E1B4B',
+        'dark-primary-container': '#312E81',
+        'dark-on-primary-container': '#EEF2FF',
+        'dark-surface': '#0B0F17',
+        'dark-surface-container-low': '#111622',
+        'dark-surface-container': '#182030',
+        'dark-surface-container-high': '#222D42',
+        'dark-on-surface': '#F8FAFC',
+        'dark-on-surface-variant': '#94A3B8',
+        'dark-outline': '#334155',
+        'dark-outline-variant': '#1E293B',
+      },
+      borderRadius: {
+        'sm': '4px',
+        'DEFAULT': '8px',
+        'md': '10px',
+        'lg': '14px',
+        'xl': '20px',
+        'full': '9999px',
+      },
+      spacing: {
+        'gutter-xs': '4px',
+        'gutter-sm': '8px',
+        'gutter-md': '16px',
+        'gutter-lg': '24px',
+        'gutter-xl': '32px',
+        'section': '48px',
+        'page-margin': '24px',
+      },
+      fontFamily: {
+        'display': ['"Wix Madefor Display"', 'sans-serif'],
+        'headline': ['"Wix Madefor Display"', 'sans-serif'],
+        'body': ['"Instrument Sans"', 'sans-serif'],
+        'label': ['"Instrument Sans"', 'sans-serif'],
+        'code': ['"Source Code Pro"', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['36px', { lineHeight: '44px', letterSpacing: '-0.5px', fontWeight: '700' }],
+        'display-lg-mobile': ['28px', { lineHeight: '36px', letterSpacing: '-0.3px', fontWeight: '700' }],
+        'headline-lg': ['24px', { lineHeight: '32px', letterSpacing: '-0.2px', fontWeight: '600' }],
+        'headline-md': ['20px', { lineHeight: '28px', letterSpacing: '-0.15px', fontWeight: '600' }],
+        'headline-sm': ['16px', { lineHeight: '24px', letterSpacing: '0px', fontWeight: '600' }],
+        'body-lg': ['16px', { lineHeight: '24px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-sm': ['12px', { lineHeight: '16px', letterSpacing: '0.1px', fontWeight: '400' }],
+        'label-lg': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '500' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0.1px', fontWeight: '500' }],
+        'label-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.2px', fontWeight: '600' }],
+        'code-md': ['13px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
+        'code-sm': ['12px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '400' }],
+      },
+      transitionDuration: {
+        'state-change': '120ms',
+        'surface-enter': '200ms',
+        'surface-exit': '150ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+        'surface-exit': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.16, 1, 0.3, 1)',
+        'surface-exit': 'cubic-bezier(0.2, 0, 0, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Wix+Madefor+Display:wght@400..700&amp;family=Instrument+Sans:wght@400..700&amp;family=Source+Code+Pro:wght@400..600&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined {
+      display: inline-block;
+      width: 1em;
+      height: 1em;
+      line-height: 1 !important;
+      box-sizing: content-box;
+      overflow: hidden;
+      white-space: nowrap;
+      direction: ltr;
+      vertical-align: middle;
+    }
+  </style>
+</head>
+<body class="bg-light-surface text-light-on-surface font-body min-h-[1024px] antialiased select-none" data-stitch-vh="min-h-[1024px]===min-h-screen">
+  <!-- 1440x900 铺满视口的三列全景工作台布局 -->
+  <div class="flex w-full h-[900px] overflow-hidden bg-light-surface">
+
+    <!-- 1. 左侧栏 (约 260–280px) -->
+    <aside class="w-[270px] shrink-0 border-r border-light-outline-variant bg-light-surface-container-low flex flex-col justify-between h-full">
+      <!-- 顶部 Logo 与系统导航 -->
+      <div class="p-3.5 flex flex-col gap-3">
+        <!-- 品牌 Logo + 收起侧栏按钮 -->
+        <div class="flex items-center justify-between px-1">
+          <div class="flex items-center gap-2.5">
+            <div class="w-7 h-7 rounded-lg bg-light-primary text-light-on-primary flex items-center justify-center shadow-xs">
+              <span class="material-symbols-outlined text-lg">neurology</span>
+            </div>
+            <div class="flex items-baseline gap-1.5">
+              <span class="font-headline text-headline-sm font-bold tracking-tight text-light-on-surface">Cortex</span>
+              <span class="text-[10px] font-label font-medium px-1 py-0.2 rounded bg-light-primary-container text-light-primary">v4.2</span>
+            </div>
+          </div>
+          <button type="button" class="w-7 h-7 rounded flex items-center justify-center text-light-on-surface-variant hover:text-light-on-surface hover:bg-light-surface-container transition-colors cursor-pointer" title="收起侧栏">
+            <span class="material-symbols-outlined text-[18px]">left_panel_close</span>
+          </button>
+        </div>
+
+        <!-- 导航操作：新建对话 -->
+        <a href="../welcome/Welcome.html" data-component-id="button-with-icon" data-component-type="button" data-component-variant="with-icon" class="w-full flex items-center justify-between px-3 py-2 bg-light-primary text-light-on-primary rounded-md font-label text-label-md shadow-xs hover:opacity-95 transition-opacity cursor-pointer">
+          <div class="flex items-center gap-2">
+            <span class="material-symbols-outlined text-[18px]" aria-hidden="true">add</span>
+            <span data-design-text-token="label-md" class="font-semibold">新建对话</span>
+          </div>
+          <span class="text-[11px] opacity-80 font-code">⌘K</span>
+        </a>
+
+        <!-- 核心功能导航组 -->
+        <nav class="flex flex-col gap-0.5">
+          <a href="../welcome/Welcome.html" class="flex items-center gap-2.5 px-2.5 py-1.5 rounded-md text-light-on-surface-variant hover:text-light-on-surface hover:bg-light-surface-container/60 font-label text-label-md transition-colors">
+            <span class="material-symbols-outlined text-[18px]">home</span>
+            <span data-design-text-token="label-md">欢迎主页</span>
+          </a>
+          <a href="../chat/Chat.html" class="flex items-center gap-2.5 px-2.5 py-1.5 rounded-md text-light-on-surface-variant hover:text-light-on-surface hover:bg-light-surface-container/60 font-label text-label-md transition-colors">
+            <span class="material-symbols-outlined text-[18px]">forum</span>
+            <span data-design-text-token="label-md">多智能体对话</span>
+          </a>
+          <a href="#" class="flex items-center gap-2.5 px-2.5 py-1.5 rounded-md text-light-on-surface-variant hover:text-light-on-surface hover:bg-light-surface-container/60 font-label text-label-md transition-colors">
+            <span class="material-symbols-outlined text-[18px]">extension</span>
+            <span data-design-text-token="label-md">专家·技能·连接器</span>
+          </a>
+          <a href="../file-viewer/FileViewer.html" class="flex items-center gap-2.5 px-2.5 py-1.5 rounded-md text-light-primary bg-light-surface-container font-label text-label-md font-medium transition-colors">
+            <span class="material-symbols-outlined text-[18px]">folder_copy</span>
+            <span data-design-text-token="label-md">工作区资料库</span>
+          </a>
+          <a href="../settings/Settings.html" class="flex items-center gap-2.5 px-2.5 py-1.5 rounded-md text-light-on-surface-variant hover:text-light-on-surface hover:bg-light-surface-container/60 font-label text-label-md transition-colors">
+            <span class="material-symbols-outlined text-[18px]">tune</span>
+            <span data-design-text-token="label-md">系统设置</span>
+          </a>
+        </nav>
+
+        <!-- 最近对话列表 -->
+        <div class="mt-2 flex flex-col gap-1.5">
+          <div class="flex items-center justify-between px-2 text-[11px] font-label font-medium text-light-on-surface-variant">
+            <div class="flex items-center gap-1.5">
+              <span>最近对话</span>
+              <span class="px-1.5 py-0.2 rounded-full bg-light-surface-container text-light-on-surface-variant text-[10px]">12</span>
+            </div>
+            <button type="button" class="hover:text-light-on-surface cursor-pointer text-[11px]">查看全部</button>
+          </div>
+
+          <div class="flex flex-col gap-1 overflow-y-auto max-h-[360px] pr-1">
+            <!-- 会话 1 -->
+            <a href="../chat/Chat.html" class="group flex flex-col gap-0.5 px-2.5 py-2 rounded-md hover:bg-light-surface-container transition-colors">
+              <div class="flex items-center justify-between">
+                <span class="font-label text-label-sm font-medium text-light-on-surface truncate w-[170px]">workspace 诊断报告</span>
+                <span class="text-[10px] text-light-on-surface-variant/70">10分钟前</span>
+              </div>
+              <span class="text-[11px] text-light-on-surface-variant truncate">Python 语法检查已完成</span>
+            </a>
+
+            <!-- 会话 2：选中态与当前打开的文件相关 -->
+            <a href="../file-viewer/FileViewer.html" class="group flex flex-col gap-0.5 px-2.5 py-2 rounded-md bg-light-surface border border-light-outline-variant shadow-xs transition-all">
+              <div class="flex items-center justify-between">
+                <span class="font-label text-label-sm font-semibold text-light-primary truncate w-[170px]">多租户认证鉴权模块重构</span>
+                <span class="text-[10px] text-light-primary font-medium">查看文件</span>
+              </div>
+              <span class="text-[11px] text-light-on-surface-variant truncate">已打开 architecture.md</span>
+            </a>
+
+            <!-- 会话 3 -->
+            <a href="../chat/Chat.html" class="group flex flex-col gap-0.5 px-2.5 py-2 rounded-md hover:bg-light-surface-container transition-colors">
+              <div class="flex items-center justify-between">
+                <span class="font-label text-label-sm font-medium text-light-on-surface truncate w-[170px]">Kubernetes 生产集群日志排查</span>
+                <span class="text-[10px] text-light-on-surface-variant/70">14:20</span>
+              </div>
+              <span class="text-[11px] text-light-on-surface-variant truncate">DevOps 运维智能体 · 今天</span>
+            </a>
+
+            <!-- 会话 4 -->
+            <a href="../chat/Chat.html" class="group flex flex-col gap-0.5 px-2.5 py-2 rounded-md hover:bg-light-surface-container transition-colors">
+              <div class="flex items-center justify-between">
+                <span class="font-label text-label-sm font-medium text-light-on-surface truncate w-[170px]">Q3 财报数据清洗与 SQL 转换</span>
+                <span class="text-[10px] text-light-on-surface-variant/70">昨天</span>
+              </div>
+              <span class="text-[11px] text-light-on-surface-variant truncate">数据分析智能体 · 09:15</span>
+            </a>
+
+            <!-- 会话 5 -->
+            <a href="../chat/Chat.html" class="group flex flex-col gap-0.5 px-2.5 py-2 rounded-md hover:bg-light-surface-container transition-colors">
+              <div class="flex items-center justify-between">
+                <span class="font-label text-label-sm font-medium text-light-on-surface truncate w-[170px]">React 19 升级性能瓶颈分析</span>
+                <span class="text-[10px] text-light-on-surface-variant/70">11-12</span>
+              </div>
+              <span class="text-[11px] text-light-on-surface-variant truncate">前端专家智能体</span>
+            </a>
+          </div>
+        </div>
+      </div>
+
+      <!-- 底部用户卡 -->
+      <div class="p-3 border-t border-light-outline-variant bg-light-surface/50">
+        <div class="relative group">
+          <div class="flex items-center justify-between p-1.5 rounded-lg hover:bg-light-surface-container transition-colors cursor-pointer">
+            <div class="flex items-center gap-2.5">
+              <div class="w-8 h-8 rounded-full bg-light-primary text-light-on-primary flex items-center justify-center font-label text-label-sm font-semibold ring-2 ring-light-primary-container">
+                WS
+              </div>
+              <div class="flex flex-col text-left">
+                <span class="font-label text-label-sm font-semibold text-light-on-surface leading-tight">wsuser · Alex</span>
+                <span class="text-[10px] text-light-on-surface-variant leading-tight">ID: ctx-90214-user</span>
+              </div>
+            </div>
+            <span class="material-symbols-outlined text-[18px] text-light-on-surface-variant group-hover:text-light-on-surface">unfold_more</span>
+          </div>
+
+          <!-- Hover 展开菜单 -->
+          <div class="absolute bottom-12 left-0 right-0 hidden group-hover:flex flex-col bg-light-surface border border-light-outline-variant rounded-lg p-1.5 shadow-lg z-30">
+            <button type="button" class="flex items-center gap-2 px-2.5 py-1.5 rounded text-left font-label text-label-sm text-light-on-surface hover:bg-light-surface-container">
+              <span class="material-symbols-outlined text-[16px] text-light-on-surface-variant">content_copy</span>
+              <span>复制用户 ID</span>
+            </button>
+            <a href="../settings/Settings.html" class="flex items-center gap-2 px-2.5 py-1.5 rounded text-left font-label text-label-sm text-light-on-surface hover:bg-light-surface-container">
+              <span class="material-symbols-outlined text-[16px] text-light-on-surface-variant">dark_mode</span>
+              <span>深色模式 (跟随系统)</span>
+            </a>
+            <div class="h-px bg-light-outline-variant my-1"></div>
+            <button type="button" class="flex items-center gap-2 px-2.5 py-1.5 rounded text-left font-label text-label-sm text-error hover:bg-error/10">
+              <span class="material-symbols-outlined text-[16px]">logout</span>
+              <span>退出登录</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- 2. 中间对话区 (保持协同上下文) -->
+    <main class="flex-1 flex flex-col h-full bg-light-surface overflow-hidden relative">
+      <!-- 轻量顶栏 (约 48px) -->
+      <header class="h-12 border-b border-light-outline-variant px-5 flex items-center justify-between bg-light-surface shrink-0 z-10">
+        <div class="flex items-center gap-2.5">
+          <span class="font-headline text-headline-sm font-semibold text-light-on-surface">多租户认证鉴权架构审查</span>
+          <span class="px-2 py-0.5 rounded text-[11px] font-label font-medium bg-light-surface-container text-light-on-surface-variant">参考文档打开</span>
+        </div>
+        <div class="flex items-center gap-1">
+          <button type="button" class="w-8 h-8 rounded flex items-center justify-center text-light-on-surface-variant hover:text-light-on-surface hover:bg-light-surface-container transition-colors" title="对话内搜索">
+            <span class="material-symbols-outlined text-[18px]">search</span>
+          </button>
+          <button type="button" class="w-8 h-8 rounded flex items-center justify-center text-light-on-surface-variant hover:text-light-on-surface hover:bg-light-surface-container transition-colors" title="消息中心">
+            <span class="material-symbols-outlined text-[18px]">notifications</span>
+          </button>
+          <div class="h-4 w-px bg-light-outline-variant mx-1"></div>
+          <button type="button" class="w-8 h-8 rounded flex items-center justify-center text-light-primary bg-light-surface-container transition-colors" title="工作区文件预览中">
+            <span class="material-symbols-outlined text-[18px]">dock_to_right</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- 对话流简版协同区 -->
+      <div class="flex-1 overflow-y-auto px-6 py-6 flex flex-col items-center">
+        <div class="w-full max-w-[760px] flex flex-col gap-6">
+
+          <!-- 用户提问 -->
+          <div class="flex flex-col items-end gap-1.5">
+            <div class="flex items-center gap-2 text-[12px] font-label text-light-on-surface-variant mr-1">
+              <span class="font-medium text-light-on-surface">Alex</span>
+              <span>11-15 16:10</span>
+            </div>
+            <div class="bg-light-surface-container-high text-light-on-surface px-4 py-3 rounded-2xl rounded-tr-xs max-w-[85%] text-body-md leading-relaxed shadow-xs">
+              请调出 docs/architecture.md，分析多智能体拓扑与沙箱持久化存储的隔离方案。
+            </div>
+          </div>
+
+          <!-- AI 回复 -->
+          <div class="flex flex-col items-start gap-2.5 w-full">
+            <div class="flex items-center gap-2 text-[12px] font-label text-light-on-surface-variant ml-1">
+              <div class="w-5 h-5 rounded bg-light-primary text-light-on-primary flex items-center justify-center text-[12px]">
+                <span class="material-symbols-outlined text-[13px]">neurology</span>
+              </div>
+              <span class="font-semibold text-light-primary">Cortex 架构设计智能体</span>
+              <span>11-15 16:11</span>
+            </div>
+
+            <div class="w-full bg-light-surface border border-light-outline-variant rounded-2xl rounded-tl-xs p-5 shadow-xs flex flex-col gap-3.5">
+              <p class="text-body-md text-light-on-surface leading-relaxed">
+                已在右侧工作区面板打开 <code class="px-1.5 py-0.5 rounded bg-light-surface-container font-code text-code-sm text-light-primary font-medium">architecture.md</code>。根据文档第 3 节规范，当前系统采用主协调器（Primary Orchestrator）分发机制，容器卷统一挂载于普通用户 <code class="font-code text-code-sm">wsuser</code> 权限下，保障跨容器任务隔离。
+              </p>
+
+              <div class="flex items-center justify-between pt-2 border-t border-light-outline-variant/60 text-light-on-surface-variant">
+                <div class="flex items-center gap-2">
+                  <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-success/10 text-success font-label text-label-sm font-medium">
+                    <span class="w-1.5 h-1.5 rounded-full bg-success"></span>
+                    <span>已完成渲染</span>
+                  </span>
+                  <span class="text-[11px] text-light-on-surface-variant">版本 v4.2 · 14 KB</span>
+                </div>
+                <div class="flex items-center gap-1">
+                  <button type="button" class="w-7 h-7 rounded flex items-center justify-center hover:bg-light-surface-container hover:text-light-on-surface transition-colors" title="复制回复">
+                    <span class="material-symbols-outlined text-[16px]">content_copy</span>
+                  </button>
+                  <button type="button" class="w-7 h-7 rounded flex items-center justify-center hover:bg-light-surface-container hover:text-light-on-surface transition-colors" title="重新生成">
+                    <span class="material-symbols-outlined text-[16px]">refresh</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+        </div>
+      </div>
+
+      <!-- 底部输入框 -->
+      <div class="p-4 border-t border-light-outline-variant bg-light-surface flex justify-center shrink-0">
+        <div class="w-full max-w-[760px] bg-light-surface border border-light-outline rounded-xl p-3 shadow-xs text-left">
+          <textarea rows="2" placeholder="今天帮你做些什么？@ 添加上下文，/调用技能与指令" class="w-full resize-none border-0 p-0 text-light-on-surface placeholder:text-light-on-surface-variant/60 font-body text-body-md focus:ring-0 focus:outline-none bg-transparent"></textarea>
+          <div class="flex items-center justify-between pt-2 border-t border-light-outline-variant/60 mt-1">
+            <div class="flex items-center gap-1.5">
+              <button type="button" class="inline-flex items-center gap-1 text-light-on-surface-variant hover:text-light-on-surface px-2 py-1 rounded text-body-sm hover:bg-light-surface-container transition-colors">
+                <span class="material-symbols-outlined text-[16px]">alternate_email</span>
+                <span data-design-text-token="label-md">添加上下文</span>
+              </button>
+            </div>
+            <div class="flex items-center gap-2">
+              <div class="flex items-center gap-1 px-2.5 py-1 rounded bg-light-surface-container text-light-on-surface font-label text-label-sm">
+                <span class="material-symbols-outlined text-[14px] text-light-primary">bolt</span>
+                <span>快速模式</span>
+              </div>
+              <button type="button" class="w-8 h-8 rounded-lg bg-light-primary text-light-on-primary flex items-center justify-center hover:opacity-95 transition-opacity">
+                <span class="material-symbols-outlined text-[18px]">arrow_upward</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- 3. 右侧工作区面板 (约 440–480px)：一个文件标签页打开，显示 markdown 渲染的文件内容 -->
+    <aside class="w-[470px] shrink-0 border-l border-light-outline-variant bg-light-surface flex flex-col h-full">
+      <!-- 顶部标签页：工作空间 / 终端 / architecture.md (激活) + 右侧功能图标 -->
+      <div class="h-12 border-b border-light-outline-variant px-3.5 flex items-center justify-between bg-light-surface shrink-0">
+        <div role="tablist" aria-label="工作区视图" class="flex items-center gap-1 overflow-x-auto">
+          <a href="../welcome/Welcome.html" role="tab" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-label text-label-md text-light-on-surface-variant hover:text-light-on-surface hover:bg-light-surface-container transition-colors">
+            <span class="material-symbols-outlined text-[15px]">folder_open</span>
+            <span>工作空间</span>
+          </a>
+          <a href="../chat/Chat.html" role="tab" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-label text-label-md text-light-on-surface-variant hover:text-light-on-surface hover:bg-light-surface-container transition-colors">
+            <span class="material-symbols-outlined text-[15px]">terminal</span>
+            <span>终端</span>
+          </a>
+          <!-- 打开的文件 tab (高亮选中态) -->
+          <div role="tab" aria-selected="true" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md font-label text-label-md text-light-primary bg-light-primary-container font-medium border border-light-primary/20">
+            <span class="material-symbols-outlined text-[16px]">description</span>
+            <span class="font-code text-code-sm">architecture.md</span>
+            <button type="button" class="w-4 h-4 rounded-full flex items-center justify-center hover:bg-light-primary/20 text-light-primary transition-colors ml-0.5" title="关闭文件">
+              <span class="material-symbols-outlined text-[12px]">close</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- 右侧全屏与操作 -->
+        <div class="flex items-center gap-1 shrink-0">
+          <button type="button" class="w-7 h-7 rounded flex items-center justify-center text-light-on-surface-variant hover:text-light-on-surface hover:bg-light-surface-container transition-colors" title="进入全屏">
+            <span class="material-symbols-outlined text-[17px]">fullscreen</span>
+          </button>
+          <button type="button" class="w-7 h-7 rounded flex items-center justify-center text-light-on-surface-variant hover:text-light-on-surface hover:bg-light-surface-container transition-colors" title="收起工作区">
+            <span class="material-symbols-outlined text-[17px]">right_panel_close</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- 文件元信息卡片条 (Detail Header: architecture.md, 14 KB · Size, v4.2 · Revision, wsuser · Owner, edit · download · share) -->
+      <div class="px-4 py-3 border-b border-light-outline-variant bg-light-surface-container-low/70 flex items-center justify-between">
+        <div class="flex flex-col gap-1">
+          <div class="flex items-center gap-2">
+            <span class="material-symbols-outlined text-accent text-lg">description</span>
+            <h2 class="font-code text-headline-sm font-semibold text-light-on-surface">architecture.md</h2>
+            <span class="px-1.5 py-0.2 rounded text-[10px] font-label font-medium bg-light-surface-container text-light-on-surface-variant">Markdown Document</span>
+          </div>
+          <!-- 3 counts / metadata chips -->
+          <div class="flex items-center gap-3 text-[11px] text-light-on-surface-variant font-code">
+            <span>大小: <strong class="text-light-on-surface">14 KB</strong></span>
+            <span>·</span>
+            <span>版本: <strong class="text-light-on-surface">v4.2</strong></span>
+            <span>·</span>
+            <span>所有者: <strong class="text-light-on-surface">wsuser</strong></span>
+          </div>
+        </div>
+
+        <!-- 动作按钮：编辑、下载、分享 -->
+        <div class="flex items-center gap-1 text-light-on-surface-variant">
+          <button type="button" class="w-7 h-7 rounded flex items-center justify-center hover:bg-light-surface-container hover:text-light-on-surface transition-colors" title="编辑文档">
+            <span class="material-symbols-outlined text-[16px]">edit</span>
+          </button>
+          <button type="button" class="w-7 h-7 rounded flex items-center justify-center hover:bg-light-surface-container hover:text-light-on-surface transition-colors" title="下载文件">
+            <span class="material-symbols-outlined text-[16px]">download</span>
+          </button>
+          <button type="button" class="w-7 h-7 rounded flex items-center justify-center hover:bg-light-surface-container hover:text-light-on-surface transition-colors" title="分享">
+            <span class="material-symbols-outlined text-[16px]">share</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Markdown 渲染正文区 (Prose Block) -->
+      <div class="flex-1 overflow-y-auto p-5 text-light-on-surface font-body space-y-4">
+        
+        <!-- 一级大标题 -->
+        <div class="border-b border-light-outline-variant pb-2">
+          <h1 class="font-headline text-headline-lg font-bold text-light-on-surface tracking-tight">
+            Cortex Multi-Agent Topology
+          </h1>
+          <p class="text-body-sm text-light-on-surface-variant mt-1">
+            System architectural specification for multi-agent container orchestration.
+          </p>
+        </div>
+
+        <!-- 段落概述 -->
+        <p class="text-body-md text-light-on-surface leading-relaxed">
+          The system orchestrates specialized worker nodes inside a sandboxed Linux environment. Execution pipelines synchronize state across distributed memory buffers and persistent container storage.
+        </p>
+
+        <!-- 架构要点列表 (3 points) -->
+        <div class="bg-light-surface-container-low border border-light-outline-variant rounded-xl p-3.5 space-y-2">
+          <h3 class="font-headline text-headline-sm font-semibold text-light-on-surface flex items-center gap-2">
+            <span class="material-symbols-outlined text-light-primary text-[18px]">verified</span>
+            Core Architectural Principles
+          </h3>
+          <ul class="space-y-2 text-body-sm text-light-on-surface-variant pl-1">
+            <li class="flex items-start gap-2">
+              <span class="w-1.5 h-1.5 rounded-full bg-light-primary mt-2 shrink-0"></span>
+              <span><strong class="text-light-on-surface">Primary orchestrator</strong> manages sub-agent task queues and inter-agent message buses.</span>
+            </li>
+            <li class="flex items-start gap-2">
+              <span class="w-1.5 h-1.5 rounded-full bg-light-primary mt-2 shrink-0"></span>
+              <span><strong class="text-light-on-surface">Containerized workspace</strong> mounted at <code class="font-code text-code-sm text-light-primary">~/workspace</code> with non-root security context.</span>
+            </li>
+            <li class="flex items-start gap-2">
+              <span class="w-1.5 h-1.5 rounded-full bg-light-primary mt-2 shrink-0"></span>
+              <span><strong class="text-light-on-surface">Autonomous rollback</strong> enabled for failed command runs and breaking code mutations.</span>
+            </li>
+          </ul>
+        </div>
+
+        <!-- Markdown 代码块示例 -->
+        <div class="space-y-1.5">
+          <div class="flex items-center justify-between text-body-sm text-light-on-surface-variant font-code">
+            <span>topology_manifest.yaml</span>
+            <span class="text-[11px]">YAML</span>
+          </div>
+          <div class="bg-[#0f172a] text-[#f8fafc] rounded-lg p-3 font-code text-code-sm overflow-x-auto leading-relaxed">
+<pre class="font-code text-code-sm text-[#e2e8f0]"><code><span class="text-[#38bdf8]">version</span>: <span class="text-[#a5b4fc]">&#34;4.2&#34;</span>
+<span class="text-[#38bdf8]">orchestrator</span>:
+  <span class="text-[#38bdf8]">runtime</span>: <span class="text-[#a5b4fc]">&#34;linux-cortex-sandbox&#34;</span>
+  <span class="text-[#38bdf8]">user</span>: <span class="text-[#a5b4fc]">&#34;wsuser&#34;</span>
+  <span class="text-[#38bdf8]">mount_path</span>: <span class="text-[#a5b4fc]">&#34;/home/wsuser/workspace&#34;</span>
+  <span class="text-[#38bdf8]">health_check</span>:
+    <span class="text-[#38bdf8]">interval_ms</span>: <span class="text-[#f59e0b]">500</span>
+    <span class="text-[#38bdf8]">auto_rollback</span>: <span class="text-[#34d399]">true</span></code></pre>
+          </div>
+        </div>
+
+      </div>
+
+      <!-- 底部状态栏 -->
+      <div class="h-8 border-t border-light-outline-variant px-3.5 flex items-center justify-between bg-light-surface text-[11px] text-light-on-surface-variant font-code shrink-0">
+        <div class="flex items-center gap-2">
+          <span class="material-symbols-outlined text-[13px] text-success">check</span>
+          <span>UTF-8 · LF · Markdown 渲染预览</span>
+        </div>
+        <span>第 1-48 行 (共 120 行)</span>
+      </div>
+    </aside>
+
+  </div>
+
+
+</body></html>

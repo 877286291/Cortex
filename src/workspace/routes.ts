@@ -1,11 +1,13 @@
 import type { ApiRoute, ContextWithMastra } from '@mastra/core/server';
 import type { RequestContext } from '@mastra/core/request-context';
+import { timingSafeEqual } from 'node:crypto';
 import {
   uploadFile,
   listFiles,
   listTree,
   readWorkspaceFile,
   execInWorkspace,
+  upgradeAllWorkspaces,
   WorkspaceError,
   sanitizeUserId,
 } from './workspace';
@@ -155,10 +157,58 @@ const execRoute: ApiRoute = {
   },
 };
 
+/**
+ * Admin guard for workspace-management endpoints. Requires the static
+ * `CORTEX_ADMIN_TOKEN` (set via env) to match the `x-admin-token` header.
+ * There is no "admin" user in the user table, so this token is the gate.
+ */
+function requireAdminToken(c: any): void {
+  const expected = process.env.CORTEX_ADMIN_TOKEN ?? '';
+  if (!expected) {
+    throw Object.assign(new Error('admin token not configured (set CORTEX_ADMIN_TOKEN)'), {
+      status: 503,
+    });
+  }
+  const got = c.req.header?.('x-admin-token') ?? c.req.headers?.get?.('x-admin-token') ?? '';
+  const a = Buffer.from(String(got));
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !timingSafeEqual(a, b)) {
+    throw Object.assign(new Error('invalid admin token'), { status: 401 });
+  }
+}
+
+/**
+ * Bulk workspace upgrade: rebuilds every existing workspace container onto
+ * the current image version. Files survive because each user's home is a
+ * host bind mount, never part of the container layer.
+ *   POST /admin/workspace/upgrade   { dryRun?: boolean }
+ */
+const adminUpgradeRoute: ApiRoute = {
+  path: '/admin/workspace/upgrade',
+  method: 'POST',
+  handler: async (c: any) => {
+    try {
+      requireAdminToken(c);
+      const body = (await c.req.json().catch(() => ({}))) as { dryRun?: boolean };
+      const results = await upgradeAllWorkspaces({ dryRun: body.dryRun === true });
+      return json(200, {
+        ok: true,
+        currentVersion: process.env.CORTEX_WS_IMAGE_VERSION ?? 'v3',
+        dryRun: body.dryRun === true,
+        results,
+      });
+    } catch (e: any) {
+      const status = e?.status ?? 500;
+      return json(status, { error: e?.message ?? 'upgrade failed' });
+    }
+  },
+};
+
 export const workspaceRoutes: ApiRoute[] = [
   uploadRoute,
   listRoute,
   treeRoute,
   fileRoute,
   execRoute,
+  adminUpgradeRoute,
 ];

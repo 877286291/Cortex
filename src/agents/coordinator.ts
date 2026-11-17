@@ -1,7 +1,7 @@
 import { mainModel } from '../llm';
 import { plannerAgent } from './planner';
 import { makeDelegationTools } from './delegate';
-import { webSearchTool, calculatorTool, execTool } from '../tools';
+import { webSearchTool, fetchWebTool, dateTool, unitTool, userMemoryTool, calculatorTool, execTool } from '../tools';
 import { coordinatorInstructions } from './prompts';
 import { ContextCompressingAgent } from './context-compression';
 
@@ -11,7 +11,9 @@ import { ContextCompressingAgent } from './context-compression';
  * It is the agent the user talks to, and it is now self-sufficient:
  *   - answers conversationally,
  *   - runs shell commands in the user's workspace (exec),
- *   - searches the live web (webSearch) and does math (calculator),
+ *   - searches the live web (webSearch) and fetches page content (fetchWeb),
+ *   - does date/time math (date), unit conversions (unit), and arithmetic
+ *     (calculator),
  *   - delegates planning to the Planner (planTask).
  *
  * Heavy multi-tool research can still be delegated via planTask + the direct
@@ -26,5 +28,14 @@ export const coordinatorAgent = new ContextCompressingAgent({
   name: 'Cortex Coordinator',
   instructions: coordinatorInstructions,
   model: mainModel(),
-  tools: { planTask, webSearch: webSearchTool, calculator: calculatorTool, exec: execTool },
+  tools: {
+    planTask,
+    webSearch: webSearchTool,
+    fetchWeb: fetchWebTool,
+    date: dateTool,
+    unit: unitTool,
+    userMemory: userMemoryTool,
+    calculator: calculatorTool,
+    exec: execTool,
+  },
 });

@@ -3,6 +3,7 @@ import { promisify } from 'node:util';
 import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 
 const execFileAsync = promisify(execFileCb);
 
@@ -20,7 +21,27 @@ const execFileAsync = promisify(execFileCb);
  * container name and the host path, so it cannot escape via `..` / injection).
  */
 
-const IMAGE = process.env.CORTEX_WS_IMAGE ?? 'debian:trixie-slim';
+/**
+ * Workspace image. Built from `workspace.Dockerfile` (slim Debian + the tools
+ * an agent needs: python3, curl, git, …). The image is *versioned* so a future
+ * bump is detected on existing containers, which are then rebuilt with the new
+ * image — without touching user data, since it lives on the host bind mount,
+ * never in the container layer.
+ *
+ * Set `CORTEX_WS_IMAGE` to use a pre-built image tag instead of the local
+ * Dockerfile (e.g. a registry mirror of the same image).
+ */
+const IMAGE_VERSION = process.env.CORTEX_WS_IMAGE_VERSION ?? 'v3';
+const IMAGE = process.env.CORTEX_WS_IMAGE ?? `cortex-workspace:${IMAGE_VERSION}`;
+/** Label stamped on containers so we can tell which image built them. */
+const IMAGE_LABEL = 'cortex.workspace-image';
+/** Absolute path to the Dockerfile that defines the workspace image. */
+const WORKSPACE_DOCKERFILE = fileURLToPath(
+  new URL('../../workspace.Dockerfile', import.meta.url),
+);
+/** Build context for `docker build` (the repo root; the Dockerfile lives there). */
+const WORKSPACE_DOCKERFILE_CONTEXT = path.dirname(WORKSPACE_DOCKERFILE);
+
 const BASE =
   process.env.CORTEX_WORKSPACE_DIR ?? path.join(os.homedir(), '.cortex', 'workspaces');
 /** Home dir inside the container (= bind-mounted host dir). */
@@ -125,12 +146,156 @@ async function dockerExec(
   }
 }
 
+/**
+ * Build the workspace image from the local Dockerfile. Idempotent &
+ * cheap-to-skip: when `CORTEX_WS_IMAGE` points at a pre-built tag we don't
+ * build (the user is expected to have it); with the default local Dockerfile
+ * we build only when the image isn't present yet (checked by the caller).
+ */
+async function dockerBuild(): Promise<{ exit: number; stderr: string }> {
+  // A pre-built image is used as-is; skip the local build step.
+  if (process.env.CORTEX_WS_IMAGE) return { exit: 0, stderr: '' };
+  const args = ['build', '-f', WORKSPACE_DOCKERFILE, '-t', IMAGE];
+  // Optional mirror overrides for the build (e.g. CN deploys):
+  //   CORTEX_WS_APT_MIRROR=aliyun  → apt pulls from mirrors.aliyun.com
+  //   CORTEX_WS_PIP_INDEX=https://...  → pip mirror inside the image
+  if (process.env.CORTEX_WS_APT_MIRROR) args.push('--build-arg', `APT_MIRROR=${process.env.CORTEX_WS_APT_MIRROR}`);
+  if (process.env.CORTEX_WS_PIP_INDEX) {
+    args.push('--build-arg', `PIP_INDEX_URL=${process.env.CORTEX_WS_PIP_INDEX}`);
+  }
+  args.push(WORKSPACE_DOCKERFILE_CONTEXT);
+  const res = await docker(args, { timeout: 600_000, maxBuffer: 8 * 1024 * 1024 });
+  return { exit: res.exit, stderr: res.stderr };
+}
+
+/**
+ * Read the `cortex.workspace-image` label stamped on a container.
+ * Returns the version string, or null when the container is absent or
+ * unlabelled (e.g. a legacy container built before labels were introduced).
+ */
+async function containerImageVersion(name: string): Promise<string | null> {
+  const r = await docker([
+    'inspect',
+    '--format',
+    `{{index .Config.Labels "${IMAGE_LABEL}"}}`,
+    name,
+  ]);
+  if (r.exit !== 0) return null;
+  const v = r.stdout.trim();
+  return v ? v : null;
+}
+
+/**
+ * Read the source path of the container's bind mount (its workspace home).
+ * Returns null when the container has no bind mount (e.g. a legacy
+ * session-era container) or when the container is absent. Used to confirm a
+ * container is a *standard* per-user workspace before rebuilding it — we must
+ * never repoint a container at the wrong host dir.
+ */
+async function containerBindSource(name: string): Promise<string | null> {
+  const r = await docker([
+    'inspect',
+    '--format',
+    '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}\n{{end}}{{end}}',
+    name,
+  ]);
+  if (r.exit !== 0) return null;
+  const s = r.stdout.trim();
+  return s ? s : null;
+}
+
+/**
+ * Make the workspace image available locally, de-duplicated globally so that
+ * concurrent users never trigger two simultaneous builds/pulls of the same tag.
+ * - `CORTEX_WS_IMAGE` set → pre-built tag; pull if not present.
+ * - default → build from `workspace.Dockerfile` if not present.
+ */
+const imageCache = new Map<string, Promise<void>>();
+async function ensureImage(): Promise<void> {
+  const pending = imageCache.get(IMAGE);
+  if (pending) return pending;
+  const run = (async () => {
+    const present = await docker(['image', 'inspect', IMAGE]);
+    if (present.exit === 0) return; // already available
+    if (process.env.CORTEX_WS_IMAGE) {
+      const pull = await docker(['pull', IMAGE], { timeout: 300_000, maxBuffer: 4 * 1024 * 1024 });
+      if (pull.exit !== 0) throw new WorkspaceError(`failed to pull ${IMAGE}: ${pull.stderr}`);
+      return;
+    }
+    const b = await dockerBuild();
+    if (b.exit !== 0) throw new WorkspaceError(`failed to build ${IMAGE}: ${b.stderr}`);
+  })();
+  imageCache.set(IMAGE, run);
+  try {
+    await run;
+  } catch (e) {
+    imageCache.delete(IMAGE);
+    throw e;
+  }
+}
+
+/** Create the workspace container on the current image, stamped with its version label. */
+async function createContainer(name: string, dir: string): Promise<void> {
+  const create = await docker(
+    [
+      'run',
+      '-d',
+      '--name',
+      name,
+      '--label',
+      `${IMAGE_LABEL}=${IMAGE_VERSION}`,
+      '-v',
+      `${dir}:${WORKDIR}`,
+      '-w',
+      WORKDIR,
+      '-e',
+      'HOME=/home/workspace',
+      '--restart',
+      'unless-stopped',
+      IMAGE,
+      'sh',
+      '-c',
+      'sleep infinity',
+    ],
+    { timeout: 120_000 },
+  );
+  if (create.exit !== 0) throw new WorkspaceError(`failed to create workspace: ${create.stderr}`);
+}
+
+/**
+ * Rebuild a container on the current image. The bind-mounted home (`dir`) is
+ * untouched, so every user file survives; only the ephemeral container layer
+ * (OS + installed packages) is replaced. `docker stop` is idempotent.
+ */
+async function rebuildContainer(name: string, dir: string): Promise<void> {
+  await docker(['stop', name], { timeout: 30_000 });
+  const rm = await docker(['rm', name], { timeout: 30_000 });
+  if (rm.exit !== 0) throw new WorkspaceError(`failed to remove old workspace container: ${rm.stderr}`);
+  await createContainer(name, dir);
+}
+
+/** List all workspace container names (`cortex-ws-*`). */
+async function listWorkspaceContainerNames(): Promise<string[]> {
+  const r = await docker(['ps', '-a', '--filter', 'name=cortex-ws-', '--format', '{{.Names}}']);
+  if (r.exit !== 0) return [];
+  return r.stdout
+    .split('\n')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 /** In-memory de-dup so concurrent requests for the same user don't create two containers. */
 const ensureCache = new Map<string, Promise<void>>();
 
 /**
- * Ensure the user's workspace container exists and is running.
- * Idempotent: running → no-op; stopped → start; missing → pull image + create.
+ * Ensure the user's workspace container exists, is on the current image
+ * version, and is running.
+ *
+ *  - running on current version  → no-op (plus tool backfill for legacy imgs)
+ *  - stopped on current version  → start
+ *  - running/stopped on OLD version → rebuild on new image (files preserved:
+ *    the home dir is a bind mount, never in the container layer)
+ *  - missing                     → ensure image, then create
  */
 export async function ensureWorkspace(userId: string): Promise<void> {
   const key = sanitizeUserId(userId);
@@ -150,47 +315,28 @@ export async function ensureWorkspace(userId: string): Promise<void> {
       /* non-Linux or no chown — in-container chown below covers it */
     }
 
-    const state = await docker(['inspect', '--format', '{{.State.Running}}', name]);
-    if (state.exit === 0) {
-      if (state.stdout.trim() === 'true') {
-        await migrateWorkspaceUser(name); // idempotent
-        return;
-      }
-      const started = await docker(['start', name], { timeout: 30_000 });
-      if (started.exit !== 0) throw new WorkspaceError(`failed to start workspace: ${started.stderr}`);
-      await migrateWorkspaceUser(name); // idempotent
+    const exists = await docker(['inspect', name]);
+    if (exists.exit !== 0) {
+      // Missing → ensure the image is available, then create the container.
+      await ensureImage();
+      await createContainer(name, dir);
+      await migrateWorkspaceUser(name);
       return;
     }
 
-    // Missing → create. (Image pull can be slow on first use.)
-    const pull = await docker(['pull', IMAGE], { timeout: 300_000, maxBuffer: 4 * 1024 * 1024 });
-    if (pull.exit !== 0) throw new WorkspaceError(`failed to pull ${IMAGE}: ${pull.stderr}`);
-
-    const create = await docker(
-      [
-        'run',
-        '-d',
-        '--name',
-        name,
-        '-v',
-        `${dir}:${WORKDIR}`,
-        '-w',
-        WORKDIR,
-        '-e',
-        'HOME=/home/workspace',
-        '--restart',
-        'unless-stopped',
-        IMAGE,
-        'sh',
-        '-c',
-        'sleep infinity',
-      ],
-      { timeout: 120_000 },
-    );
-    if (create.exit !== 0) throw new WorkspaceError(`failed to create workspace: ${create.stderr}`);
-
-    // Ensure the regular user exists and owns its home (bind mount) inside.
-    await migrateWorkspaceUser(name);
+    // Existing container: rebuild if it's on an old image (or unlabelled
+    // legacy) — files survive via the bind mount; otherwise just start it.
+    const stale = await rebuildIfStale(name, dir, IMAGE_VERSION);
+    if (!stale) {
+      const running =
+        (await docker(['inspect', '--format', '{{.State.Running}}', name])).stdout.trim() === 'true';
+      if (!running) {
+        const started = await docker(['start', name], { timeout: 30_000 });
+        if (started.exit !== 0)
+          throw new WorkspaceError(`failed to start workspace: ${started.stderr}`);
+      }
+      await migrateWorkspaceUser(name); // idempotent
+    }
   })();
 
   ensureCache.set(key, run);
@@ -228,6 +374,129 @@ async function migrateWorkspaceUser(name: string): Promise<void> {
     // Non-fatal: commands may fall back to root; log for diagnosis.
     console.warn(`[workspace] migrateWorkspaceUser failed on ${name}: ${setup.stderr}`);
   }
+}
+
+/**
+ * Rebuild a container onto the target image version when its recorded
+ * version differs (or when it predates labelling — `null`). The bind mount
+ * is untouched, so the user's files survive; the old container layer is
+ * replaced. Returns true when a rebuild happened (caller then skips the
+ * start step, since createContainer leaves the container running).
+ */
+/**
+ * Shared rebuild guard + action. Safety first: we only rebuild when the
+ * container's bind source is exactly `dir` (our per-user home). A missing
+ * bind, or one pointing elsewhere, means this container is NOT a standard
+ * per-user workspace (e.g. a legacy session container) — repointing it would
+ * orphan its data, so we refuse to rebuild and return the reason instead.
+ */
+async function doRebuild(
+  name: string,
+  dir: string,
+  target: string,
+): Promise<{ rebuilt: boolean; skip?: string }> {
+  const ver = await containerImageVersion(name);
+  if (ver === target) return { rebuilt: false };
+  const bind = await containerBindSource(name);
+  if (bind !== dir) {
+    return { rebuilt: false, skip: `bind ${bind ?? 'missing'} ≠ expected ${dir}` };
+  }
+  await ensureImage();
+  await rebuildContainer(name, dir);
+  await migrateWorkspaceUser(name);
+  return { rebuilt: true };
+}
+
+async function rebuildIfStale(name: string, dir: string, target: string): Promise<boolean> {
+  const r = await doRebuild(name, dir, target);
+  if (r.skip) {
+    // An unexpected bind layout — don't silently start a container pointing at
+    // the wrong dir; surface it so an operator can fix the env.
+    console.warn(`[workspace] rebuild skipped for ${name}: ${r.skip}`);
+  }
+  return r.rebuilt;
+}
+
+/**
+ * Upgrade a single user's workspace in place. Used by the admin endpoint and
+ * by `ensureWorkspace` on version drift. Idempotent: already-current → no-op.
+ * `dryRun` reports what would happen without mutating Docker state.
+ */
+export async function upgradeWorkspace(
+  userId: string,
+  opts: { dryRun?: boolean } = {},
+): Promise<WorkspaceUpgradeResult> {
+  const key = sanitizeUserId(userId);
+  const name = containerName(key);
+  const dir = hostDir(key);
+  const ver = await containerImageVersion(name); // null → missing or unlabelled
+  const from = ver;
+  const to = IMAGE_VERSION;
+
+  if (opts.dryRun) {
+    // Read-only: report what a real upgrade would do, without touching Docker.
+    const bind = await containerBindSource(name);
+    return {
+      user: key,
+      from,
+      to,
+      rebuilt: false,
+      skipped: bind !== dir ? `bind ${bind ?? 'missing'} ≠ expected ${dir}` : undefined,
+    };
+  }
+
+  const r = await doRebuild(name, dir, to);
+  if (r.skip) {
+    return { user: key, from, to, rebuilt: false, skipped: r.skip };
+  }
+  if (r.rebuilt) {
+    await fs.mkdir(path.join(dir, 'uploads'), { recursive: true });
+  }
+  return { user: key, from, to, rebuilt: r.rebuilt };
+}
+
+/**
+ * Upgrade every workspace container to the current image version.
+ * Returns one line per container (missing containers are created on first
+ * use, so only *existing* stale ones are rebuilt here).
+ */
+export interface WorkspaceUpgradeResult {
+  user: string;
+  from: string | null;
+  to: string;
+  rebuilt: boolean;
+  /** Present when we intentionally did NOT rebuild (e.g. non-standard bind). */
+  skipped?: string;
+  error?: string;
+}
+
+export async function upgradeAllWorkspaces(
+  opts: { dryRun?: boolean } = {},
+): Promise<WorkspaceUpgradeResult[]> {
+  const names = await listWorkspaceContainerNames();
+  const out: WorkspaceUpgradeResult[] = [];
+  for (const name of names) {
+    const userId = name.startsWith('cortex-ws-') ? name.slice('cortex-ws-'.length) : name;
+    try {
+      const r = await upgradeWorkspace(userId, opts);
+      out.push({
+        user: r.user,
+        from: r.from,
+        to: r.to,
+        rebuilt: r.rebuilt,
+        skipped: r.skipped,
+      });
+    } catch (e) {
+      out.push({
+        user: userId,
+        from: null,
+        to: IMAGE_VERSION,
+        rebuilt: false,
+        error: e instanceof Error ? e.message : String(e),
+      });
+    }
+  }
+  return out;
 }
 
 /**

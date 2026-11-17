@@ -1,6 +1,7 @@
 import { memo, useState, useEffect, type ReactNode } from 'react';
-import { Copy, ThumbsUp, ThumbsDown, RotateCw, MoreHorizontal, ChevronRight, Zap, Brain, Wrench } from 'lucide-react';
+import { Copy, Check, RotateCw, MoreHorizontal, ChevronRight, Zap, Brain, Wrench, GitBranch, SearchCheck, TerminalSquare, Gauge } from 'lucide-react';
 import { useDismiss } from '@/use-dismiss';
+import { copyText } from '@/copy-text';
 
 /** 从 AG-UI 消息里安全取文本 */
 function contentText(content: unknown): string {
@@ -18,7 +19,60 @@ function contentText(content: unknown): string {
   return '';
 }
 
-/* ── 轻量 markdown → React（段落/标题/列表/表格/行内代码/加粗/代码块） ── */
+/* ── 轻量 markdown → React（段落/标题/列表/表格/行内代码/加粗/链接/代码块） ── */
+
+/** 安全的链接目标：仅 http(s)，其余一律当纯文本。 */
+function safeHref(u: string): string | null {
+  const t = u.trim();
+  if (/^https?:\/\//i.test(t)) return t;
+  return null;
+}
+
+/** 渲染一段含链接的文本：[text](url) 显式链接 + 裸 URL 自动转链接。 */
+function renderWithLinks(text: string, keyPrefix: string, searchQuery = ''): ReactNode[] {
+  const nodes: ReactNode[] = [];
+  // [text](url)  或  裸 URL（https?://…，避免把中文/标点吞进链接）
+  const re =
+    /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|((?:https?:\/\/)[^\s<>()\u4e00-\u9fff]+[^\s.,;:!?)\u4e00-\u9fff])/g;
+  let last = 0;
+  let m: RegExpExecArray | null;
+  let k = 0;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) nodes.push(highlight(text.slice(last, m.index), searchQuery, `${keyPrefix}t${k++}`));
+    if (m[1] && m[2]) {
+      // 显式 [text](url)
+      nodes.push(
+        <a
+          key={`${keyPrefix}a${k++}`}
+          href={safeHref(m[2]) ?? m[2]}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="chat-link"
+        >
+          {highlight(m[1], searchQuery, `${keyPrefix}at${k}`)}
+        </a>,
+      );
+    } else if (m[3]) {
+      const url = m[3];
+      const clean = url.replace(/[),;:!?]+$/, '');
+      nodes.push(
+        <a
+          key={`${keyPrefix}a${k++}`}
+          href={safeHref(clean) ?? url}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="chat-link"
+        >
+          {highlight(clean, searchQuery, `${keyPrefix}au${k}`)}
+        </a>,
+      );
+    }
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) nodes.push(highlight(text.slice(last), searchQuery, `${keyPrefix}t${k++}`));
+  return nodes;
+}
+
 function renderInline(text: string, keyPrefix: string, searchQuery = ''): ReactNode[] {
   const nodes: ReactNode[] = [];
   const re = /(`[^`]+`)|(\*\*[^*]+\*\*)/g;
@@ -26,12 +80,12 @@ function renderInline(text: string, keyPrefix: string, searchQuery = ''): ReactN
   let m: RegExpExecArray | null;
   let k = 0;
   while ((m = re.exec(text)) !== null) {
-    if (m.index > last) nodes.push(highlight(text.slice(last, m.index), searchQuery, `${keyPrefix}t${k}`));
+    if (m.index > last) nodes.push(...renderWithLinks(text.slice(last, m.index), `${keyPrefix}s${k}`, searchQuery));
     if (m[1]) nodes.push(<code key={`${keyPrefix}c${k++}`} className="chat-code">{m[1].slice(1, -1)}</code>);
     else nodes.push(<strong key={`${keyPrefix}b${k++}`}>{m[2].slice(2, -2)}</strong>);
     last = m.index + m[0].length;
   }
-  if (last < text.length) nodes.push(highlight(text.slice(last), searchQuery, `${keyPrefix}t${k}`));
+  if (last < text.length) nodes.push(...renderWithLinks(text.slice(last), `${keyPrefix}s${k}`, searchQuery));
   return nodes;
 }
 
@@ -160,14 +214,59 @@ function fmtDuration(ms: number): string {
   return r ? `${m}m${r}s` : `${m}m`;
 }
 
-/* 头部：圆形 logo + 名称（WorkBuddy cr-agent__header） */
+/* 欢迎屏（新会话/空线程时替代默认欢迎屏：标题 + 提示，composer 由 CopilotChat 底部槽位提供） */
+const WELCOME_SUGGESTIONS = [
+  { icon: Brain, title: '帮我梳理一下', desc: '把一份长文档提炼成要点清单' },
+  { icon: Wrench, title: '写段脚本', desc: '生成处理数据的 Python 脚本' },
+  { icon: GitBranch, title: '分析这段代码', desc: '找出潜在问题并给出修改建议' },
+  { icon: SearchCheck, title: '查个资料', desc: '联网搜索并总结可靠来源' },
+] as const;
+
+export function ChatWelcome() {
+  return (
+    <div className="min-h-full flex flex-col items-center justify-center px-8 py-10">
+      <div className="w-full max-w-[900px] flex flex-col items-center">
+        <div className="mb-5 flex h-14 w-14 items-center justify-center rounded-2xl bg-primary-soft text-primary-soft-fg shadow-sm">
+          <Zap className="h-7 w-7" fill="currentColor" />
+        </div>
+        <h1 className="font-display text-[32px] font-bold text-ink leading-[44px] tracking-tight">
+          Cortex，我帮你
+        </h1>
+        <p className="mt-3 text-[15px] text-ink-soft">
+          在下方输入想做的事——查询、计算、写代码、跑命令，我都会帮你完成。
+        </p>
+
+        <div className="mt-10 grid w-full max-w-[760px] grid-cols-1 gap-3 sm:grid-cols-2">
+          {WELCOME_SUGGESTIONS.map((s) => (
+            <button
+              key={s.title}
+              type="button"
+              onClick={() => window.dispatchEvent(new CustomEvent('cortex:welcome-suggest', { detail: s.desc }))}
+              className="group flex items-start gap-3 rounded-2xl border border-line-soft bg-surface px-4 py-3.5 text-left transition-all hover:border-primary/40 hover:bg-primary-soft/40"
+            >
+              <span className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-surface-2 text-ink-soft transition-colors group-hover:bg-white group-hover:text-primary">
+                <s.icon className="h-4 w-4" />
+              </span>
+              <span className="min-w-0">
+                <span className="block text-[14px] font-medium text-ink">{s.title}</span>
+                <span className="mt-0.5 block text-[12.5px] leading-relaxed text-ink-soft">{s.desc}</span>
+              </span>
+            </button>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* 头部：方形主色 logo + 名称（Stitch 设计稿：rounded 方块 + Cortex 主色） */
 function AgentHeader() {
   return (
     <div className="flex items-center gap-2.5">
-      <div className="w-6 h-6 rounded-full bg-black flex items-center justify-center shrink-0">
-        <Zap className="w-3.5 h-3.5 text-white" />
+      <div className="h-5 w-5 rounded bg-primary text-primary-fg flex items-center justify-center shrink-0">
+        <Zap className="w-3 h-3" fill="currentColor" />
       </div>
-      <span className="text-[14px] font-semibold text-black/90 tracking-tight">Cortex</span>
+      <span className="text-[13px] font-semibold text-primary tracking-tight">Cortex</span>
     </div>
   );
 }
@@ -182,11 +281,11 @@ function ThinkingBody({ startedAt }: { startedAt: number | undefined }) {
   const sec = Math.max(0, Math.floor((Date.now() - (startedAt ?? Date.now())) / 1000));
   return (
     <div>
-      <div className="mt-1.5 text-[13px] text-black/40">已处理 {sec}s</div>
-      <div className="mt-1 flex items-center gap-2 text-[13px] text-black/40">
-        <span className="w-1.5 h-1.5 rounded-full bg-black/35 animate-pulse" />
+      <div className="mt-1.5 text-[13px] text-ink-soft">已处理 {sec}s</div>
+      <div className="mt-1 flex items-center gap-2 text-[13px] text-ink-soft">
+        <span className="w-1.5 h-1.5 rounded-full bg-primary animate-pulse" />
         思考中
-        <span className="inline-block w-[2px] h-[14px] bg-black/40 animate-pulse rounded-full" />
+        <span className="inline-block w-[2px] h-[14px] bg-primary/50 animate-pulse rounded-full" />
       </div>
     </div>
   );
@@ -259,9 +358,9 @@ function MiniCollapse({ icon, title, defaultOpen = false, children }: { icon: Re
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="w-full h-[26px] flex items-center gap-2 text-[15px] text-black/55 hover:text-black/80 transition-colors text-left"
+        className="w-full h-[26px] flex items-center gap-2 text-[15px] text-ink-soft hover:text-ink transition-colors text-left"
       >
-        <ChevronRight className={`w-3.5 h-3.5 shrink-0 text-black/40 transition-transform ${open ? 'rotate-90' : ''}`} />
+        <ChevronRight className={`w-3.5 h-3.5 shrink-0 text-ink-faint transition-transform ${open ? 'rotate-90' : ''}`} />
         {icon}
         <span className="truncate">{title}</span>
       </button>
@@ -270,47 +369,56 @@ function MiniCollapse({ icon, title, defaultOpen = false, children }: { icon: Re
   );
 }
 
-/* 单个过程行：深度思考 或 工具调用（各自可展开看原文 / 参数 / 返回） */
+/* 单个过程行：深度思考 或 工具调用（设计稿：工具调用=独立卡片，头=图标+名称+状态，体=参数+输出） */
 function ProcessRow({ item }: { item: ProcessItem }) {
   if (item.kind === 'reasoning') {
     return (
-      <MiniCollapse icon={<Brain className="w-4 h-4 shrink-0 text-black/35" />} title="深度思考">
-        <p className="text-[13px] leading-relaxed text-black/45 whitespace-pre-wrap">{capText(item.text, 2500)}</p>
+      <MiniCollapse icon={<Brain className="w-4 h-4 shrink-0 text-ink-faint" />} title="深度思考">
+        <p className="text-[13px] leading-relaxed text-ink-soft whitespace-pre-wrap">{capText(item.text, 2500)}</p>
       </MiniCollapse>
     );
   }
   const { label, detail } = toolCallLabel(item.tc);
   return (
-    <MiniCollapse
-      icon={<Wrench className="w-4 h-4 shrink-0 text-black/35" />}
-      title={
-        <>
-          {label}
-          {detail ? ` ${detail}` : ''}
-        </>
-      }
-    >
-      <div className="space-y-2">
-        {item.tc.args ? (
-          <div>
-            <div className="text-[11px] text-black/35 mb-1">调用参数</div>
-            <pre className= "chat-pre !py-2 !text-[12px]">{prettyArgs(item.tc.args)}</pre>
-          </div>
-        ) : null}
+    <div className="border border-line-soft bg-surface-2 rounded-xl p-3.5 flex flex-col gap-2.5">
+      {/* 卡片头：图标 + 工具调用名 + 状态 */}
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <Wrench className="w-4 h-4 shrink-0 text-info" />
+          <span className="text-[13px] font-semibold text-ink truncate">
+            工具调用：{label}
+            {detail ? <span className="text-ink-soft font-normal"> {detail}</span> : null}
+          </span>
+        </div>
         {item.result ? (
-          <div>
-            <div className="text-[11px] text-black/35 mb-1">返回结果</div>
-            <div className="rounded-lg bg-[#f7f7f7] px-3 py-2 text-[12px] leading-relaxed text-black/60 whitespace-pre-wrap max-h-60 overflow-y-auto">
-              {capText(item.result, 3000)}
-            </div>
-          </div>
+          <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-ok shrink-0">
+            <span className="w-1.5 h-1.5 rounded-full bg-ok" />
+            已完成
+          </span>
         ) : (
-          <div className="text-[12px] text-black/40 flex items-center gap-2">
-            <span className="w-1.5 h-1.5 rounded-full bg-black/35 animate-pulse" /> 运行中…
-          </div>
+          <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-primary shrink-0">
+            <span className="w-1.5 h-1.5 rounded-full bg-primary animate-pulse" />
+            执行中
+          </span>
         )}
       </div>
-    </MiniCollapse>
+      {/* 调用参数（默认收起，展开看原文） */}
+      {item.tc.args ? (
+        <MiniCollapse icon={<GitBranch className="w-3.5 h-3.5 shrink-0 text-ink-faint" />} title="调用参数">
+          <pre className="chat-pre !rounded-lg !py-2 !text-[12px]">{prettyArgs(item.tc.args)}</pre>
+        </MiniCollapse>
+      ) : null}
+      {/* 返回结果 */}
+      {item.result ? (
+        <div className="rounded-lg bg-surface border border-line-soft/60 px-3 py-2 text-[12px] leading-relaxed text-ink whitespace-pre-wrap max-h-60 overflow-y-auto">
+          {capText(item.result, 3000)}
+        </div>
+      ) : (
+        <div className="text-[12px] text-ink-soft flex items-center gap-2">
+          <span className="w-1.5 h-1.5 rounded-full bg-primary animate-pulse" /> 运行中…
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -326,10 +434,10 @@ function ProcessCollapse({ items, running, elapsedMs }: { items: ProcessItem[]; 
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="w-full h-[26px] flex items-center gap-2 text-[13px] text-black/50 hover:text-black/80 transition-colors"
+        className="w-full h-[26px] flex items-center gap-2 text-[13px] text-ink-soft hover:text-ink transition-colors"
       >
-        <ChevronRight className={`w-3.5 h-3.5 shrink-0 text-black/40 transition-transform ${open ? 'rotate-90' : ''}`} />
-        <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${running ? 'bg-black/35 animate-pulse' : 'bg-black/40'}`} />
+        <ChevronRight className={`w-3.5 h-3.5 shrink-0 text-ink-faint transition-transform ${open ? 'rotate-90' : ''}`} />
+        <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${running ? 'bg-primary animate-pulse' : 'bg-ok'}`} />
         <span>{title}</span>
       </button>
       {open && (
@@ -343,86 +451,73 @@ function ProcessCollapse({ items, running, elapsedMs }: { items: ProcessItem[]; 
   );
 }
 
-/* ── 助手消息操作行（对照 WorkBuddy：24px 图标，左对齐） ── */
+/* ── 助手消息操作行：复制/重新生成/更多（无点赞；状态与耗时已在顶部思考行显示） ── */
 function AssistantActions({ text, messageId }: { text: string; messageId: string }) {
   const [open, setOpen] = useState(false);
-  const [vote, setVote] = useState<'up' | 'down' | null>(null);
+  const [copied, setCopied] = useState(false);
   const box = useDismiss(open, () => setOpen(false));
-  const doCopy = () => {
-    if (text) navigator.clipboard?.writeText(text).catch(() => {});
+  const doCopy = async () => {
+    const ok = await copyText(text);
+    if (ok) {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    }
   };
-  const doCopyId = () => {
-    navigator.clipboard?.writeText(messageId).catch(() => {});
+  const doCopyId = async () => {
+    await copyText(messageId);
     setOpen(false);
   };
   const btn =
-    'h-6 w-6 rounded-md hover:bg-[#f2f2f2] flex items-center justify-center text-black/50 hover:text-black/80 transition-colors';
+    'h-7 w-7 rounded-lg hover:bg-surface-3 flex items-center justify-center text-ink-soft hover:text-ink transition-colors';
   return (
-    <div className="flex items-center gap-0.5 pt-1 relative" ref={box}>
-      <button type="button" className={btn} onClick={doCopy} title="复制">
-        <Copy className="w-4 h-4" />
-      </button>
-      <button
-        type="button"
-        className={`${btn} ${vote === 'up' ? 'text-black' : ''}`}
-        onClick={() => setVote((v) => (v === 'up' ? null : 'up'))}
-        title="点赞"
-      >
-        <ThumbsUp className={`w-4 h-4 ${vote === 'up' ? 'fill-black/10' : ''}`} />
-      </button>
-      <button
-        type="button"
-        className={`${btn} ${vote === 'down' ? 'text-black' : ''}`}
-        onClick={() => setVote((v) => (v === 'down' ? null : 'down'))}
-        title="点踩"
-      >
-        <ThumbsDown className={`w-4 h-4 ${vote === 'down' ? 'fill-black/10' : ''}`} />
-      </button>
-      <button
-        type="button"
-        className={btn}
-        title="重新生成（TODO(backend)：需接 Mastra 重新生成语义）"
-      >
-        <RotateCw className="w-4 h-4" />
-      </button>
-      <div className="relative">
+    <div className="flex items-center justify-start pt-2 relative" ref={box}>
+      <div className="flex items-center gap-0.5 shrink-0">
         <button
           type="button"
-          className={`${btn} ${open ? 'bg-[#f2f2f2] text-black/80' : ''}`}
-          onClick={() => setOpen((v) => !v)}
-          title="更多操作"
+          className={`${btn} ${copied ? 'text-ok' : ''}`}
+          onClick={() => void doCopy()}
+          title={copied ? '已复制' : '复制'}
         >
-          <MoreHorizontal className="w-4 h-4" />
+          {copied ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
         </button>
-        {open && (
-          <div className="absolute bottom-9 left-0 w-48 rounded-xl border border-[#e6e6e6] bg-white shadow-[0_8px_24px_-8px_rgba(0,0,0,0.12)] p-1.5 z-30">
-            <button
-              type="button"
-              onClick={() => {
-                doCopy();
-                setOpen(false);
-              }}
-              className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-[#f7f7f7] text-sm text-black/90 transition-colors"
-            >
-              <Copy className="w-4 h-4 text-black/50" /> 复制消息
-            </button>
-            <button
-              type="button"
-              onClick={() => setOpen(false)}
-              className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-[#f7f7f7] text-sm text-black/90 transition-colors"
-            >
-              <ThumbsDown className="w-4 h-4 text-black/50" /> 提交反馈
-              <span className="ml-auto text-[10px] text-black/30 font-mono">TODO(backend)</span>
-            </button>
-            <button
-              type="button"
-              onClick={doCopyId}
-              className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-[#f7f7f7] text-sm text-black/90 transition-colors"
-            >
-              <Copy className="w-4 h-4 text-black/50" /> 复制请求 ID
-            </button>
-          </div>
-        )}
+        <button
+          type="button"
+          className={btn}
+          title="重新生成（TODO(backend)：需接 Mastra 重新生成语义）"
+        >
+          <RotateCw className="w-4 h-4" />
+        </button>
+        <div className="relative">
+          <button
+            type="button"
+            className={`${btn} ${open ? 'bg-surface-3 text-ink' : ''}`}
+            onClick={() => setOpen((v) => !v)}
+            title="更多操作"
+          >
+            <MoreHorizontal className="w-4 h-4" />
+          </button>
+          {open && (
+            <div className="absolute bottom-9 left-0 w-48 rounded-xl border border-line-soft bg-surface shadow-[0_8px_24px_-8px_rgba(15,23,42,0.12)] p-1.5 z-30">
+              <button
+                type="button"
+                onClick={() => {
+                  doCopy();
+                  setOpen(false);
+                }}
+                className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-surface-3 text-sm text-ink transition-colors"
+              >
+                <Copy className="w-4 h-4 text-ink-soft" /> 复制消息
+              </button>
+              <button
+                type="button"
+                onClick={doCopyId}
+                className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg hover:bg-surface-3 text-sm text-ink transition-colors"
+              >
+                <Copy className="w-4 h-4 text-ink-soft" /> 复制请求 ID
+              </button>
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );
@@ -545,15 +640,16 @@ export const ChatMessageView = memo(function ChatMessageView({
     return e != null ? e - s : Date.now() - s;
   };
 
+  if (!hasMessages) return <ChatWelcome />;
+
   return (
     <div className="max-w-[835px] mx-auto px-8 py-6 space-y-7">
-      {!hasMessages ? null : (
-        <>
+      <>
           {groups.map((g) => {
             if (g.kind === 'user') {
               return (
-                <div key={g.id} className="flex justify-end">
-                  <div className="bg-[#f2f2f2] text-black/90 text-[13px] leading-[19px] px-3 py-2 rounded-[16px_16px_0_0] max-w-[85%]">
+                <div key={g.id} className="flex flex-col items-end gap-1.5">
+                  <div className="bg-surface-4 text-ink text-[14px] leading-relaxed px-4 py-3 rounded-2xl rounded-tr-md max-w-[85%]">
                     {searchQuery ? highlight(g.text, searchQuery, `u${g.id}`) : g.text}
                   </div>
                 </div>
@@ -568,7 +664,7 @@ export const ChatMessageView = memo(function ChatMessageView({
             return (
               <div key={g.id}>
                 <AgentHeader />
-                <div className="mt-1.5 text-[15px] leading-[1.75] text-black/90">
+                <div className="mt-1.5 text-[15px] leading-[1.75] text-ink">
                   {/* 过程轨迹：按时序的思考 + 工具调用（对照 WorkBuddy cr-collapse 外层，默认收起） */}
                   {g.items.length ? <ProcessCollapse items={g.items} running={isCurrent && running} elapsedMs={elapsed} /> : null}
                   {/* 正文（15px / 行高 1.75，对照 WorkBuddy cr-markdown p） */}
@@ -578,8 +674,10 @@ export const ChatMessageView = memo(function ChatMessageView({
                     <ChatMarkdown content={g.text} searchQuery={searchQuery} />
                   ) : null}
                 </div>
-                {/* 底部操作行 + 状态：本轮已结束且有文字 → 显示真实耗时 */}
-                {!running && g.text ? <AssistantActions text={g.text} messageId={g.id} /> : null}
+                {/* 底部操作行（复制/重新生成/更多），本轮结束且有文字时显示 */}
+                {!running && g.text ? (
+                  <AssistantActions text={g.text} messageId={g.id} />
+                ) : null}
               </div>
             );
           })}
@@ -590,8 +688,7 @@ export const ChatMessageView = memo(function ChatMessageView({
               <ThinkingBody startedAt={startedAt} />
             </div>
           ) : null}
-        </>
-      )}
+      </>
     </div>
   );
 });

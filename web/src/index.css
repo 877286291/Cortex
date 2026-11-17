@@ -4,85 +4,124 @@
 @import "@copilotkit/react-core/v2/styles.css";
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
-@import "@fontsource-variable/geist";
-@import "@fontsource-variable/inter";
+
+/* Cortex Modern Tech design system fonts (Stitch) */
+@import "@fontsource/instrument-sans/400.css";
+@import "@fontsource/instrument-sans/500.css";
+@import "@fontsource/instrument-sans/600.css";
+@import "@fontsource/instrument-sans/700.css";
+@import "@fontsource/wix-madefor-display/500.css";
+@import "@fontsource/wix-madefor-display/600.css";
+@import "@fontsource/wix-madefor-display/700.css";
+@import "@fontsource/source-code-pro/400.css";
+@import "@fontsource/source-code-pro/500.css";
 
 @custom-variant dark (&:is(.dark *));
 
-@theme {
-  --font-sans:
-    "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC",
-    "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
-  --font-mono:
-    "JetBrains Mono", "Fira Code", Menlo, Monaco, Consolas, monospace;
-}
-
+/*
+ * ── Cortex Modern Tech tokens（来源：docs/stitch_cortex_ai_agent_workspace
+ *    /cortex_workbench_design_system.md）──
+ * 浅主题：porcelain 白 + slate 灰阶层级 + electric-indigo 主色
+ * 深主题：obsidian-slate 底 + 亮 indigo 主色
+ */
 :root {
   color-scheme: light;
-  --background:
-    oklch(1 0 0);
-  --foreground:
-    oklch(0.145 0 0);
-  --card:
-    oklch(1 0 0);
-  --card-foreground:
-    oklch(0.145 0 0);
-  --popover:
-    oklch(1 0 0);
-  --popover-foreground:
-    oklch(0.145 0 0);
-  --primary:
-    oklch(0.559 0.211 263.99);
-  --primary-foreground:
-    oklch(1 0 0);
-  --secondary:
-    oklch(0.97 0 0);
-  --secondary-foreground:
-    oklch(0.205 0 0);
-  --muted:
-    oklch(0.97 0 0);
-  --muted-foreground:
-    oklch(0.556 0 0);
-  --accent:
-    oklch(0.965 0.016 256.788);
-  --accent-foreground:
-    oklch(0.45 0.13 263.9);
-  --destructive:
-    oklch(0.577 0.245 27.325);
-  --border:
-    oklch(0.922 0 0);
-  --input:
-    oklch(0.922 0 0);
-  --ring:
-    oklch(0.559 0.211 263.99);
-  --chart-1:
-    oklch(0.87 0 0);
-  --chart-2:
-    oklch(0.556 0 0);
-  --chart-3:
-    oklch(0.439 0 0);
-  --chart-4:
-    oklch(0.371 0 0);
-  --chart-5:
-    oklch(0.269 0 0);
-  --radius:
-    0.625rem;
-  --sidebar:
-    oklch(0.985 0 0);
-  --sidebar-foreground:
-    oklch(0.145 0 0);
-  --sidebar-primary:
-    oklch(0.205 0 0);
-  --sidebar-primary-foreground:
-    oklch(0.985 0 0);
-  --sidebar-accent:
-    oklch(0.97 0 0);
-  --sidebar-accent-foreground:
-    oklch(0.205 0 0);
-  --sidebar-border:
-    oklch(0.922 0 0);
-  --sidebar-ring:
-    oklch(0.708 0 0);
+  /* 主色（浅） */
+  --primary: #4338ca;
+  --primary-fg: #ffffff;
+  --primary-soft: #eef2ff;
+  --primary-soft-fg: #312e81;
+  /* 表面层级（浅） */
+  --surface: #fafafc;
+  --surface-2: #f4f5f8;
+  --surface-3: #eceef2;
+  --surface-4: #e2e5eb;
+  /* 文字（浅） */
+  --ink: #0f172a;
+  --ink-soft: #64748b;
+  --ink-faint: #94a3b8;
+  /* 描边（浅） */
+  --line: #cbd5e1;
+  --line-soft: #e2e8f0;
+  /* 语义色 */
+  --ok: #10b981;
+  --warn: #f59e0b;
+  --err: #ef4444;
+  --info: #3b82f6;
+  --accent: #06b6d4;
+  /* 终端（深色，与主题无关） */
+  --term-bg: #0d1117;
+  --term-text: #c9d1d9;
+  --term-dim: #8b949e;
+  --term-prompt: #58a6ff;
+  --term-err: #f0883e;
+  --term-ok: #7ee787;
+  --term-line: #30363d;
+}
+
+.dark {
+  color-scheme: dark;
+  /* 主色（深） */
+  --primary: #818cf8;
+  --primary-fg: #1e1b4b;
+  --primary-soft: #312e81;
+  --primary-soft-fg: #eef2ff;
+  /* 表面层级（深） */
+  --surface: #0b0f17;
+  --surface-2: #111622;
+  --surface-3: #182030;
+  --surface-4: #222d42;
+  /* 文字（深） */
+  --ink: #f8fafc;
+  --ink-soft: #94a3b8;
+  --ink-faint: #64748b;
+  /* 描边（深） */
+  --line: #334155;
+  --line-soft: #1e293b;
+  /* 语义色（深：提亮一档保证对比） */
+  --ok: #34d399;
+  --warn: #fbbf24;
+  --err: #f87171;
+  --info: #60a5fa;
+  --accent: #22d3ee;
+}
+
+/* token → Tailwind 工具类（bg-surface / text-ink / border-line-soft / bg-primary …） */
+@theme inline {
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-surface-3: var(--surface-3);
+  --color-surface-4: var(--surface-4);
+  --color-ink: var(--ink);
+  --color-ink-soft: var(--ink-soft);
+  --color-ink-faint: var(--ink-faint);
+  --color-line: var(--line);
+  --color-line-soft: var(--line-soft);
+  --color-primary: var(--primary);
+  --color-primary-fg: var(--primary-fg);
+  --color-primary-soft: var(--primary-soft);
+  --color-primary-soft-fg: var(--primary-soft-fg);
+  --color-ok: var(--ok);
+  --color-warn: var(--warn);
+  --color-err: var(--err);
+  --color-info: var(--info);
+  --color-accent: var(--accent);
+  --color-term-bg: var(--term-bg);
+  --color-term-text: var(--term-text);
+  --color-term-dim: var(--term-dim);
+  --color-term-prompt: var(--term-prompt);
+  --color-term-err: var(--term-err);
+  --color-term-ok: var(--term-ok);
+  --color-term-line: var(--term-line);
+  --font-sans:
+    "Instrument Sans", -apple-system, BlinkMacSystemFont, "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+  --font-display:
+    "Wix Madefor Display", "Instrument Sans", -apple-system, BlinkMacSystemFont,
+    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono:
+    "Source Code Pro", "JetBrains Mono", "Fira Code", Menlo, Monaco, Consolas,
+    monospace;
 }
 
 * {
@@ -103,25 +142,27 @@ body {
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
   font-family: var(--font-sans);
+  background: var(--surface);
+  color: var(--ink);
 }
 
-/* ── CopilotKit v2 chat: cobalt brand ────────────────────────────── */
+/* ── CopilotKit v2 chat：跟随 token，不再写死 cobalt ─────────────── */
 [data-copilotkit] {
-  --primary: #2563eb;
-  --primary-foreground: #ffffff;
-  --ring: #2563eb;
-  --background: #ffffff;
-  --foreground: #0f172a;
-  --muted-foreground: #64748b;
-  --border: #e2e8f0;
-  --input: #e2e8f0;
-  --accent: #eff6ff;
-  --accent-foreground: #1d4ed8;
+  --primary: var(--primary);
+  --primary-foreground: var(--primary-fg);
+  --ring: var(--primary);
+  --background: var(--surface);
+  --foreground: var(--ink);
+  --muted-foreground: var(--ink-soft);
+  --border: var(--line-soft);
+  --input: var(--line-soft);
+  --accent: var(--primary-soft);
+  --accent-foreground: var(--primary-soft-fg);
   --font-sans: var(--font-sans);
   --font-mono: var(--font-mono);
 }
 
-/* 精简滚动条（与设计稿一致：4px 圆角） */
+/* 精简滚动条（4px 圆角，主题自适应） */
 ::-webkit-scrollbar {
   width: 4px;
   height: 4px;
@@ -130,184 +171,26 @@ body {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #e2e8f0;
+  background: var(--line);
   border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #cbd5e1;
+  background: var(--ink-faint);
 }
-
-/* 状态点呼吸动画 */
-@keyframes pulse-subtle {
-  0%,
-  100% {
-    opacity: 1;
-    transform: scale(1);
-  }
-  50% {
-    opacity: 0.6;
-    transform: scale(0.96);
-  }
+/* 深色终端里的滚动条 */
+.term-scroll::-webkit-scrollbar-thumb {
+  background: #30363d;
 }
-.animate-pulse-subtle {
-  animation: pulse-subtle 2.5s infinite ease-in-out;
-}
-
-@theme inline {
-  --font-heading:
-    var(--font-sans);
-  --font-sans:
-    "Inter Variable", "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC",
-    "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
-  --color-sidebar-ring:
-    var(--sidebar-ring);
-  --color-sidebar-border:
-    var(--sidebar-border);
-  --color-sidebar-accent-foreground:
-    var(--sidebar-accent-foreground);
-  --color-sidebar-accent:
-    var(--sidebar-accent);
-  --color-sidebar-primary-foreground:
-    var(--sidebar-primary-foreground);
-  --color-sidebar-primary:
-    var(--sidebar-primary);
-  --color-sidebar-foreground:
-    var(--sidebar-foreground);
-  --color-sidebar:
-    var(--sidebar);
-  --color-chart-5:
-    var(--chart-5);
-  --color-chart-4:
-    var(--chart-4);
-  --color-chart-3:
-    var(--chart-3);
-  --color-chart-2:
-    var(--chart-2);
-  --color-chart-1:
-    var(--chart-1);
-  --color-ring:
-    var(--ring);
-  --color-input:
-    var(--input);
-  --color-border:
-    var(--border);
-  --color-destructive:
-    var(--destructive);
-  --color-accent-foreground:
-    var(--accent-foreground);
-  --color-accent:
-    var(--accent);
-  --color-muted-foreground:
-    var(--muted-foreground);
-  --color-muted:
-    var(--muted);
-  --color-secondary-foreground:
-    var(--secondary-foreground);
-  --color-secondary:
-    var(--secondary);
-  --color-primary-foreground:
-    var(--primary-foreground);
-  --color-primary:
-    var(--primary);
-  --color-popover-foreground:
-    var(--popover-foreground);
-  --color-popover:
-    var(--popover);
-  --color-card-foreground:
-    var(--card-foreground);
-  --color-card:
-    var(--card);
-  --color-foreground:
-    var(--foreground);
-  --color-background:
-    var(--background);
-  --radius-sm:
-    calc(var(--radius) * 0.6);
-  --radius-md:
-    calc(var(--radius) * 0.8);
-  --radius-lg:
-    var(--radius);
-  --radius-xl:
-    calc(var(--radius) * 1.4);
-  --radius-2xl:
-    calc(var(--radius) * 1.8);
-  --radius-3xl:
-    calc(var(--radius) * 2.2);
-  --radius-4xl:
-    calc(var(--radius) * 2.6);
-}
-
-.dark {
-  --background:
-    oklch(0.145 0 0);
-  --foreground:
-    oklch(0.985 0 0);
-  --card:
-    oklch(0.205 0 0);
-  --card-foreground:
-    oklch(0.985 0 0);
-  --popover:
-    oklch(0.205 0 0);
-  --popover-foreground:
-    oklch(0.985 0 0);
-  --primary:
-    oklch(0.922 0 0);
-  --primary-foreground:
-    oklch(0.205 0 0);
-  --secondary:
-    oklch(0.269 0 0);
-  --secondary-foreground:
-    oklch(0.985 0 0);
-  --muted:
-    oklch(0.269 0 0);
-  --muted-foreground:
-    oklch(0.708 0 0);
-  --accent:
-    oklch(0.269 0 0);
-  --accent-foreground:
-    oklch(0.985 0 0);
-  --destructive:
-    oklch(0.704 0.191 22.216);
-  --border:
-    oklch(1 0 0 / 10%);
-  --input:
-    oklch(1 0 0 / 15%);
-  --ring:
-    oklch(0.556 0 0);
-  --chart-1:
-    oklch(0.87 0 0);
-  --chart-2:
-    oklch(0.556 0 0);
-  --chart-3:
-    oklch(0.439 0 0);
-  --chart-4:
-    oklch(0.371 0 0);
-  --chart-5:
-    oklch(0.269 0 0);
-  --sidebar:
-    oklch(0.205 0 0);
-  --sidebar-foreground:
-    oklch(0.985 0 0);
-  --sidebar-primary:
-    oklch(0.488 0.243 264.376);
-  --sidebar-primary-foreground:
-    oklch(0.985 0 0);
-  --sidebar-accent:
-    oklch(0.269 0 0);
-  --sidebar-accent-foreground:
-    oklch(0.985 0 0);
-  --sidebar-border:
-    oklch(1 0 0 / 10%);
-  --sidebar-ring:
-    oklch(0.556 0 0);
+.term-scroll::-webkit-scrollbar-thumb:hover {
+  background: #484f58;
 }
 
 @layer base {
   * {
-    @apply border-border outline-ring/50;
+    @apply border-line-soft;
   }
   body {
-    @apply bg-background text-foreground;
+    @apply bg-surface text-ink;
   }
   html {
     @apply font-sans;
