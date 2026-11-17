@@ -38,8 +38,11 @@
   --surface-4: #e2e5eb;
   /* 文字（浅） */
   --ink: #0f172a;
-  --ink-soft: #64748b;
-  --ink-faint: #94a3b8;
+  /* 次要/弱化文字：灰阶层级须全部满足 WCAG AA 4.5:1（小字号场景，
+     含 surface-2 底色）。slate-600 / 自定义 slate-500-深：
+     ≈7.2 / ≈4.7（on surface-2 #f4f5f8） */
+  --ink-soft: #475569;
+  --ink-faint: #5f6f86;
   /* 描边（浅） */
   --line: #cbd5e1;
   --line-soft: #e2e8f0;
@@ -73,8 +76,8 @@
   --surface-4: #222d42;
   /* 文字（深） */
   --ink: #f8fafc;
-  --ink-soft: #94a3b8;
-  --ink-faint: #64748b;
+  --ink-soft: #cbd5e1;
+  --ink-faint: #94a3b8;
   /* 描边（深） */
   --line: #334155;
   --line-soft: #1e293b;
