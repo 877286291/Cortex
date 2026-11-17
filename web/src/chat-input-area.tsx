@@ -8,10 +8,12 @@ export interface InputReporter {
   reportUser: (text: string) => void;
 }
 
-/** 输入区对外能力（欢迎页建议卡 → 填充 composer） */
+/** 输入区对外能力（欢迎页建议卡 → 填充 composer；askUserQuestion → 直接提交答案） */
 export interface InputApi {
   fill: (text: string) => void;
   focus: () => void;
+  /** 直接以给定文本发送一条消息（用于选择题答案回填）。 */
+  submit: (text: string) => void;
 }
 
 /*
@@ -82,12 +84,77 @@ export const ChatInputArea = memo(function ChatInputArea({
   const modelBox = useDismiss(modelOpen, () => setModelOpen(false));
   const ctxBox = useDismiss(ctxOpen, () => setCtxOpen(false));
 
-  /* 注册输入区能力（建议卡填充 / 聚焦） */
+  /* ── @ 添加上下文：输入 @（前为空白/行首/中文）→ 列出工作区文件 → 选中插入 @路径 ── */
+  type AtFile = { name: string; path: string };
+  const [atMenu, setAtMenu] = useState<{ query: string; start: number } | null>(null);
+  const [atFiles, setAtFiles] = useState<AtFile[]>([]);
+  const [atLoaded, setAtLoaded] = useState(false);
+  const [atIndex, setAtIndex] = useState(0);
+  const atBox = useDismiss(atMenu !== null, () => setAtMenu(null));
+
+  useEffect(() => {
+    if (!atMenu || atLoaded) return;
+    setAtLoaded(true);
+    (async () => {
+      try {
+        const res = await fetch('/workspace/me/tree');
+        const data = (await res.json()) as {
+          tree?: { name: string; type: 'dir' | 'file'; children?: unknown[] }[];
+        };
+        const out: AtFile[] = [];
+        const walk = (nodes: { name: string; type: string; children?: unknown[] }[], prefix: string) => {
+          for (const n of nodes) {
+            const p = prefix ? `${prefix}/${n.name}` : n.name;
+            if (n.type === 'dir') walk((n.children ?? []) as typeof nodes, p);
+            else out.push({ name: n.name, path: p });
+          }
+        };
+        walk(data.tree ?? [], '');
+        setAtFiles(out);
+      } catch {
+        setAtFiles([]);
+      }
+    })();
+  }, [atMenu, atLoaded]);
+
+  const atFiltered = atMenu
+    ? atFiles
+        .filter((f) => {
+          const q = atMenu.query.toLowerCase();
+          if (!q) return true;
+          return f.path.toLowerCase().includes(q) || f.name.toLowerCase().includes(q);
+        })
+        .sort((a, b) => a.path.localeCompare(b.path))
+        .slice(0, 8)
+    : [];
+
+  const selectAtFile = (path: string) => {
+    const ta = taRef.current;
+    const v = value ?? '';
+    const caret = ta?.selectionStart ?? v.length;
+    const atIdx = v.slice(0, caret).lastIndexOf('@');
+    if (atIdx < 0) {
+      setAtMenu(null);
+      return;
+    }
+    const insertion = `@${path} `;
+    const next = v.slice(0, atIdx) + insertion + v.slice(caret);
+    onChange?.(next);
+    setAtMenu(null);
+    ta?.focus();
+    requestAnimationFrame(() => {
+      const pos = atIdx + insertion.length;
+      ta?.setSelectionRange(pos, pos);
+    });
+  };
+
+  /* 注册输入区能力（建议卡填充 / 聚焦 / 直接提交答案） */
   useEffect(() => {
     if (!onApi) return;
     onApi({
       fill: (text) => onChange?.(text),
       focus: () => taRef.current?.focus(),
+      submit: (text) => submitWithRef.current(text),
     });
   }, [onApi, onChange]);
 
@@ -123,22 +190,79 @@ export const ChatInputArea = memo(function ChatInputArea({
   const removeAttachment = (id: string) =>
     setAttachments((a) => a.filter((x) => x.id !== id));
 
-  // 提交时把用户消息上报给左栏"最近会话"
-  const submit = () => {
+  // 提交一条消息（composer 内的文本 + 附件）。供 Enter 与外部（如选择题回填）复用。
+  const submitWith = (overrideText?: string) => {
     if (isRunning) return;
-    const base = (value ?? '').trim();
+    const base = (overrideText ?? value ?? '').trim();
     if (attachments.some((a) => a.status === 'uploading')) return; // 等上传完成
     const done = attachments.filter((a) => a.status === 'done');
     if (!base && !done.length) return;
-    const text = done.length
-      ? `${base ? base + '\n\n' : ''}附件已上传到工作空间 uploads/ 目录：${done.map((a) => a.path ?? a.name).join('、')}。需要用时可用命令读取该目录下的文件。`
-      : base;
+    // 识别消息里 @ 引用的工作区文件（@path，path 到空白/行尾为止）
+    const refs = [...base.matchAll(/@([^\s@]+)\b/g)].map((m) => m[1]).filter(Boolean);
+    let text = base;
+    if (done.length) {
+      text = `${base ? base + '\n\n' : ''}附件已上传到工作空间 uploads/ 目录：${done.map((a) => a.path ?? a.name).join('、')}。需要用时可用命令读取该目录下的文件。`;
+    }
+    if (refs.length) {
+      text += `\n\n（用户引用了工作区文件：${refs.join('、')}，请用 exec 读取后再作答。）`;
+    }
     reporter?.reportUser(base || `上传了 ${done.length} 个文件`);
     onSubmitMessage?.(text);
     setAttachments([]);
+    if (overrideText !== undefined) onChange?.(''); // 外部直接提交后清空 composer
+  };
+  // 让注册的 submit 永远调用最新闭包（value/attachments 会随渲染变化）
+  const submitWithRef = useRef<(t?: string) => void>(() => {});
+  submitWithRef.current = submitWith;
+  const submit = () => submitWith();
+
+  // @ 触发检测：光标前最后一个 @ 之前是空白/行首/中文 → 打开菜单；否则关闭
+  const detectAtMenu = (v: string, caret: number) => {
+    const before = v.slice(0, caret);
+    const at = before.lastIndexOf('@');
+    if (at < 0) {
+      setAtMenu(null);
+      return;
+    }
+    const prev = at === 0 ? '' : before[at - 1];
+    const okPrev = prev === '' || /[\s\u4e00-\u9fff，。！？；：,;:!?()（）"'“”‘’]/.test(prev);
+    const after = before.slice(at + 1);
+    // @ 之后到光标之间不能含空白（还在输入过滤词）
+    if (okPrev && !/\s/.test(after)) {
+      setAtMenu((cur) =>
+        cur && cur.start === at && cur.query === after ? cur : { query: after, start: at },
+      );
+      setAtIndex(0);
+      setAtLoaded(false);
+    } else {
+      setAtMenu(null);
+    }
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (atMenu && atFiltered.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setAtIndex((i) => (i + 1) % atFiltered.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setAtIndex((i) => (i - 1 + atFiltered.length) % atFiltered.length);
+        return;
+      }
+      if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault();
+        const f = atFiltered[atIndex];
+        if (f) selectAtFile(f.path);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setAtMenu(null);
+        return;
+      }
+    }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       submit();
@@ -156,16 +280,53 @@ export const ChatInputArea = memo(function ChatInputArea({
   return (
     <div className={`pointer-events-none pb-6 ${className ?? ''}`}>
       <div className={`pointer-events-auto ${frameClassName ?? 'w-full'}`}>
-        <div className="bg-surface border border-line rounded-2xl shadow-[0_1px_3px_rgba(15,23,42,0.05)] focus-within:border-primary focus-within:ring-2 focus-within:ring-primary/20 transition-all">
+        <div className="bg-surface border border-line rounded-2xl shadow-[0_1px_3px_rgba(15,23,42,0.05)] focus-within:border-primary focus-within:ring-2 focus-within:ring-primary/20 transition-all" ref={atBox}>
+          <div className="relative">
           <textarea
             ref={taRef}
             rows={2}
             value={value}
-            onChange={(e) => onChange?.(e.target.value)}
+            onChange={(e) => {
+              onChange?.(e.target.value);
+              detectAtMenu(e.target.value, e.target.selectionStart ?? e.target.value.length);
+            }}
             onKeyDown={handleKeyDown}
             placeholder="今天帮你做些什么？@ 添加上下文，/调用技能与指令"
             className="w-full bg-transparent border-0 px-4 pt-4 pb-2 text-[15px] text-ink placeholder:text-ink-faint focus:ring-0 focus:outline-none resize-none leading-relaxed"
           />
+          {/* @ 添加上下文菜单：工作区文件，方向键/回车选中 */}
+          {atMenu && (
+            <div className="absolute left-0 bottom-full mb-1 w-72 max-h-64 overflow-y-auto rounded-xl border border-line-soft bg-surface shadow-[0_8px_24px_-8px_rgba(15,23,42,0.16)] p-1.5 z-40">
+              <p className="px-2.5 py-1 text-[11px] font-medium text-ink-faint">
+                {atFiles.length ? '工作区文件' : '加载中…'}
+              </p>
+              {atFiltered.length === 0 && atLoaded && (
+                <p className="px-2.5 py-2 text-[12px] text-ink-faint">没有匹配的文件</p>
+              )}
+              {atFiltered.map((f, i) => (
+                <button
+                  key={f.path}
+                  type="button"
+                  onMouseDown={(e) => {
+                    e.preventDefault(); // 避免抢 textarea 焦点
+                    selectAtFile(f.path);
+                  }}
+                  onMouseEnter={() => setAtIndex(i)}
+                  className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left text-[13px] transition-colors ${
+                    i === atIndex ? 'bg-primary-soft text-ink' : 'text-ink hover:bg-surface-2'
+                  }`}
+                  title={f.path}
+                >
+                  <FileText className="w-3.5 h-3.5 shrink-0 text-ink-soft" />
+                  <span className="truncate">{f.name}</span>
+                  <span className="ml-auto text-[10px] font-mono text-ink-faint truncate max-w-[90px]">
+                    {f.path}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+          </div>
           {/* 附件 chip（上传中/完成/失败，可删除） */}
           {attachments.length > 0 && (
             <div className="flex flex-wrap gap-1.5 px-4 pb-2">

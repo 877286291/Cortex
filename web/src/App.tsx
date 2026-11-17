@@ -554,7 +554,11 @@ function ChatArea({
 
   const messageView = useCallback(
     (props: unknown) => (
-      <ChatMessageView {...(props as { messages: ChatMessage[]; searchQuery?: string; isRunning?: boolean })} searchQuery={searchOpen ? searchQuery : ''} />
+      <ChatMessageView
+        {...(props as { messages: ChatMessage[]; searchQuery?: string; isRunning?: boolean })}
+        searchQuery={searchOpen ? searchQuery : ''}
+        onSubmitAnswer={(text) => inputApi.current?.submit(text)}
+      />
     ),
     [searchOpen, searchQuery],
   );
@@ -855,6 +859,16 @@ function AuthedApp({ user, onLogout }: { user: { id: string; name: string }; onL
     setFileTabs((tabs) => (tabs.includes(path) ? tabs : [...tabs, path]));
     setActiveFile(path);
   }, []);
+
+  // present_files 卡片点击「文件」→ 打开对应工作区标签
+  useEffect(() => {
+    const h = (e: Event) => {
+      const p = (e as CustomEvent<string>).detail;
+      if (typeof p === 'string' && p) openFileTab(p);
+    };
+    window.addEventListener('cortex:open-file', h);
+    return () => window.removeEventListener('cortex:open-file', h);
+  }, [openFileTab]);
 
   // 关闭一个文件标签；若关闭的是当前激活的，回退到工作空间
   const closeFileTab = useCallback((path: string) => {

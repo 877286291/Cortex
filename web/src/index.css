@@ -177,6 +177,29 @@ body {
 ::-webkit-scrollbar-thumb:hover {
   background: var(--ink-faint);
 }
+
+/* CopilotKit 运行时会给 [data-copilotkit] 注入一套写死的深灰滚动条
+   （thumb oklch(0.5 0 0) / 宽 6px），浅色下像一条黑杠。
+   用 html [data-copilotkit] 提升特异性盖回去，统一用主题 token。 */
+html [data-copilotkit] ::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+html [data-copilotkit] ::-webkit-scrollbar-track {
+  background: transparent;
+}
+html [data-copilotkit] ::-webkit-scrollbar-thumb {
+  background: var(--line);
+  border-radius: 9999px;
+}
+html [data-copilotkit] ::-webkit-scrollbar-thumb:hover {
+  background: var(--ink-faint);
+}
+html [data-copilotkit],
+html [data-copilotkit] * {
+  scrollbar-width: thin;
+  scrollbar-color: var(--ink-faint) transparent;
+}
 /* 深色终端里的滚动条 */
 .term-scroll::-webkit-scrollbar-thumb {
   background: #30363d;

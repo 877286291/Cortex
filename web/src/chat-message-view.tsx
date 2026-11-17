@@ -1,9 +1,9 @@
 import { memo, useState, useEffect, type ReactNode } from 'react';
-import { Copy, Check, RotateCw, MoreHorizontal, ChevronRight, Zap, Brain, Wrench, GitBranch, SearchCheck, TerminalSquare, Gauge } from 'lucide-react';
+import { Copy, Check, RotateCw, MoreHorizontal, ChevronRight, Zap, Brain, Wrench, GitBranch, SearchCheck, TerminalSquare, Gauge, BarChart3, FileText, Link2, HelpCircle, ExternalLink, PackageOpen } from 'lucide-react';
 import { useDismiss } from '@/use-dismiss';
 import { copyText } from '@/copy-text';
 
-/** 从 AG-UI 消息里安全取文本 */
+/** 从 AG-UI 消息里安全取文本（对象工具结果 → JSON 字符串，便于富渲染识别） */
 function contentText(content: unknown): string {
   if (typeof content === 'string') return content;
   if (Array.isArray(content)) {
@@ -15,6 +15,13 @@ function contentText(content: unknown): string {
         return '';
       })
       .join('');
+  }
+  if (content && typeof content === 'object') {
+    try {
+      return JSON.stringify(content);
+    } catch {
+      return '';
+    }
   }
   return '';
 }
@@ -295,7 +302,7 @@ function ThinkingBody({ startedAt }: { startedAt: number | undefined }) {
 type NormTc = { id: string; functionName: string; args?: string };
 type ProcessItem =
   | { kind: 'reasoning'; id: string; text: string }
-  | { kind: 'tool'; id: string; tc: NormTc; result?: string };
+  | { kind: 'tool'; id: string; tc: NormTc; result?: string; rawResult?: unknown };
 
 function capText(s: string, n: number): string {
   return s.length > n ? `${s.slice(0, n)}\n…（已截断）` : s;
@@ -366,6 +373,188 @@ function MiniCollapse({ icon, title, defaultOpen = false, children }: { icon: Re
       </button>
       {open && <div className="pl-[22px] pr-1 py-1">{children}</div>}
     </section>
+  );
+}
+
+/* ── 桥接工具：show_widget / present_files / askUserQuestion 的富渲染 ──
+   工具返回一个带 kind 的 JSON 对象；前端据此渲染为富卡片（而非普通文本结果）。 */
+
+interface WidgetPayload {
+  kind: 'widget';
+  title: string;
+  html: string;
+  note?: string;
+}
+interface PresentPayload {
+  kind: 'present_files';
+  items: { target: string; label: string; description?: string; kind: 'file' | 'link' }[];
+}
+interface AskPayload {
+  kind: 'ask';
+  question: string;
+  options: string[];
+  allow_multiple?: boolean;
+}
+
+/** 从工具返回（对象或 JSON 字符串）里识别桥接工具载荷。 */
+function bridgePayload(resultText?: string, rawResult?: unknown): WidgetPayload | PresentPayload | AskPayload | null {
+  const tryParse = (v: unknown): any => {
+    if (v && typeof v === 'object') return v;
+    if (typeof v === 'string' && v.trim()) {
+      try {
+        return JSON.parse(v);
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  };
+  const obj = tryParse(rawResult) ?? tryParse(resultText);
+  if (!obj || typeof obj !== 'object') return null;
+  const kind = (obj as { kind?: string }).kind;
+  if (kind === 'widget' && typeof obj.html === 'string') return obj as WidgetPayload;
+  if (kind === 'present_files' && Array.isArray(obj.items)) return obj as PresentPayload;
+  if (kind === 'ask' && Array.isArray(obj.options)) return obj as AskPayload;
+  return null;
+}
+
+/** show_widget：沙箱 iframe 渲染内联 SVG/HTML。 */
+function WidgetCard({ p }: { p: WidgetPayload }) {
+  const srcDoc = `<!doctype html><html><head><meta charset="utf-8"><style>
+    html,body{margin:0;padding:12px;background:transparent;font-family:-apple-system,Segoe UI,Roboto,system-ui,sans-serif;color:#0f172a;}
+    *{box-sizing:border-box} img,svg{max-width:100%}
+  </style></head><body>${p.html}</body></html>`;
+  return (
+    <div className="rounded-xl border border-line-soft bg-surface overflow-hidden">
+      <div className="flex items-center gap-2 px-3 py-2 border-b border-line-soft/60 bg-surface-2">
+        <BarChart3 className="w-4 h-4 shrink-0 text-primary" />
+        <span className="text-[13px] font-semibold text-ink truncate">{p.title}</span>
+      </div>
+      <iframe
+        title={p.title}
+        srcDoc={srcDoc}
+        // 模型产出的 widget 常需要 JS（算数值、绑交互），放行脚本但保持
+        // 隔离：不配 allow-same-origin，iframe 视为独立源，碰不到页面 cookie/存储。
+        sandbox="allow-scripts"
+        className="w-full h-[300px] bg-white"
+      />
+      {p.note ? <div className="px-3 py-1.5 text-[12px] text-ink-soft border-t border-line-soft/60">{p.note}</div> : null}
+    </div>
+  );
+}
+
+/** present_files：文件/链接卡片（文件→打开工作区标签；链接→新标签页）。 */
+function PresentFilesCard({ p }: { p: PresentPayload }) {
+  return (
+    <div className="rounded-xl border border-line-soft bg-surface overflow-hidden">
+      <div className="flex items-center gap-2 px-3 py-2 border-b border-line-soft/60 bg-surface-2">
+        <PackageOpen className="w-4 h-4 shrink-0 text-primary" />
+        <span className="text-[13px] font-semibold text-ink">文件与链接</span>
+      </div>
+      <div className="p-2 grid grid-cols-1 sm:grid-cols-2 gap-2">
+        {p.items.map((it, i) =>
+          it.kind === 'link' ? (
+            <a
+              key={i}
+              href={it.target}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="group flex items-center gap-2.5 rounded-lg border border-line-soft/70 bg-surface-2 px-3 py-2.5 hover:border-primary/40 hover:bg-primary-soft/40 transition-colors"
+            >
+              <Link2 className="w-4 h-4 shrink-0 text-ink-soft group-hover:text-primary" />
+              <div className="min-w-0">
+                <p className="text-[13px] font-medium text-ink truncate">{it.label}</p>
+                {it.description ? <p className="text-[11px] text-ink-soft truncate">{it.description}</p> : null}
+              </div>
+              <ExternalLink className="w-3.5 h-3.5 ml-auto shrink-0 text-ink-faint" />
+            </a>
+          ) : (
+            <button
+              key={i}
+              type="button"
+              onClick={() =>
+                window.dispatchEvent(new CustomEvent('cortex:open-file', { detail: it.target }))
+              }
+              className="group flex items-center gap-2.5 rounded-lg border border-line-soft/70 bg-surface-2 px-3 py-2.5 text-left hover:border-primary/40 hover:bg-primary-soft/40 transition-colors"
+              title={it.target}
+            >
+              <FileText className="w-4 h-4 shrink-0 text-ink-soft group-hover:text-primary" />
+              <div className="min-w-0">
+                <p className="text-[13px] font-medium text-ink truncate">{it.label}</p>
+                {it.description ? <p className="text-[11px] text-ink-soft truncate">{it.description}</p> : null}
+              </div>
+            </button>
+          ),
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** askUserQuestion：问题 + 可点选项（点击直接回填并提交答案）。 */
+function AskCard({ p, onSubmit }: { p: AskPayload; onSubmit?: (text: string) => void }) {
+  const [picked, setPicked] = useState<Set<number>>(new Set());
+  const toggle = (i: number, label: string) => {
+    if (p.allow_multiple) {
+      setPicked((cur) => {
+        const next = new Set(cur);
+        if (next.has(i)) next.delete(i);
+        else next.add(i);
+        return next;
+      });
+    } else {
+      const text = `关于「${p.question}」，我选择：${label}`;
+      setPicked(new Set([i]));
+      onSubmit?.(text);
+    }
+  };
+  const confirmMulti = () => {
+    if (!picked.size) return;
+    const labels = [...picked].map((i) => p.options[i]).join('、');
+    onSubmit?.(`关于「${p.question}」，我选择：${labels}`);
+  };
+  return (
+    <div className="rounded-xl border border-primary/30 bg-primary-soft/30 overflow-hidden">
+      <div className="flex items-start gap-2 px-3 py-2.5 bg-primary-soft/50">
+        <HelpCircle className="w-4 h-4 shrink-0 text-primary mt-0.5" />
+        <span className="text-[13.5px] font-semibold text-ink leading-snug">{p.question}</span>
+      </div>
+      <div className="p-2.5 flex flex-col gap-1.5">
+        {p.options.map((opt, i) => {
+          const on = picked.has(i);
+          return (
+            <button
+              key={i}
+              type="button"
+              onClick={() => toggle(i, opt)}
+              className={`w-full flex items-center gap-2.5 rounded-lg border px-3 py-2 text-left text-[13px] transition-colors ${
+                on
+                  ? 'border-primary bg-primary text-primary-fg'
+                  : 'border-line-soft bg-surface text-ink hover:border-primary/40 hover:bg-primary-soft/40'
+              }`}
+            >
+              <span
+                className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
+                  p.allow_multiple ? 'rounded-md' : 'rounded-full'
+                } ${on ? 'border-current' : 'border-line'}`}
+              >
+                {on ? <Check className="w-3 h-3" /> : null}
+              </span>
+              <span className="truncate">{opt}</span>
+            </button>
+          );
+        })}
+        {p.allow_multiple && picked.size > 0 && (
+          <button
+            type="button"
+            onClick={confirmMulti}
+            className="mt-1 self-end rounded-lg bg-primary px-3 py-1.5 text-[13px] font-medium text-primary-fg hover:opacity-90 transition-opacity"
+          >
+            确认（已选 {picked.size} 项）
+          </button>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -548,11 +737,14 @@ export const ChatMessageView = memo(function ChatMessageView({
   messages,
   searchQuery = '',
   isRunning,
+  onSubmitAnswer,
 }: {
   messages: ChatMessage[];
   searchQuery?: string;
   /** CopilotKit 经 slot 透传的运行态：本轮 run 是否在进行（含工具执行期恒为真）。 */
   isRunning?: boolean;
+  /** askUserQuestion 选项点击后：把答案作为一条用户消息直接提交。 */
+  onSubmitAnswer?: (text: string) => void;
 }) {
   const hasMessages = messages.some((m) => m.role !== 'system');
 
@@ -561,7 +753,7 @@ export const ChatMessageView = memo(function ChatMessageView({
      对照 WorkBuddy：一个 cr-agent = 头部 + [深度思考…/工具行…] 折叠轨迹 + 回答 + 一行操作。 */
   type Group =
     | { kind: 'user'; id: string; text: string }
-    | { kind: 'turn'; id: string; index: number; triggerId: string | null; items: ProcessItem[]; text: string };
+    | { kind: 'turn'; id: string; index: number; triggerId: string | null; items: ProcessItem[]; bridge: { item: ProcessItem; payload: WidgetPayload | PresentPayload | AskPayload }[]; text: string };
   const groups: Group[] = [];
   let lastUserId: string | null = null;
   for (let i = 0; i < messages.length; i++) {
@@ -581,7 +773,7 @@ export const ChatMessageView = memo(function ChatMessageView({
     if (prev && prev.kind === 'turn') {
       turn = prev;
     } else {
-      turn = { kind: 'turn', id: m.id, index: i, triggerId: lastUserId, items: [], text: '' };
+      turn = { kind: 'turn', id: m.id, index: i, triggerId: lastUserId, items: [], bridge: [], text: '' };
       groups.push(turn);
     }
     if (m.role === 'reasoning' && text) {
@@ -595,7 +787,13 @@ export const ChatMessageView = memo(function ChatMessageView({
     } else if (m.role === 'tool') {
       /* 把工具返回挂到对应的 toolCallId 上（AG-UI：role:"tool" 带 toolCallId） */
       const t = turn.items.find((it) => it.kind === 'tool' && it.tc.id === (m as { toolCallId?: string }).toolCallId);
-      if (t && t.kind === 'tool') t.result = text;
+      if (t && t.kind === 'tool') {
+        t.result = text;
+        t.rawResult = m.content; // 对象工具结果（桥接工具）原样保留
+        // 桥接工具（show_widget/present_files/askUserQuestion）→ 提取到主区渲染
+        const bp = bridgePayload(text, m.content);
+        if (bp) turn.bridge.push({ item: t, payload: bp });
+      }
     }
     turn.index = i;
   }
@@ -655,7 +853,8 @@ export const ChatMessageView = memo(function ChatMessageView({
                 </div>
               );
             }
-            const hasContent = g.items.length > 0 || g.text.length > 0;
+            const hasContent =
+              g.items.length > 0 || g.text.length > 0 || g.bridge.length > 0;
             if (!hasContent) return null; // 空 assistant 占位块（仅空白 token）不渲染
             const isCurrent = g === lastTurn;
             const elapsed = elapsedFor(g.triggerId);
@@ -672,6 +871,18 @@ export const ChatMessageView = memo(function ChatMessageView({
                     <ThinkingBody startedAt={startedAt} />
                   ) : g.text ? (
                     <ChatMarkdown content={g.text} searchQuery={searchQuery} />
+                  ) : null}
+                  {/* 桥接工具富卡片：show_widget / present_files / askUserQuestion（主区可见，不折叠） */}
+                  {g.bridge.length ? (
+                    <div className="mt-2.5 flex flex-col gap-2.5">
+                      {g.bridge.map((b) => (
+                        <div key={b.item.id}>
+                          {b.payload.kind === 'widget' && <WidgetCard p={b.payload} />}
+                          {b.payload.kind === 'present_files' && <PresentFilesCard p={b.payload} />}
+                          {b.payload.kind === 'ask' && <AskCard p={b.payload} onSubmit={onSubmitAnswer} />}
+                        </div>
+                      ))}
+                    </div>
                   ) : null}
                 </div>
                 {/* 底部操作行（复制/重新生成/更多），本轮结束且有文字时显示 */}
