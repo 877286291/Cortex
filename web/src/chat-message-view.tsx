@@ -237,10 +237,10 @@ export function ChatWelcome() {
           <Zap className="h-7 w-7" fill="currentColor" />
         </div>
         <h1 className="font-display text-[32px] font-bold text-ink leading-[44px] tracking-tight">
-          Cortex，我帮你
+          今天想做什么？
         </h1>
         <p className="mt-3 text-[15px] text-ink-soft">
-          在下方输入想做的事——查询、计算、写代码、跑命令，我都会帮你完成。
+          查询、计算、写代码、跑命令、查资料——说目标，我来搞定。
         </p>
 
         <div className="mt-10 grid w-full max-w-[760px] grid-cols-1 gap-3 sm:grid-cols-2">
