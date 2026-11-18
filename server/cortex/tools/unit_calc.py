@@ -1,0 +1,263 @@
+"""Unit conversion + safe calculator tools."""
+from __future__ import annotations
+
+import math
+import re
+
+from langchain_core.tools import tool
+
+CATEGORIES = {
+    "length": {"name": "长度", "units": [
+        {"name": "millimeter", "aliases": ["mm", "毫米"], "factor": 0.001},
+        {"name": "centimeter", "aliases": ["cm", "厘米"], "factor": 0.01},
+        {"name": "meter", "aliases": ["m", "米"], "factor": 1},
+        {"name": "kilometer", "aliases": ["km", "千米", "公里"], "factor": 1000},
+        {"name": "inch", "aliases": ["in", "英寸"], "factor": 0.0254},
+        {"name": "foot", "aliases": ["ft", "英尺"], "factor": 0.3048},
+        {"name": "yard", "aliases": ["yd", "码"], "factor": 0.9144},
+        {"name": "mile", "aliases": ["mi", "mile", "英里"], "factor": 1609.344},
+    ]},
+    "mass": {"name": "质量/重量", "units": [
+        {"name": "milligram", "aliases": ["mg", "毫克"], "factor": 1e-6},
+        {"name": "gram", "aliases": ["g", "克"], "factor": 0.001},
+        {"name": "kilogram", "aliases": ["kg", "公斤", "千克"], "factor": 1},
+        {"name": "metric_ton", "aliases": ["t", "ton", "吨"], "factor": 1000},
+        {"name": "pound", "aliases": ["lb", "lbs", "磅"], "factor": 0.45359237},
+        {"name": "ounce", "aliases": ["oz", "盎司"], "factor": 0.028349523125},
+    ]},
+    "area": {"name": "面积", "units": [
+        {"name": "square_meter", "aliases": ["m2", "平方米"], "factor": 1},
+        {"name": "hectare", "aliases": ["ha", "公顷"], "factor": 10000},
+        {"name": "square_kilometer", "aliases": ["km2", "平方千米"], "factor": 1e6},
+        {"name": "square_foot", "aliases": ["ft2", "平方英尺"], "factor": 0.09290304},
+        {"name": "acre", "aliases": ["ac", "英亩"], "factor": 4046.8564224},
+    ]},
+    "volume": {"name": "体积/容积", "units": [
+        {"name": "milliliter", "aliases": ["ml", "mL", "毫升"], "factor": 0.001},
+        {"name": "liter", "aliases": ["l", "L", "升"], "factor": 1},
+        {"name": "cubic_meter", "aliases": ["m3", "立方米"], "factor": 1000},
+        {"name": "us_gallon", "aliases": ["gal", "gallon", "美制加仑"], "factor": 3.785411784},
+        {"name": "us_ounce", "aliases": ["floz", "fluid_ounce", "液盎司"], "factor": 0.0295735295625},
+        {"name": "us_cup", "aliases": ["cup", "杯"], "factor": 0.2365882365},
+    ]},
+    "data": {"name": "数据量", "units": [
+        {"name": "bit", "aliases": ["bits", "比特"], "factor": 0.125},
+        {"name": "byte", "aliases": ["byte", "bytes", "字节"], "factor": 1},
+        {"name": "kilobyte", "aliases": ["kb", "kib", "千字节"], "factor": 1000},
+        {"name": "megabyte", "aliases": ["mb", "mib", "兆字节", "兆"], "factor": 1e6},
+        {"name": "gigabyte", "aliases": ["gb", "gib", "吉字节"], "factor": 1e9},
+        {"name": "terabyte", "aliases": ["tb", "tib", "太字节"], "factor": 1e12},
+        {"name": "petabyte", "aliases": ["pb", "pib", "拍字节"], "factor": 1e15},
+    ]},
+    "speed": {"name": "速度", "units": [
+        {"name": "m_per_s", "aliases": ["mps", "m/s", "米每秒"], "factor": 1},
+        {"name": "km_per_h", "aliases": ["kmh", "km/h", "公里每小时"], "factor": 1 / 3.6},
+        {"name": "mph", "aliases": ["mile_per_hour", "英里每小时"], "factor": 0.44704},
+        {"name": "knot", "aliases": ["kt", "节"], "factor": 0.514444444},
+    ]},
+    "time": {"name": "时间", "units": [
+        {"name": "millisecond", "aliases": ["ms", "毫秒"], "factor": 0.001},
+        {"name": "second", "aliases": ["s", "sec", "秒"], "factor": 1},
+        {"name": "minute", "aliases": ["min", "分钟"], "factor": 60},
+        {"name": "hour", "aliases": ["h", "hr", "小时"], "factor": 3600},
+        {"name": "day", "aliases": ["d", "天", "日"], "factor": 86400},
+        {"name": "week", "aliases": ["wk", "周", "星期"], "factor": 604800},
+    ]},
+    "energy": {"name": "能量", "units": [
+        {"name": "joule", "aliases": ["j", "焦耳"], "factor": 1},
+        {"name": "kilojoule", "aliases": ["kj", "千焦"], "factor": 1000},
+        {"name": "calorie", "aliases": ["cal", "卡路里", "千卡"], "factor": 4.184},
+        {"name": "kilocalorie", "aliases": ["kcal", "大卡"], "factor": 4184},
+        {"name": "watt_hour", "aliases": ["wh", "瓦时"], "factor": 3600},
+        {"name": "kilowatt_hour", "aliases": ["kwh", "度", "千瓦时"], "factor": 3.6e6},
+    ]},
+}
+
+TEMP_UNITS = {"celsius", "fahrenheit", "kelvin", "°c", "°f", "°k", "摄氏", "华氏", "开尔文"}
+
+
+def _norm(s: str) -> str:
+    return s.strip().lower()
+
+
+def _to_celsius(v, u):
+    if u in ("fahrenheit", "°f", "华氏"):
+        return (v - 32) * 5 / 9
+    if u in ("kelvin", "°k", "开尔文"):
+        return v - 273.15
+    return v
+
+
+def _from_celsius(c, u):
+    if u in ("fahrenheit", "°f", "华氏"):
+        return c * 9 / 5 + 32
+    if u in ("kelvin", "°k", "开尔文"):
+        return c + 273.15
+    return c
+
+
+def _find_unit(units, s):
+    n = _norm(s)
+    for u in units:
+        if u["name"] == n or any(_norm(a) == n for a in u["aliases"]):
+            return u
+    return None
+
+
+def _fmt_num(x):
+    if x != x:
+        return "NaN"
+    if x in (float("inf"), float("-inf")):
+        return str(x)
+    if x == 0:
+        return "0"
+    ax = abs(x)
+    if ax >= 1e12 or ax < 1e-9:
+        return f"{x:.4e}"
+    return str(round(x, 6))
+
+
+@tool
+async def unit(value: float, from_: str, to: str) -> dict:
+    """Convert a numeric value between units. Supports length, mass, area, volume, data
+    (byte/KB/MB/GB/TB), speed, time, energy, and temperature (C/F/K). Unit names are
+    case-insensitive and accept common abbreviations. Returns the converted value plus category.
+
+    Args:
+        value: The number to convert.
+        from_: Source unit (e.g. km, kg, gb, celsius) - named from_ because from is reserved.
+        to: Target unit (e.g. mi, lb, mb, fahrenheit).
+    """
+    f, t = _norm(from_), _norm(to)
+    if f in TEMP_UNITS or t in TEMP_UNITS:
+        c = _to_celsius(value, f)
+        r = _from_celsius(c, t)
+        return {"value": value, "from": from_, "to": to, "category": "温度",
+                "result": round(r, 6), "display": f"{_fmt_num(value)} {from_} = {_fmt_num(r)} {to}"}
+    for cat in CATEGORIES.values():
+        fu, tu = _find_unit(cat["units"], f), _find_unit(cat["units"], t)
+        if not fu or not tu:
+            continue
+        r = value * fu["factor"] / tu["factor"]
+        return {"value": value, "from": from_, "to": to, "category": cat["name"],
+                "result": round(r, 6), "display": f"{_fmt_num(value)} {from_} = {_fmt_num(r)} {to}"}
+    names = ", ".join(c["name"] for c in CATEGORIES.values())
+    raise ValueError(
+        f"Cannot convert {from_} to {to}. Available categories: {names} "
+        "(temperature also supports 摄氏/华氏/开尔文). Check unit names, e.g. km/mi, kg/lb, gb/mb.")
+
+
+def _tokenize(s: str):
+    toks = []
+    i = 0
+    s = re.sub(r"\s+", "", s)
+    while i < len(s):
+        c = s[i]
+        if c.isdigit() or c == ".":
+            j = i
+            while j < len(s) and (s[j].isdigit() or s[j] == "."):
+                j += 1
+            raw = s[i:j]
+            if raw.count(".") > 1:
+                raise ValueError(f'Invalid number "{raw}"')
+            toks.append(("num", float(raw)))
+            i = j
+            continue
+        if c in "+-*/%^()":
+            toks.append(("op", c))
+            i += 1
+            continue
+        raise ValueError(f'Unexpected character "{c}"')
+    return toks
+
+
+def _calc(s: str):
+    toks = _tokenize(s)
+    pos = 0
+
+    def peek():
+        return toks[pos] if pos < len(toks) else None
+
+    def nxt():
+        nonlocal pos
+        t = toks[pos]
+        pos += 1
+        return t
+
+    def additive():
+        left = multiplicative()
+        while True:
+            t = peek()
+            if t and t[0] == "op" and t[1] in ("+", "-"):
+                nxt()
+                right = multiplicative()
+                left = left + right if t[1] == "+" else left - right
+            else:
+                return left
+
+    def multiplicative():
+        left = power()
+        while True:
+            t = peek()
+            if t and t[0] == "op" and t[1] in ("*", "/", "%"):
+                nxt()
+                right = power()
+                if t[1] == "*":
+                    left = left * right
+                elif t[1] == "/":
+                    if right == 0:
+                        raise ValueError("Division by zero")
+                    left = left / right
+                else:
+                    left = left % right
+            else:
+                return left
+
+    def power():
+        base = unary()
+        t = peek()
+        if t and t[0] == "op" and t[1] == "^":
+            nxt()
+            return base ** power()
+        return base
+
+    def unary():
+        t = peek()
+        if t and t[0] == "op" and t[1] in ("-", "+"):
+            nxt()
+            v = unary()
+            return -v if t[1] == "-" else v
+        return primary()
+
+    def primary():
+        t = nxt()
+        if not t:
+            raise ValueError("Unexpected end of expression")
+        if t[0] == "num":
+            return t[1]
+        if t[0] == "op" and t[1] == "(":
+            v = additive()
+            close = nxt()
+            if not close or close[0] != "op" or close[1] != ")":
+                raise ValueError("Missing closing parenthesis")
+            return v
+        raise ValueError(f'Unexpected token "{t[1]}"')
+
+    result = additive()
+    if pos < len(toks):
+        raise ValueError("Trailing tokens in expression")
+    return result
+
+
+@tool
+async def calculator(expression: str) -> dict:
+    """Evaluate an arithmetic expression. Supports + - * / % ^ (power), parentheses,
+    unary minus, and decimals. Returns the numeric result as a string.
+
+    Args:
+        expression: The arithmetic expression, e.g. "(3 + 5) * 2 ^ 3 / 4".
+    """
+    result = _calc(expression)
+    if not math.isfinite(result):
+        raise ValueError("Result is not a finite number")
+    return {"expression": expression, "result": str(round(result, 10))}

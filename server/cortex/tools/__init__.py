@@ -1,0 +1,43 @@
+"""Tool registry for the coordinator (mirrors src/tools/index.ts + coordinator.ts)."""
+from __future__ import annotations
+
+from .web import webSearch, fetchWeb
+from .datetime_tool import date
+from .unit_calc import unit, calculator
+from .exec_tool import exec
+from .file_tools import read, write, edit, glob, grep
+from .state_tools import todo, userMemory, conversation_search
+from .bridge_tools import show_widget, present_files, askUserQuestion
+from .domain_search import domain_search
+from .delegate import planTask, researchTask, subtasks
+
+# All tools the coordinator is registered with (same set as the Node backend).
+COORDINATOR_TOOLS = [
+    planTask,
+    webSearch,
+    fetchWeb,
+    date,
+    unit,
+    userMemory,
+    calculator,
+    exec,
+    todo,
+    subtasks,
+    read,
+    write,
+    edit,
+    glob,
+    grep,
+    domain_search,
+    conversation_search,
+    show_widget,
+    present_files,
+    askUserQuestion,
+]
+
+__all__ = [
+    "webSearch", "fetchWeb", "date", "unit", "userMemory", "calculator", "exec",
+    "todo", "subtasks", "read", "write", "edit", "glob", "grep", "domain_search",
+    "conversation_search", "show_widget", "present_files", "askUserQuestion",
+    "planTask", "researchTask", "COORDINATOR_TOOLS",
+]

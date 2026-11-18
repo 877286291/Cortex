@@ -1,0 +1,345 @@
+"""Per-user persistent stores backed by files in the workspace home.
+
+Ports of src/workspace/{todo-store,user-profile,conversation-store}.ts. The
+files (TODO.md / USER.md / conversations.jsonl) live in the bind-mounted home so
+they are visible, human-editable, and survive container rebuilds.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import time
+from pathlib import Path
+
+from . import config
+from .workspace_sandbox import sanitize_user_id
+
+# ── TODO list (TODO.md) ─────────────────────────────────────────────────────
+_TODO_FILE = "TODO.md"
+TODO_MAX_ITEMS = 20
+TODO_MAX_ITEM_LEN = 200
+_STATUS_MARK = {"pending": " ", "in_progress": "/", "done": "x"}
+
+
+def _todo_path(user_id: str) -> Path:
+    return config.WORKSPACE_BASE / sanitize_user_id(user_id) / _TODO_FILE
+
+
+def _todo_header() -> str:
+    return ("# 当前任务 TODO\n\n"
+            "> 该文件由 Cortex 自动维护：把复杂任务拆成的步骤清单，随执行勾选更新。\n"
+            "> 可直接手工编辑：保持 \"- [ ] / - [/] / - [x]\" 行格式即可被识别。\n\n")
+
+
+def parse_todos(text: str) -> list[dict]:
+    out = []
+    for line in text.split("\n"):
+        m = re.match(r"^-\s*\[( |\/|x|X)\]\s*(.+?)\s*$", line)
+        if not m:
+            continue
+        mark, item = m.group(1), m.group(2).strip()
+        status = "done" if mark in "xX" else ("in_progress" if mark == "/" else "pending")
+        out.append({"text": item, "status": status})
+    return out
+
+
+def render_todos(todos: list[dict]) -> str:
+    lines = [f"- [{_STATUS_MARK[t['status']]}] {t['text']}" for t in todos]
+    return _todo_header() + ("\n".join(lines) + "\n" if lines else "")
+
+
+def read_todos(user_id: str) -> list[dict]:
+    p = _todo_path(user_id)
+    try:
+        return parse_todos(p.read_text(encoding="utf8"))
+    except FileNotFoundError:
+        return []
+
+
+def write_todos(user_id: str, todos: list[dict]) -> Path:
+    p = _todo_path(user_id)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(render_todos(todos), encoding="utf8")
+    return p
+
+
+def _assert_item_len(t: str) -> str:
+    s = (t or "").strip()
+    if not s:
+        raise ValueError("步骤不能为空")
+    if len(s) > TODO_MAX_ITEM_LEN:
+        raise ValueError(f"步骤过长（>{TODO_MAX_ITEM_LEN} 字），请拆分")
+    return s
+
+
+def create_todos(user_id: str, items: list[str]) -> list[dict]:
+    if not items:
+        raise ValueError("create 至少需要 1 个步骤")
+    if len(items) > TODO_MAX_ITEMS:
+        raise ValueError(f"最多 {TODO_MAX_ITEMS} 个步骤")
+    todos = [{"text": _assert_item_len(t), "status": "pending"} for t in items]
+    write_todos(user_id, todos)
+    return todos
+
+
+def add_todo(user_id: str, text: str) -> list[dict]:
+    todos = read_todos(user_id)
+    if len(todos) >= TODO_MAX_ITEMS:
+        raise ValueError(f"最多 {TODO_MAX_ITEMS} 个步骤")
+    todos.append({"text": _assert_item_len(text), "status": "pending"})
+    write_todos(user_id, todos)
+    return todos
+
+
+def update_todo(user_id: str, index: int, text: str | None = None, status: str | None = None) -> list[dict]:
+    todos = read_todos(user_id)
+    i = index - 1
+    if i < 0 or i >= len(todos):
+        raise ValueError(f"没有第 {index} 步（当前共 {len(todos)} 步，index 从 1 开始）")
+    if text is not None:
+        todos[i]["text"] = _assert_item_len(text)
+    if status is not None:
+        todos[i]["status"] = status
+    write_todos(user_id, todos)
+    return todos
+
+
+def remove_todo(user_id: str, index: int) -> list[dict]:
+    todos = read_todos(user_id)
+    i = index - 1
+    if i < 0 or i >= len(todos):
+        raise ValueError(f"没有第 {index} 步（当前共 {len(todos)} 步，index 从 1 开始）")
+    todos.pop(i)
+    write_todos(user_id, todos)
+    return todos
+
+
+# ── User profile (USER.md) ──────────────────────────────────────────────────
+_PROFILE_FILE = "USER.md"
+PROFILE_MAX_KEY = 20
+PROFILE_MAX_VALUE = 200
+PROFILE_MAX_BYTES = 64 * 1024
+_ROW_RE = re.compile(r"^\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*$")
+
+
+def _profile_path(user_id: str) -> Path:
+    return config.WORKSPACE_BASE / sanitize_user_id(user_id) / _PROFILE_FILE
+
+
+def _profile_header() -> str:
+    return ("# 用户画像\n\n"
+            "> 该文件由 Cortex 自动维护：记录用户告诉过我的长期信息（位置、语言、称呼、偏好等），跨会话保留。\n"
+            "> 可直接手工编辑：表格之外的内容会被保留，表格内的 | key | value | 行可增删改。\n\n"
+            "| 项目 | 内容 |\n| --- | --- |\n")
+
+
+def parse_facts(text: str) -> list[dict]:
+    out = []
+    for line in text.split("\n"):
+        m = _ROW_RE.match(line)
+        if not m:
+            continue
+        k, v = m.group(1).strip(), m.group(2).strip()
+        if not k or k == "项目" or re.fullmatch(r"-+", k):
+            continue
+        out.append({"key": k, "value": v})
+    return out
+
+
+def read_profile(user_id: str):
+    p = _profile_path(user_id)
+    try:
+        st = p.stat()
+        if st.st_size > PROFILE_MAX_BYTES:
+            raise ValueError(f"USER.md 过大（>{PROFILE_MAX_BYTES} 字节），暂不自动修改")
+        text = p.read_text(encoding="utf8")
+        return {"path": str(p), "exists": True, "content": text, "facts": parse_facts(text)}
+    except FileNotFoundError:
+        return {"path": str(p), "exists": False, "content": _profile_header(), "facts": []}
+
+
+def _is_row(line: str) -> bool:
+    return bool(_ROW_RE.match(line))
+
+
+def _foreign_lines(content: str, exists: bool) -> list[str]:
+    if not exists:
+        return []
+    head = _profile_header()
+    body = content[len(head):] if content.startswith(head) else content
+    lines = [l for l in body.split("\n") if not _is_row(l)]
+    while lines and lines[0].strip() == "":
+        lines.pop(0)
+    while lines and lines[-1].strip() == "":
+        lines.pop()
+    return lines
+
+
+def _render(facts, foreign) -> str:
+    rows = "\n".join(f"| {f['key']} | {f['value']} |" for f in facts)
+    out = _profile_header() + (rows + "\n" if rows else "")
+    if foreign:
+        out += "\n".join(foreign) + "\n"
+    return out
+
+
+def _assert_fact_key(key: str) -> str:
+    k = (key or "").strip()
+    if not k or len(k) > PROFILE_MAX_KEY or not re.fullmatch(r"[\u4e00-\u9fa5a-zA-Z0-9_\-]+", k):
+        raise ValueError(f"key 需为 1-{PROFILE_MAX_KEY} 位字母/数字/中文（如：位置、语言、偏好）")
+    return k
+
+
+def save_fact(user_id: str, key: str, value: str, replace: bool = True) -> dict:
+    k = _assert_fact_key(key)
+    v = (value or "").strip()
+    if not v:
+        raise ValueError("value 不能为空")
+    if len(v) > PROFILE_MAX_VALUE:
+        raise ValueError(f"value 过长（>{PROFILE_MAX_VALUE} 字）")
+    cur = read_profile(user_id)
+    existing = next((f for f in cur["facts"] if f["key"] == k), None)
+    if existing and existing["value"] == v:
+        return {"key": k, "value": v, "changed": False, "content": cur["content"]}
+    if existing and not replace:
+        return {"key": k, "value": existing["value"], "changed": False, "content": cur["content"]}
+    foreign = _foreign_lines(cur["content"], cur["exists"])
+    facts = [f for f in cur["facts"] if f["key"] != k]
+    row = {"key": k, "value": v.replace("|", "\\|").replace("\n", " ")}
+    if existing:
+        facts.insert(0, row)
+    else:
+        facts.append(row)
+    content = _render(facts, foreign)
+    cur["path"] and _profile_path(user_id).parent.mkdir(parents=True, exist_ok=True)
+    _profile_path(user_id).write_text(content, encoding="utf8")
+    return {"key": k, "value": v, "changed": True, "content": content}
+
+
+def delete_fact(user_id: str, key: str) -> dict:
+    k = _assert_fact_key(key)
+    cur = read_profile(user_id)
+    if not any(f["key"] == k for f in cur["facts"]):
+        return {"key": k, "changed": False, "content": cur["content"]}
+    foreign = _foreign_lines(cur["content"], cur["exists"])
+    facts = [f for f in cur["facts"] if f["key"] != k]
+    content = _render(facts, foreign)
+    _profile_path(user_id).parent.mkdir(parents=True, exist_ok=True)
+    _profile_path(user_id).write_text(content, encoding="utf8")
+    return {"key": k, "changed": True, "content": content}
+
+
+def read_facts_sync(user_id: str) -> list[dict]:
+    try:
+        p = _profile_path(user_id)
+        if p.stat().st_size > PROFILE_MAX_BYTES:
+            return []
+        return parse_facts(p.read_text(encoding="utf8"))
+    except Exception:
+        return []
+
+
+# ── Conversation history (conversations.jsonl) ──────────────────────────────
+_CONV_FILE = "conversations.jsonl"
+CONV_MAX_FILE_BYTES = 2 * 1024 * 1024
+CONV_MAX_RECORDS = 4000
+CONV_MAX_TEXT = 2000
+CONV_MAX_RESULT_BYTES = 1024 * 1024
+
+_dedupe: dict[str, float] = {}
+
+
+def _conv_path(user_id: str) -> Path:
+    return config.WORKSPACE_BASE / sanitize_user_id(user_id) / _CONV_FILE
+
+
+def _should_record(user_id: str, text: str) -> bool:
+    key = f"{user_id}:{hashlib.sha1(text.encode()).hexdigest()[:16]}"
+    now = time.time()
+    last = _dedupe.get(key)
+    if last and now - last < 10:
+        return False
+    _dedupe[key] = now
+    if len(_dedupe) > 2000:
+        for k in [k for k, v in _dedupe.items() if now - v > 60]:
+            _dedupe.pop(k, None)
+    return True
+
+
+def _clamp(s: str) -> str:
+    t = re.sub(r"\s+", " ", (s or "")).strip()
+    return t[:CONV_MAX_TEXT]
+
+
+def record_conversation(user_id: str, thread_id=None, user_text=None, assistant_text=None) -> None:
+    user_text = _clamp(user_text or "")
+    assistant_text = _clamp(assistant_text or "")
+    if not user_text and not assistant_text:
+        return
+    try:
+        p = _conv_path(user_id)
+    except Exception:
+        return
+    p.parent.mkdir(parents=True, exist_ok=True)
+    t = int(time.time() * 1000)
+    lines = []
+    if user_text and _should_record(user_id, user_text):
+        lines.append(json.dumps({"t": t, "threadId": thread_id, "role": "user", "text": user_text}, ensure_ascii=False))
+    if assistant_text:
+        lines.append(json.dumps({"t": t + 1, "threadId": thread_id, "role": "assistant", "text": assistant_text}, ensure_ascii=False))
+    if not lines:
+        return
+    try:
+        size = p.stat().st_size if p.exists() else 0
+        if size + sum(len(l) for l in lines) > CONV_MAX_FILE_BYTES:
+            old = [l for l in p.read_text(encoding="utf8").split("\n") if l]
+            keep = old[-(CONV_MAX_RECORDS // 2):]
+            p.write_text("\n".join(keep) + "\n", encoding="utf8")
+        with p.open("a", encoding="utf8") as f:
+            f.write("\n".join(lines) + "\n")
+    except Exception:
+        pass
+
+
+def search_conversation(user_id: str, query: str, limit: int = 20, threads=None) -> dict:
+    try:
+        p = _conv_path(user_id)
+    except Exception:
+        return {"query": query, "count": 0, "truncated": False, "hits": []}
+    q = (query or "").strip().lower()
+    if not q:
+        return {"query": query, "count": 0, "truncated": False, "hits": []}
+    limit = max(1, min(limit, 50))
+    thread_set = set(threads) if threads else None
+    try:
+        size = p.stat().st_size
+        take = min(size, CONV_MAX_RESULT_BYTES)
+        with p.open("rb") as f:
+            if size > take:
+                f.seek(size - take)
+            raw = f.read(take).decode("utf8", "replace")
+    except OSError:
+        return {"query": query, "count": 0, "truncated": False, "hits": []}
+    scored = []
+    truncated = False
+    for line in raw.split("\n"):
+        if not line:
+            continue
+        try:
+            e = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if thread_set and e.get("threadId") and e["threadId"] not in thread_set:
+            continue
+        occ = e.get("text", "").lower().count(q)
+        if occ <= 0:
+            continue
+        if len(scored) >= 200:
+            truncated = True
+            continue
+        scored.append({"score": occ, "hit": {"threadId": e.get("threadId"), "time": e.get("t"),
+                                             "role": e.get("role"), "text": e.get("text", "")}})
+    scored.sort(key=lambda s: (-s["score"], -s["hit"]["time"]))
+    hits = [s["hit"] for s in scored[:limit]]
+    return {"query": query, "count": len(hits), "truncated": truncated, "hits": hits}

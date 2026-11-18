@@ -1,0 +1,44 @@
+# Cortex backend — docker-out-of-docker.
+#
+#   - the backend container manages per-user workspace containers via the host
+#     Docker daemon. The host `docker` binary and /var/run/docker.sock are
+#     bind-mounted, so the backend talks to the real daemon (no nested daemon).
+#   - all persistent state lives on the host under ~/.cortex (workspaces,
+#     TODO/USER/conversation files, auth.db) and is bind-mounted into the
+#     container, so rebuilds never touch user data.
+#   - the repo .env is mounted read-only at /opt/Cortex/.env (the path
+#     server/cortex/config.py resolves), keeping MODEL_* / CORTEX_* in one place.
+#
+# Usage:
+#   docker compose -f server/docker-compose.yml up -d --build
+#   docker compose -f server/docker-compose.yml logs -f cortex-backend
+
+services:
+  cortex-backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: cortex-backend:latest
+    container_name: cortex-backend
+    restart: unless-stopped
+    ports:
+      - "4111:4111"
+    environment:
+      MASTRA_HOST: 0.0.0.0
+      PORT: "4111"
+      HOME: /root
+    volumes:
+      # host docker CLI + daemon socket -> the backend can manage ws containers
+      - /usr/bin/docker:/usr/bin/docker:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+      # persistent app state (workspaces, auth.db, conversation data)
+      - /root/.cortex:/root/.cortex
+      # model / workspace config, read-only
+      - ../.env:/opt/Cortex/.env:ro
+    healthcheck:
+      test: ["CMD", "python3", "-c",
+             "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:4111/health',timeout=3).status==200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s

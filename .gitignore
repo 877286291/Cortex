@@ -1,9 +1,15 @@
 node_modules
 dist
-.mastra
 .env
 .env.*
 *.db
 *.db-*
 *.duckdb
 *.duckdb.wal
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+.pytest_cache/

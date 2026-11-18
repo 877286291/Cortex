@@ -1,0 +1,172 @@
+"""AG-UI single-route bridge: the ``POST /copilotkit`` endpoint.
+
+CopilotKit v2 mounts the runtime in *single-route* mode: every request is a JSON
+envelope ``{ method, params, body }`` POSTed to one path. This module dispatches the
+methods the frontend uses (``agent/run``, ``agent/connect``, ``info``), streams the
+``agent/run``/``agent/connect`` responses as SSE, and keeps a per-thread raw-event
+history so ``agent/connect`` can replay a thread's full conversation verbatim
+(captured behavior of the old backend: replay accumulates across runs).
+"""
+from __future__ import annotations
+
+import json
+from collections import OrderedDict
+from typing import AsyncIterator, Optional
+
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+
+from . import identity
+from .acting import resolve_identity
+from .agents.coordinator import frame, run as run_agent
+
+router = APIRouter()
+
+# Methods the single-route endpoint accepts (mirrors @copilotkit/runtime single-route).
+_VALID_METHODS = {
+    "agent/run", "agent/suggest", "agent/connect", "agent/stop", "info",
+    "inspector/metadata", "inspector/learning", "transcribe", "resource/request",
+}
+_AGENT_ID = "coordinatorAgent"
+
+
+# ── Per-thread raw-event history (for agent/connect replay) ────────────────
+class ThreadHistory:
+    """threadId -> list of raw AG-UI event dicts (verbatim frames, accumulated per run)."""
+
+    def __init__(self, max_threads: int = 2000, max_frames: int = 4000):
+        self._events: "OrderedDict[str, list[dict]]" = OrderedDict()
+        self._max_threads = max_threads
+        self._max_frames = max_frames
+
+    def append(self, thread_id: str, events: list[dict]) -> None:
+        if not thread_id:
+            return
+        bucket = self._events.setdefault(thread_id, [])
+        bucket.extend(events)
+        if len(bucket) > self._max_frames:
+            del bucket[: len(bucket) - self._max_frames]
+        self._events.move_to_end(thread_id)
+        if len(self._events) > self._max_threads:
+            self._events.popitem(last=False)
+
+    def get(self, thread_id: str) -> list[dict]:
+        return list(self._events.get(thread_id, []))
+
+
+HISTORY = ThreadHistory()
+
+
+def _parse_envelope(body: bytes) -> dict:
+    try:
+        return json.loads(body) if body else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def _sse_response(gen) -> StreamingResponse:
+    return StreamingResponse(
+        gen,
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+def _info_response() -> dict:
+    agent = {
+        "name": _AGENT_ID,
+        "description": "",
+        "className": "i",
+        "capabilities": {
+            "identity": {"type": "mastra", "name": _AGENT_ID},
+            "tools": {"supported": True, "clientProvided": True},
+            "reasoning": {"streaming": True},
+            "humanInTheLoop": {"supported": True, "interrupts": True, "approvals": True},
+        },
+    }
+    return {
+        "version": "1.87.0",
+        "agents": {_AGENT_ID: agent},
+        "audioFileTranscriptionEnabled": False,
+        "mode": "sse",
+        "threadEndpoints": {"list": False, "inspect": False, "mutations": False,
+                            "realtimeMetadata": False},
+        "singleRoute": {"resourceOperations": True,
+                        "threadEndpoints": {"list": False, "inspect": True,
+                                            "mutations": False, "realtimeMetadata": False}},
+        "suggestions": True,
+        "a2uiEnabled": False,
+        "openGenerativeUIEnabled": False,
+        "telemetryDisabled": False,
+    }
+
+
+async def _run_stream(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str]:
+    """Stream one run live, recording every frame into the thread history for replay."""
+    recorded: list[dict] = []
+    async for chunk in run_agent(thread_id, run_id, run_input):
+        raw = chunk[len("data: "):].strip()
+        if raw:
+            try:
+                recorded.append(json.loads(raw))
+            except json.JSONDecodeError:
+                pass
+        yield chunk
+    HISTORY.append(thread_id, recorded)
+
+
+async def _connect_stream(thread_id: str, _run_id: str) -> AsyncIterator[str]:
+    """Replay a thread's stored history verbatim; unknown thread -> empty stream."""
+    for ev in HISTORY.get(thread_id):
+        yield frame(ev)
+
+
+@router.post("/copilotkit")
+async def copilotkit(request: Request):
+    # The frontend proxies /copilotkit same-origin; resolve the acting user (session cookie
+    # or x-user-id, else the demo fallback) so the agent's tools + conversation record scope
+    # to the right workspace. This mirrors the old backend's setAuthContext(requestContext).
+    uid, uname, authed = resolve_identity(request)
+    identity.set_identity(uid, uname, authed)
+
+    if "application/json" not in request.headers.get("content-type", ""):
+        return JSONResponse({"error": "invalid_request",
+                             "message": "Single-route endpoint expects JSON payloads"}, status_code=415)
+    envelope = _parse_envelope(await request.body())
+    method = envelope.get("method")
+    if method not in _VALID_METHODS:
+        return JSONResponse({"error": "Not found", "method": method}, status_code=404)
+    body = envelope.get("body") or {}
+
+    if method == "info":
+        return JSONResponse(_info_response())
+
+    if method == "agent/run":
+        run_input = body
+        thread_id = run_input.get("threadId") or ""
+        run_id = run_input.get("runId") or ""
+        return _sse_response(_run_stream(thread_id, run_id, run_input))
+
+    if method == "agent/connect":
+        thread_id = body.get("threadId") or ""
+        run_id = body.get("runId") or ""
+        return _sse_response(_connect_stream(thread_id, run_id))
+
+    if method == "agent/stop":
+        return JSONResponse({"ok": True})
+
+    if method == "agent/suggest":
+        return _sse_response(_empty_sse())
+
+    # inspector/transcribe/resource/request and others the frontend does not use.
+    return JSONResponse({"error": "Not found", "method": method}, status_code=404)
+
+
+async def _empty_sse() -> AsyncIterator[str]:
+    """No suggestions — an empty (immediately-closed) SSE stream."""
+    if False:  # pragma: no cover - makes this an empty async generator
+        yield ""

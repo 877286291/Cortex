@@ -1,118 +1,185 @@
-# Cortex — a CopilotKit + Mastra agent platform
+# Cortex — a CopilotKit + FastAPI/LangGraph agent platform
 
 A small, fully self-contained multi-agent platform. The backend is built with
-**Mastra** (agents + tools + the CopilotKit runtime exposed over the AG-UI
-protocol) and the frontend is a **React** app using **CopilotKit** components.
-Models run on **Ollama** (local, no API key required).
+**FastAPI** + **LangGraph** (the agent + tools + the CopilotKit runtime exposed
+over the **AG-UI** protocol) and the frontend is a **React** app using
+**CopilotKit v2** components. The model runs on any **OpenAI-compatible**
+endpoint (Ollama, a local vLLM, or a hosted one — see `.env`).
 
 ```
- web/  (Vite + React)   -- AG-UI over /copilotkit -->   Mastra server :4111
-   CopilotKit provider      <--- streaming events ---     coordinator --+-- planTask --> planner
-   CopilotChat                                                                    +-- researchTask --> analyst -- webSearch / calculator
-   agent selector
+ web/  (Vite + React)   -- AG-UI over /copilotkit -->   FastAPI server :4111
+    CopilotKit provider      <--- streaming events ---      coordinator (LangGraph)
+    CopilotChat                                                       +-- planTask --> planner
+    agent selector                                                    +-- researchTask --> analyst
+                                                                      +-- subtasks (parallel workers)
 ```
 
-## Three agents
+## The agent
 
-| Agent | Role | Model |
-|-------|------|-------|
-| **Coordinator** (`coordinatorAgent`) | Default entry point. Routes requests, answers conversationally, or delegates. | `qwen2.5:7b` |
-| **Planner** (`plannerAgent`) | Turns a goal into a tight, ordered plan of concrete steps. | `qwen3:0.6b` |
-| **Analyst** (`analystAgent`) | Runs tools (web search + calculator) to answer factual / numeric questions. | `qwen2.5:7b` |
+A single **Coordinator** (`coordinatorAgent`) is the entry point the user talks
+to. It is a LangGraph `create_react_agent` that is self-sufficient: it answers
+conversationally, runs shell commands in the user's workspace (`exec`), searches
+the live web (`webSearch` / `fetchWeb`), does date/unit/math, manages a TODO
+checklist, spawns parallel sub-agents for independent sub-tasks (`subtasks`),
+delegates planning / research to specialist agents (`planTask`, `researchTask`),
+edits the user's files directly (`read`/`write`/`edit`/`glob`/`grep`), runs
+multi-source research (`domain_search`), recalls past conversations
+(`conversation_search`), and renders rich cards (`show_widget`, `present_files`,
+`askUserQuestion`).
 
-Delegation is a clean, inspectable pattern: the coordinator owns two
-"delegation tools" (`planTask`, `researchTask`) that forward a task to the
-planner / analyst and return their answer.
+Delegation is a clean, inspectable pattern: the coordinator owns delegation
+tools that run a focused specialist sub-agent (also a LangGraph agent) and return
+its answer over the same AG-UI stream.
+
+## Per-user isolation
+
+Every user gets an isolated Docker workspace container (`cortex-ws-<userId>`)
+whose `/home/workspace` is a bind mount to a host dir
+(`~/.cortex/workspaces/<userId>`) that survives container rebuilds. The
+`exec` tool and all file tools run *inside* that container as a non-root user,
+so a prompt-injected instruction can't reach another user's files. Long-lived
+state (`TODO.md`, `USER.md`, `conversations.jsonl`) lives in the bind-mounted
+home.
 
 ## Tools
 
-- **webSearch** — a self-contained "search" over a curated knowledge base
-  (offline + deterministic). Swap the body of `execute` for a real provider to
-  make it live.
-- **calculator** — a safe arithmetic evaluator (hand-rolled recursive-descent
-  parser, no `eval`).
+- **exec** — run a bash command in the user's workspace container (~20s timeout)
+- **read / write / edit / glob / grep** — workspace file access (path-safe, paged)
+- **webSearch / fetchWeb** — live web search + page fetch
+- **date / unit / calculator** — time, unit conversion, arithmetic
+- **userMemory** — save/recall/delete the user's long-term profile (`USER.md`)
+- **todo** — structured checklist for complex tasks (`TODO.md`)
+- **planTask / researchTask** — delegate to the Planner / Analyst specialists
+- **subtasks** — spawn 2–5 parallel worker sub-agents on independent sub-tasks
+- **domain_search** — systematic multi-source external research with citations
+- **conversation_search** — search the user's own past conversations
+- **show_widget / present_files / askUserQuestion** — in-chat rich cards
 
 ## Project layout
 
 ```
-src/                      # Mastra backend (port 4111)
-├── mastra/index.ts       # Mastra instance + /copilotkit route (registerCopilotKit)
-├── llm.ts                # Ollama model factory (OpenAI-compatible, AI-SDK v5)
-├── agents/
-│   ├── coordinator.ts    # front door / router
-│   ├── planner.ts
-│   ├── analyst.ts
-│   ├── delegate.ts       # makeDelegationTools()
-│   └── index.ts
-└── tools/
-    ├── web-search.ts
-    └── calculator.ts
-web/                      # React frontend (Vite, port 8100)
-└── src/App.tsx           # CopilotKit provider + CopilotChat + agent selector
-.env                      # Ollama config
+server/                     # FastAPI + LangGraph backend (port 4111)
+├── app.py                  # FastAPI app (CORS + routers)
+├── run.sh                  # dev run script (host process)
+├── requirements.txt
+├── Dockerfile              # backend container image
+├── docker-compose.yml      # backend deployment (docker-out-of-docker)
+└── cortex/
+    ├── config.py           # .env config
+    ├── identity.py         # per-request acting-user contextvar
+    ├── llm.py              # ChatOpenAI factory (OpenAI-compatible)
+    ├── acting.py           # acting-user resolution (cookie / x-user-id / demo)
+    ├── files.py            # path-safe workspace file helpers
+    ├── workspace_sandbox.py# per-user Docker container management
+    ├── stores.py           # TODO.md / USER.md / conversations.jsonl
+    ├── agui_bridge.py      # POST /copilotkit single-route (run/connect/info)
+    ├── agents/
+    │   ├── prompts.py      # coordinator system prompt (+ dynamic context)
+    │   ├── context_compression.py  # history compaction + conversation record
+    │   └── coordinator.py  # LangGraph runner -> AG-UI events
+    ├── tools/              # exec, files, web, calc, delegate, bridge, ...
+    ├── auth/               # scrypt SQLite users/sessions + /auth/* routes
+    └── workspace/          # /workspace/* + /admin/* routes
+web/                        # React frontend (Vite, port 8100)
+└── src/App.tsx             # CopilotKit provider + CopilotChat + workspace panel
+.env                        # model / workspace / auth config
+workspace.Dockerfile        # image for per-user workspace containers
 ```
 
 ## Run it
 
-Prereqs: Node >= 22.13 and an [Ollama](https://ollama.com) server with the
-models in `.env` pulled (`ollama pull qwen2.5:7b`, `ollama pull qwen3:0.6b`).
+Prereqs: **Docker** (for the backend container *and* per-user workspaces) and an
+OpenAI-compatible model server.
+
+### Backend (FastAPI, port 4111) — Docker (recommended)
+
+The backend runs in a container (`server/Dockerfile`) using *docker-out-of-docker*:
+the host `docker` binary and `/var/run/docker.sock` are bind-mounted so the backend
+can still create/manage the per-user `cortex-ws-<userId>` containers. All state
+(`~/.cortex`, the auth DB, workspaces) is bind-mounted from the host, and the repo
+`.env` is mounted read-only, so rebuilds never touch user data.
 
 ```bash
-# 1. Backend (Mastra, port 4111)
-cd /opt/Cortex && npm run dev
+cd /opt/Cortex/server
+docker compose up -d --build      # build + run, restart: unless-stopped
+docker compose logs -f cortex-backend
+```
 
-# 2. Frontend (Vite, port 8100) — in a second terminal
+> Note: the image installs the Python deps with `pip` (fast). The docker CLI is
+> *not* apt-installed inside the image — it is the host binary mounted in — which
+> avoids a slow `apt-get` step on restricted egress.
+
+### Backend — alternative: host process
+
+Run it directly on the host (no container) instead:
+
+```bash
+cd /opt/Cortex/server
+pip install -r requirements.txt
+./run.sh                      # or: python3 -m uvicorn app:app --host 0.0.0.0 --port 4111
+```
+
+### Frontend (Vite, port 8100) — in a second terminal
+
+```bash
 cd /opt/Cortex/web && npm run dev
 ```
 
-Open the Vite URL it prints (default **http://localhost:8100**). Pick an agent
-from the sidebar and chat.
+Open **http://localhost:8100**. Chat with Cortex.
 
-The Vite dev server proxies `/copilotkit` -> `http://localhost:4111`, so the
-frontend uses a relative `runtimeUrl` and avoids CORS.
+The Vite dev server proxies `/copilotkit`, `/auth`, and `/workspace` to
+`http://localhost:4111`, so the frontend uses relative paths and avoids CORS.
 
 ## Configuration
 
 Set these in `/opt/Cortex/.env`:
 
 ```
-OLLAMA_BASE_URL=http://localhost:11434   # Ollama server
-OLLAMA_MODEL=qwen2.5:7b                  # main model (coordinator/analyst)
-PLANNER_MODEL=qwen3:0.6b                 # planner model
-```
+MODEL_BASE_URL=http://192.168.0.6:8000   # OpenAI-compatible base (no /v1)
+MODEL_NAME=qwen3.8-27b                   # model id
+MODEL_API_KEY=cortex                     # any value; most local servers ignore it
+PLANNER_MODEL=qwen3.8-27b                # planner model (defaults to MODEL_NAME)
 
-> **Model note:** a 7B local model is the practical minimum for reliable
-> tool-calling and delegation. Smaller models (e.g. 0.6b) chat fine but are
-> weak at emitting structured tool calls — which is why the platform keeps the
-> tool-calling logic on the 7b agents and the planner (a lighter task) on the
-> smaller model.
+# optional
+PORT=4111
+CORTEX_WS_IMAGE_VERSION=v3               # workspace container image version
+CORTEX_ADMIN_TOKEN=...                   # required for /admin/* routes
+CORTEX_COMPACT_AT=0                      # 0 -> auto (80% of detected context window)
+```
 
 ## How the pieces connect
 
-- **`registerCopilotKit`** (`@ag-ui/mastra/copilotkit`) mounts a
-  CopilotKit-compatible endpoint at `/copilotkit` on the Mastra server. It
-  exposes every agent registered on the Mastra instance.
-- The CopilotKit frontend selects an agent with the `agentId` provider prop,
-  which must match a **key** in the Mastra `agents` map (e.g.
-  `coordinatorAgent`).
-- Requests use the CopilotKit v2 **single-route** protocol
-  (`{ method: "agent/run", params: { agentId }, body: { messages, ... } }`);
-  `useSingleEndpoint={true}` on the provider tells the client to use it.
-- `@ai-sdk/openai-compatible` talks to Ollama's OpenAI-compatible endpoint
-  (`<base>/v1`). This yields an AI-SDK **v5** model, which is what Mastra's
-  `stream()` (and thus the AG-UI route) requires.
+- **`POST /copilotkit`** is a CopilotKit v2 **single-route** endpoint. Every
+  request is a JSON envelope `{ method, params, body }`:
+  - `agent/run` — stream one turn as AG-UI SSE (`RUN_STARTED` → text/tool
+    events → `RUN_FINISHED`)
+  - `agent/connect` — replay a thread's stored history (so a fresh thread can
+    be resumed verbatim)
+  - `info` — runtime info (version + agent capabilities)
+- The client negotiates the transport with `GET /copilotkit/info` first; a
+  non-2xx (this backend returns 404, as the old single-route runtime did)
+  makes it fall back to the single-route envelope against `POST /copilotkit`.
+- **LangGraph** (`create_react_agent`) drives the model; `astream_events`
+  output is mapped to AG-UI events (`TEXT_MESSAGE_*`, `TOOL_CALL_*`,
+  `TOOL_CALL_RESULT`) and the `data: {json}\n\n` SSE frames CopilotKit v2
+  expects (its `EventEncoder.encodeSSE` without protobuf negotiation).
+- The **acting user** is resolved per request (session cookie → `x-user-id`
+  header → demo fallback) via a `contextvars` value, so the agent's tools and
+  the conversation record scope to the right workspace.
 
 ## Endpoints
 
-- `http://localhost:4111/health` — liveness
-- `http://localhost:4111/api/agents` — list registered agents
-- `http://localhost:4111/` — Mastra Studio (agent playground)
-- `http://localhost:4111/copilotkit` — CopilotKit / AG-UI runtime
+- `GET /health` — liveness
+- `POST /copilotkit` — CopilotKit / AG-UI single-route runtime
+- `POST /auth/register` · `POST /auth/login` · `POST /auth/logout` · `GET /auth/me`
+- `POST /workspace/{userId}/files` · `GET /workspace/{userId}/files`
+- `GET /workspace/{userId}/tree` · `GET /workspace/{userId}/file?path=` · `POST /workspace/{userId}/exec`
+- `POST /admin/workspace/upgrade` (requires `x-admin-token`)
 
 ## Notes
 
-- Storage is **in-memory** by default (fine for a demo; data resets on
-  restart). For production, wire a persistent storage adapter (e.g.
-  `@mastra/pg`) on the Mastra instance.
-- For `mastra build` deployments, add `@copilotkit/runtime` to the bundler
-  externals (it is not bundle-safe).
+- **AG-UI history** (for `agent/connect` replay) is held **in-memory** and
+  resets on restart. Per-user *conversation* text is persisted to
+  `conversations.jsonl` in each workspace.
+- The old Node/Mastra backend has been removed; the frontend is unchanged and
+  remains fully compatible with the AG-UI single-route contract.

@@ -1,0 +1,14 @@
+# Cortex backend — Python dependencies (FastAPI + LangGraph).
+# Verified on Python 3.10. Install with:  pip install -r requirements.txt
+fastapi>=0.129
+uvicorn
+python-dotenv
+langgraph
+langgraph-prebuilt
+langchain
+langchain-core
+langchain-openai
+ag-ui-protocol
+pydantic
+httpx
+python-multipart

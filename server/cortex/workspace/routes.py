@@ -1,0 +1,158 @@
+"""Workspace + admin HTTP routes (port of src/workspace/routes.ts).
+
+    POST /workspace/:userId/files           multipart `file`  -> 201 {ok,user,path,bytes}
+    GET  /workspace/:userId/files                       -> {user,files:[{name,size}]}
+    GET  /workspace/:userId/tree?depth=n                -> {user,tree:[...]}   (auth)
+    GET  /workspace/:userId/file?path=rel               -> FilePreview          (auth)
+    POST /workspace/:userId/exec      {command,timeoutMs}-> ExecRes              (auth)
+    POST /admin/workspace/upgrade     {dryRun}           -> {ok,...,results}     (admin token)
+
+The `:userId` is almost always the literal sentinel ``me`` (the frontend calls
+``/workspace/me/*`` with the session cookie). tree/file/exec require an *authenticated*
+session so an unauthenticated caller can't browse or run commands in a workspace.
+"""
+from __future__ import annotations
+
+import hmac
+import json
+
+from fastapi import APIRouter, File, Query, Request, UploadFile
+from fastapi.responses import JSONResponse
+
+from ..acting import resolve_identity
+from .. import config
+from ..workspace_sandbox import (WorkspaceError, exec_in_workspace, list_files, list_tree,
+                                 read_workspace_file, sanitize_user_id, upload_file,
+                                 upgrade_all_workspaces)
+
+router = APIRouter()
+
+
+class _Err(Exception):
+    def __init__(self, message: str, status: int):
+        super().__init__(message)
+        self.status = status
+
+
+def _json(obj, status: int = 200) -> JSONResponse:
+    return JSONResponse(obj, status_code=status)
+
+
+async def _safe_json(request: Request) -> dict:
+    try:
+        raw = await request.body()
+        return json.loads(raw) if raw else {}
+    except Exception:
+        return {}
+
+
+def _route_user_id(request: Request, user_id: str) -> str:
+    """Upload/list scoping: authenticated session, else the path param (or acting fallback)."""
+    uid, _name, authed = resolve_identity(request)
+    if authed:
+        return uid
+    if user_id == "me" or not user_id:
+        return uid
+    try:
+        return sanitize_user_id(user_id)
+    except WorkspaceError:
+        return uid
+
+
+def _require_auth_user(request: Request) -> str:
+    uid, _name, authed = resolve_identity(request)
+    if not authed:
+        raise _Err("authentication required", 401)
+    return uid
+
+
+def _require_admin(request: Request) -> None:
+    expected = config.ADMIN_TOKEN
+    if not expected:
+        raise _Err("admin token not configured (set CORTEX_ADMIN_TOKEN)", 503)
+    got = request.headers.get("x-admin-token", "")
+    a, b = got.encode(), expected.encode()
+    if len(a) != len(b) or not hmac.compare_digest(a, b):
+        raise _Err("invalid admin token", 401)
+
+
+@router.post("/workspace/{user_id}/files")
+async def upload(request: Request, user_id: str, file: UploadFile = File(...)):
+    uid = _route_user_id(request, user_id)
+    data = await file.read()
+    name = file.filename or "upload.bin"
+    try:
+        out = await upload_file(uid, name, data)
+        return _json({"ok": True, "user": uid, "path": out["path"], "bytes": len(data)}, 201)
+    except WorkspaceError as e:
+        return _json({"error": e.args[0] if e.args else "upload failed"}, 400)
+
+
+@router.get("/workspace/{user_id}/files")
+async def list(request: Request, user_id: str):
+    uid = _route_user_id(request, user_id)
+    try:
+        files = await list_files(uid)
+        return _json({"user": uid, "files": files})
+    except WorkspaceError as e:
+        return _json({"error": e.args[0] if e.args else "list failed"}, 400)
+
+
+@router.get("/workspace/{user_id}/tree")
+async def tree(request: Request, user_id: str, depth: int = Query(0)):
+    try:
+        uid = _require_auth_user(request)
+        out = await list_tree(uid, depth if depth else None)
+        return _json({"user": uid, "tree": out["tree"]})
+    except _Err as e:
+        return _json({"error": e.args[0]}, e.status)
+    except WorkspaceError as e:
+        return _json({"error": e.args[0] if e.args else "tree failed"}, 400)
+    except Exception as e:  # noqa: BLE001
+        return _json({"error": str(e)}, 500)
+
+
+@router.get("/workspace/{user_id}/file")
+async def file(request: Request, user_id: str, path: str = Query("")):
+    try:
+        uid = _require_auth_user(request)
+        out = await read_workspace_file(uid, path)
+        return _json(out)
+    except _Err as e:
+        return _json({"error": e.args[0]}, e.status)
+    except WorkspaceError as e:
+        return _json({"error": e.args[0] if e.args else "read failed"}, 400)
+    except Exception as e:  # noqa: BLE001
+        return _json({"error": str(e)}, 500)
+
+
+@router.post("/workspace/{user_id}/exec")
+async def exec_route(request: Request, user_id: str):
+    try:
+        uid = _require_auth_user(request)
+        body = await _safe_json(request)
+        command = body.get("command", "")
+        timeout_ms = body.get("timeoutMs")
+        result = await exec_in_workspace(uid, command, timeout_ms or 20000)
+        return _json(result)
+    except _Err as e:
+        return _json({"error": e.args[0]}, e.status)
+    except WorkspaceError as e:
+        return _json({"error": e.args[0] if e.args else "exec failed"}, 400)
+    except Exception as e:  # noqa: BLE001
+        return _json({"error": str(e)}, 500)
+
+
+@router.post("/admin/workspace/upgrade")
+async def admin_upgrade(request: Request):
+    try:
+        _require_admin(request)
+        body = await _safe_json(request)
+        dry_run = body.get("dryRun") is True
+        results = await upgrade_all_workspaces(dry_run=dry_run)
+        return _json({"ok": True, "currentVersion": config.WS_IMAGE_VERSION,
+                      "dryRun": dry_run, "results": results})
+    except _Err as e:
+        return _json({"error": e.args[0]}, e.status)
+    except Exception as e:  # noqa: BLE001
+        return _json({"error": str(e)}, 500)
