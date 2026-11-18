@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import hmac
 import json
+import re
+import urllib.parse
 
 from fastapi import APIRouter, File, Query, Request, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 from ..acting import resolve_identity
 from .. import config
@@ -76,6 +78,20 @@ def _require_admin(request: Request) -> None:
         raise _Err("invalid admin token", 401)
 
 
+def _resolve_workspace_file(uid: str, rel: str):
+    """Resolve a workspace-relative path for direct host-dir file ops (create/download)."""
+    from ..workspace_sandbox import host_dir
+    root = host_dir(uid)
+    clean = (rel or "").strip().lstrip("/")
+    if not clean:
+        raise _Err("invalid path", 400)
+    target = (root / clean).resolve()
+    root_res = root.resolve()
+    if target != root_res and root_res not in target.parents:
+        raise _Err("path escapes the workspace", 400)
+    return target
+
+
 @router.post("/workspace/{user_id}/files")
 async def upload(request: Request, user_id: str, file: UploadFile = File(...)):
     uid = _route_user_id(request, user_id)
@@ -86,6 +102,60 @@ async def upload(request: Request, user_id: str, file: UploadFile = File(...)):
         return _json({"ok": True, "user": uid, "path": out["path"], "bytes": len(data)}, 201)
     except WorkspaceError as e:
         return _json({"error": e.args[0] if e.args else "upload failed"}, 400)
+
+
+# ── Workspace file/folder creation (the frontend "new file / new folder" buttons) ──
+_NAME_RE = re.compile(r"^[^/\\:\0]{1,128}$")
+
+
+def _valid_name(name: str) -> str:
+    n = (name or "").strip().strip("/")
+    if not n or len(n) > 128 or not _NAME_RE.match(n) or n in (".", ".."):
+        raise _Err("invalid name", 400)
+    return n
+
+
+@router.post("/workspace/{user_id}/files/create")
+async def create_file(request: Request, user_id: str):
+    """Create an (empty) file in the user's workspace: { path: "rel/path.txt" }."""
+    try:
+        uid = _require_auth_user(request)
+        body = await _safe_json(request)
+        rel = (body.get("path") or "").strip()
+        if not rel or not _NAME_RE.match(rel.split("/")[-1]):
+            raise _Err("invalid path", 400)
+        target = _resolve_workspace_file(uid, rel)
+        if target.exists():
+            raise _Err("already exists", 409)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"")
+        return _json({"ok": True, "user": uid, "path": rel}, 201)
+    except _Err as e:
+        return _json({"error": e.args[0]}, e.status)
+    except WorkspaceError as e:
+        return _json({"error": e.args[0] if e.args else "create failed"}, 400)
+    except Exception as e:  # noqa: BLE001
+        return _json({"error": str(e)}, 500)
+
+
+@router.post("/workspace/{user_id}/files/dir")
+async def create_dir(request: Request, user_id: str):
+    """Create a directory in the user's workspace: { path: "rel/newdir" }."""
+    try:
+        uid = _require_auth_user(request)
+        body = await _safe_json(request)
+        rel = (body.get("path") or "").strip()
+        if not rel or not _NAME_RE.match(rel.split("/")[-1]):
+            raise _Err("invalid path", 400)
+        target = _resolve_workspace_file(uid, rel)
+        target.mkdir(parents=True, exist_ok=True)
+        return _json({"ok": True, "user": uid, "path": rel}, 201)
+    except _Err as e:
+        return _json({"error": e.args[0]}, e.status)
+    except WorkspaceError as e:
+        return _json({"error": e.args[0] if e.args else "mkdir failed"}, 400)
+    except Exception as e:  # noqa: BLE001
+        return _json({"error": str(e)}, 500)
 
 
 @router.get("/workspace/{user_id}/files")
@@ -113,9 +183,14 @@ async def tree(request: Request, user_id: str, depth: int = Query(0)):
 
 
 @router.get("/workspace/{user_id}/file")
-async def file(request: Request, user_id: str, path: str = Query("")):
+async def file(request: Request, user_id: str, path: str = Query(""), download: int = Query(0)):
     try:
         uid = _require_auth_user(request)
+        if download:
+            target = _resolve_workspace_file(uid, path)
+            if not target.is_file():
+                raise _Err("not found", 404)
+            return FileResponse(target, filename=target.name)
         out = await read_workspace_file(uid, path)
         return _json(out)
     except _Err as e:

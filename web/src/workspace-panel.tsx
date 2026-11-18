@@ -222,6 +222,7 @@ function FileTreeTab({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set(['']));
+  const [busy, setBusy] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -263,27 +264,55 @@ function FileTreeTab({
     );
   }
 
-  const todoBtn = (icon: React.ReactNode, title: string) => (
-    <button
-      className="h-6 w-6 rounded flex items-center justify-center text-ink-faint cursor-not-allowed"
-      title={title}
-      disabled
-    >
-      {icon}
-    </button>
-  );
+  const createEntry = async (kind: 'file' | 'dir') => {
+    const label = kind === 'file' ? '文件名' : '文件夹名';
+    const name = window.prompt(`新建${label}（相对家目录，如 notes/todo.md）`);
+    if (name == null) return;
+    const path = name.trim().replace(/^\/+/, '');
+    if (!path) return;
+    setBusy(true);
+    setError('');
+    try {
+      const res = await fetch(kind === 'file' ? '/workspace/me/files/create' : '/workspace/me/files/dir', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path }),
+      });
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '创建失败');
+    } finally {
+      setBusy(false);
+    }
+  };
 
   return (
     <>
-      {/* 面包屑 + 文件操作（新建文件/文件夹为 TODO 占位） */}
+      {/* 面包屑 + 文件操作 */}
       <div className="h-9 px-4 flex items-center justify-between border-b border-line-soft bg-surface/60 shrink-0">
         <div className="flex items-center gap-1 font-mono text-[12px] text-ink-soft">
           <Home className="w-3.5 h-3.5" />
           <span className="text-ink">~/</span>
         </div>
         <div className="flex items-center gap-1">
-          {todoBtn(<FilePlus2 className="w-3.5 h-3.5" />, '新建文件（TODO(backend)）')}
-          {todoBtn(<FolderPlus className="w-3.5 h-3.5" />, '新建文件夹（TODO(backend)）')}
+          <button
+            className="h-6 w-6 rounded flex items-center justify-center text-ink-soft hover:text-ink hover:bg-surface-3 transition-colors disabled:opacity-40"
+            onClick={() => void createEntry('file')}
+            disabled={busy}
+            title="新建文件"
+          >
+            <FilePlus2 className="w-3.5 h-3.5" />
+          </button>
+          <button
+            className="h-6 w-6 rounded flex items-center justify-center text-ink-soft hover:text-ink hover:bg-surface-3 transition-colors disabled:opacity-40"
+            onClick={() => void createEntry('dir')}
+            disabled={busy}
+            title="新建文件夹"
+          >
+            <FolderPlus className="w-3.5 h-3.5" />
+          </button>
           <button
             className="h-6 w-6 rounded flex items-center justify-center text-ink-soft hover:text-ink hover:bg-surface-3 transition-colors"
             onClick={() => void load()}
@@ -375,6 +404,11 @@ function FileContentTab({ path }: { path: string }) {
     </button>
   );
 
+  const download = () => {
+    const url = `/workspace/me/file?path=${encodeURIComponent(path)}&download=1`;
+    window.open(url, '_blank', 'noopener');
+  };
+
   return (
     <div className="flex-1 min-h-0 flex flex-col">
       {/* 文件元信息条（设计稿：文件名 + 类型徽章 + 大小 + 编辑/下载/分享 TODO） */}
@@ -391,7 +425,13 @@ function FileContentTab({ path }: { path: string }) {
         </div>
         <div className="flex items-center gap-1 shrink-0">
           {todoBtn(<Pencil className="w-4 h-4" />, '编辑（TODO(backend)）')}
-          {todoBtn(<Download className="w-4 h-4" />, '下载（TODO(backend)）')}
+          <button
+            className="h-7 w-7 rounded-lg flex items-center justify-center text-ink-soft hover:text-ink hover:bg-surface-3 transition-colors"
+            title="下载"
+            onClick={download}
+          >
+            <Download className="w-4 h-4" />
+          </button>
           {todoBtn(<Share2 className="w-4 h-4" />, '分享（TODO(backend)）')}
         </div>
       </div>

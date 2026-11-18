@@ -302,6 +302,42 @@ def record_conversation(user_id: str, thread_id=None, user_text=None, assistant_
         pass
 
 
+def thread_turns(user_id: str, thread_id: str, limit: int = 400) -> list[dict]:
+    """Recorded user/assistant turns for one thread, in time order.
+
+    Used by ``agent/connect`` to replay a thread's history after the in-memory
+    frame buffer is gone (e.g. after a container restart) — the durable source
+    of truth is this JSONL, so the sidebar's conversation list never goes empty.
+    """
+    tid = (thread_id or "").strip()
+    if not tid:
+        return []
+    try:
+        p = _conv_path(user_id)
+        if not p.exists():
+            return []
+        turns = []
+        with p.open("r", encoding="utf8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    e = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if e.get("threadId") != tid:
+                    continue
+                role = e.get("role")
+                text = e.get("text") or ""
+                if role not in ("user", "assistant") or not text:
+                    continue
+                turns.append({"role": role, "text": text, "t": e.get("t") or 0})
+        return turns[-limit:]
+    except Exception:
+        return []
+
+
 def search_conversation(user_id: str, query: str, limit: int = 20, threads=None) -> dict:
     try:
         p = _conv_path(user_id)

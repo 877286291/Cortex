@@ -558,9 +558,10 @@ function ChatArea({
         {...(props as { messages: ChatMessage[]; searchQuery?: string; isRunning?: boolean })}
         searchQuery={searchOpen ? searchQuery : ''}
         onSubmitAnswer={(text) => inputApi.current?.submit(text)}
+        agentId={agentId}
       />
     ),
-    [searchOpen, searchQuery],
+    [searchOpen, searchQuery, agentId],
   );
   useEffect(() => {
     if (!searchOpen || !searchQuery) {

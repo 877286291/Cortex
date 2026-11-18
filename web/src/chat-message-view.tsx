@@ -1,4 +1,5 @@
 import { memo, useState, useEffect, type ReactNode } from 'react';
+import { useAgent } from '@copilotkit/react-core/v2';
 import { Copy, Check, RotateCw, MoreHorizontal, ChevronRight, Zap, Brain, Wrench, GitBranch, SearchCheck, TerminalSquare, Gauge, BarChart3, FileText, Link2, HelpCircle, ExternalLink, PackageOpen } from 'lucide-react';
 import { useDismiss } from '@/use-dismiss';
 import { copyText } from '@/copy-text';
@@ -641,15 +642,39 @@ function ProcessCollapse({ items, running, elapsedMs }: { items: ProcessItem[]; 
 }
 
 /* ── 助手消息操作行：复制/重新生成/更多（无点赞；状态与耗时已在顶部思考行显示） ── */
-function AssistantActions({ text, messageId }: { text: string; messageId: string }) {
+function AssistantActions({ text, messageId, agentId }: { text: string; messageId: string; agentId: string }) {
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [regenerating, setRegenerating] = useState(false);
   const box = useDismiss(open, () => setOpen(false));
+  const { agent, isReady } = useAgent({ agentId });
   const doCopy = async () => {
     const ok = await copyText(text);
     if (ok) {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1500);
+    }
+  };
+  /** 重新生成：截断到最后一轮用户消息（丢弃该轮起的助手回复/工具消息），原样重跑。
+      agent 运行时无副作用地重发 /copilotkit（stateless），客户端消息列表即新答案。 */
+  const doRegenerate = async () => {
+    if (!isReady || regenerating) return;
+    const msgs = agent.messages as { id?: string; role?: string }[];
+    let lastUserIdx = -1;
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      if (msgs[i]?.role === 'user') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    if (lastUserIdx < 0) return;
+    if (lastUserIdx === msgs.length - 1) return; // 本轮没有助手回复可重生成
+    setRegenerating(true);
+    try {
+      agent.setMessages(msgs.slice(0, lastUserIdx + 1));
+      await agent.runAgent({}).catch(() => {/* 运行错误已由 SSE 事件呈现 */});
+    } finally {
+      setRegenerating(false);
     }
   };
   const doCopyId = async () => {
@@ -672,9 +697,11 @@ function AssistantActions({ text, messageId }: { text: string; messageId: string
         <button
           type="button"
           className={btn}
-          title="重新生成（TODO(backend)：需接 Mastra 重新生成语义）"
+          disabled={!isReady || regenerating}
+          onClick={() => void doRegenerate()}
+          title="重新生成（基于本轮提问重新回答）"
         >
-          <RotateCw className="w-4 h-4" />
+          <RotateCw className={`w-4 h-4 ${regenerating ? 'animate-spin' : ''}`} />
         </button>
         <div className="relative">
           <button
@@ -738,6 +765,7 @@ export const ChatMessageView = memo(function ChatMessageView({
   searchQuery = '',
   isRunning,
   onSubmitAnswer,
+  agentId = 'coordinatorAgent',
 }: {
   messages: ChatMessage[];
   searchQuery?: string;
@@ -745,6 +773,8 @@ export const ChatMessageView = memo(function ChatMessageView({
   isRunning?: boolean;
   /** askUserQuestion 选项点击后：把答案作为一条用户消息直接提交。 */
   onSubmitAnswer?: (text: string) => void;
+  /** 用于「重新生成」：绑定到对应 agent 实例 */
+  agentId?: string;
 }) {
   const hasMessages = messages.some((m) => m.role !== 'system');
 
@@ -887,7 +917,7 @@ export const ChatMessageView = memo(function ChatMessageView({
                 </div>
                 {/* 底部操作行（复制/重新生成/更多），本轮结束且有文字时显示 */}
                 {!running && g.text ? (
-                  <AssistantActions text={g.text} messageId={g.id} />
+                  <AssistantActions text={g.text} messageId={g.id} agentId={agentId} />
                 ) : null}
               </div>
             );

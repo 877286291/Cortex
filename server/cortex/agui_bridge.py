@@ -9,6 +9,7 @@ history so ``agent/connect`` can replay a thread's full conversation verbatim
 """
 from __future__ import annotations
 
+import asyncio
 import json
 from collections import OrderedDict
 from typing import AsyncIterator, Optional
@@ -16,9 +17,9 @@ from typing import AsyncIterator, Optional
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from . import identity
+from . import identity, stores
 from .acting import resolve_identity
-from .agents.coordinator import frame, run as run_agent
+from .agents.coordinator import frame, request_stop, run as run_agent
 
 router = APIRouter()
 
@@ -120,9 +121,34 @@ async def _run_stream(thread_id: str, run_id: str, run_input: dict) -> AsyncIter
 
 
 async def _connect_stream(thread_id: str, _run_id: str) -> AsyncIterator[str]:
-    """Replay a thread's stored history verbatim; unknown thread -> empty stream."""
-    for ev in HISTORY.get(thread_id):
-        yield frame(ev)
+    """Replay a thread's stored history verbatim; unknown thread -> empty stream.
+
+    The in-memory frame buffer is the primary source (it carries the full AG-UI
+    frame sequence incl. tool calls). When it's empty — fresh process / container
+    restart, or a thread that only predates this process — fall back to the
+    durable conversation records (user/assistant text turns) so the sidebar's
+    conversations still render after a backend restart.
+    """
+    events = HISTORY.get(thread_id)
+    if events:
+        for ev in events:
+            yield frame(ev)
+        return
+    uid = identity.user_id()
+    if not uid or not thread_id:
+        return
+    msg_id = 0
+    for turn in await asyncio.to_thread(stores.thread_turns, uid, thread_id):
+        msg_id += 1
+        mid = f"hist-{msg_id}"
+        if turn["role"] == "user":
+            yield frame({"type": "TEXT_MESSAGE_START", "messageId": mid, "role": "user"})
+            yield frame({"type": "TEXT_MESSAGE_CONTENT", "messageId": mid, "delta": turn["text"]})
+            yield frame({"type": "TEXT_MESSAGE_END", "messageId": mid})
+        else:
+            yield frame({"type": "TEXT_MESSAGE_START", "messageId": mid, "role": "assistant"})
+            yield frame({"type": "TEXT_MESSAGE_CONTENT", "messageId": mid, "delta": turn["text"]})
+            yield frame({"type": "TEXT_MESSAGE_END", "messageId": mid})
 
 
 @router.post("/copilotkit")
@@ -157,6 +183,15 @@ async def copilotkit(request: Request):
         return _sse_response(_connect_stream(thread_id, run_id))
 
     if method == "agent/stop":
+        # CopilotKit's stop button POSTs this with the threadId. Flag the active
+        # run so its generator emits RUN_FINISHED(outcome=cancelled) at the next
+        # event boundary (instead of silently no-op'ing and letting the model
+        # keep streaming).
+        run_body = envelope.get("body") or {}
+        params = envelope.get("params") or {}
+        stop_thread = (run_body.get("threadId") or params.get("threadId") or "").strip()
+        if stop_thread:
+            request_stop(stop_thread)
         return JSONResponse({"ok": True})
 
     if method == "agent/suggest":
