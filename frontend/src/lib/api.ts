@@ -202,7 +202,77 @@ export const authApi = {
 
 // ── Workspace ──────────────────────────────────────────────────────────────
 
+/** One node of the user workspace directory tree (GET /workspace/me/tree). */
+export interface WorkspaceTreeNode {
+  name: string;
+  type: "dir" | "file";
+  size?: number;
+  /** Server hint for initial expansion state (dirs only). */
+  expanded?: boolean;
+  children?: WorkspaceTreeNode[];
+}
+
+export interface WorkspaceFilePreview {
+  path: string;
+  size: number;
+  /** Present for previewable text files (≤200KB). */
+  content?: string;
+  /** Present when the file cannot be previewed (binary / too large). */
+  notice?: string;
+}
+
+/** Result of a one-shot shell command in the user workspace (POST /workspace/me/exec). */
+export interface WorkspaceExecResult {
+  command: string;
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  durationMs: number;
+}
+
 export const workspaceApi = {
+  /** List the user's workspace directory tree. */
+  async tree(depth?: number): Promise<WorkspaceTreeNode[]> {
+    const qs = depth ? `?depth=${depth}` : "";
+    const res = await fetch(`/workspace/me/tree${qs}`);
+    const data = (await res.json().catch(() => null)) as
+      | {tree?: WorkspaceTreeNode[]; error?: string}
+      | null;
+    if (!res.ok) throw new Error(data?.error ?? `获取目录失败 (${res.status})`);
+    return data?.tree ?? [];
+  },
+  /** Preview a workspace file by relative path (text only, ≤200KB). */
+  async file(path: string): Promise<WorkspaceFilePreview> {
+    const res = await fetch(`/workspace/me/file?path=${encodeURIComponent(path)}`);
+    const data = (await res.json().catch(() => null)) as
+      | ({path?: string; size?: number; content?: string; notice?: string} & {error?: string})
+      | null;
+    if (!res.ok) throw new Error(data?.error ?? `读取文件失败 (${res.status})`);
+    return {
+      path: data?.path ?? path,
+      size: data?.size ?? 0,
+      content: data?.content,
+      notice: data?.notice,
+    };
+  },
+  /** Same-origin download link for a workspace file. */
+  downloadUrl(path: string): string {
+    return `/workspace/me/file?path=${encodeURIComponent(path)}&download=1`;
+  },
+  /** Run a one-shot shell command inside the user's isolated workspace. */
+  async exec(command: string, timeoutMs?: number): Promise<WorkspaceExecResult> {
+    const res = await fetch("/workspace/me/exec", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({command, timeoutMs}),
+    });
+    const data = (await res.json().catch(() => null)) as
+      | (WorkspaceExecResult & {error?: string})
+      | null;
+    if (!res.ok || !data) throw new Error(data?.error ?? `命令执行失败 (${res.status})`);
+    return data;
+  },
   /** Upload a file into the user's workspace; returns its relative path. */
   async uploadFile(file: File): Promise<{path: string}> {
     const form = new FormData();

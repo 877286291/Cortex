@@ -5,7 +5,14 @@ import type {ReactNode} from "react";
 
 import {AppLayout} from "@heroui-pro/react";
 import {usePathname, useRouter} from "next/navigation";
-import {Suspense, useCallback, useEffect, useMemo, useState} from "react";
+import {
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+} from "react";
 
 import {CHAT_NAV_ITEMS, resolveChatActivePage} from "../data/chat";
 import {useCortex} from "../lib/cortex-context";
@@ -13,6 +20,41 @@ import {useCortex} from "../lib/cortex-context";
 import {ChatNavbar} from "./chat-navbar";
 import {ChatSearchDialog} from "./chat-search-dialog";
 import {ChatSidebar} from "./chat-sidebar";
+import {useWorkspace, WorkspaceTreePanel} from "./workspace-tree";
+
+/** localStorage key for the user-adjusted workspace panel width. */
+const ASIDE_WIDTH_KEY = "cortex:aside-width";
+const ASIDE_WIDTH_DEFAULT = "320px";
+const ASIDE_WIDTH_MIN = 220;
+const ASIDE_WIDTH_MAX = 480;
+
+/**
+ * Read the saved workspace width (client-only). Falls back to the default on
+ * the server so the first paint never depends on localStorage.
+ */
+function readSavedAsideWidth(): string {
+  if (typeof window === "undefined") return ASIDE_WIDTH_DEFAULT;
+  try {
+    const raw = window.localStorage.getItem(ASIDE_WIDTH_KEY);
+    const match = raw?.match(/^(\d+)px$/);
+    if (match) {
+      const px = Number(match[1]);
+      if (px >= ASIDE_WIDTH_MIN && px <= ASIDE_WIDTH_MAX) return `${px}px`;
+    }
+  } catch {
+    // storage unavailable — fall through to the default
+  }
+  return ASIDE_WIDTH_DEFAULT;
+}
+
+/**
+ * The width is a one-shot read: we only want the value captured at load time
+ * (to seed the resizable group), not live updates while the user drags — a
+ * re-render mid-drag would fight the library's own layout state.
+ */
+function subscribeNoop(): () => void {
+  return () => {};
+}
 
 interface ChatNavbarWithPathnameProps {
   basePath: string;
@@ -62,8 +104,54 @@ function ChatShellInner({
   const router = useRouter();
   const {threads} = useCortex();
   const [isSearchOpen, setIsSearchOpen] = useState(false);
+  // Workspace panel state, owned here (above AppLayout) so aside remounts
+  // on responsive breakpoint changes don't lose tabs/terminal/preview state.
+  const ws = useWorkspace();
+  // The saved width must NOT be used during SSR or the hydration render: RAC
+  // renders defaultSize as inline `flex-basis` before group init, so a
+  // client-only value would mismatch the server HTML (hydration error).
+  // Apply it post-mount via a one-time remount of the layout — RAC applies
+  // defaultSize at group initialization only, so a later prop change alone
+  // would be ignored. (Panel state lives in useWorkspace above, so the
+  // remount is safe.)
+  const savedAsideWidth = useSyncExternalStore(
+    subscribeNoop,
+    () => {
+      const saved = readSavedAsideWidth();
+      return saved === ASIDE_WIDTH_DEFAULT ? null : saved;
+    },
+    () => null,
+  );
+  const asideDefaultSize = savedAsideWidth ?? ASIDE_WIDTH_DEFAULT;
   const handleSearch = useCallback(() => setIsSearchOpen(true), []);
   const onSearch = disableNavigation ? undefined : handleSearch;
+
+  // Persist the user-adjusted workspace width (the library's built-in autoSave
+  // fails to restore under SSR, so we track the panel width ourselves).
+  useEffect(() => {
+    const el = document.querySelector<HTMLElement>(".app-layout__aside-panel");
+    if (!el) return;
+    let timer: number | undefined;
+    const observer = new ResizeObserver((entries) => {
+      const width = Math.round(entries[0]?.contentRect.width ?? 0);
+      if (width < ASIDE_WIDTH_MIN) return; // collapsed or mid-transition
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        try {
+          window.localStorage.setItem(ASIDE_WIDTH_KEY, `${width}px`);
+        } catch {
+          // ignore storage errors
+        }
+      }, 400);
+    });
+    observer.observe(el);
+    return () => {
+      window.clearTimeout(timer);
+      observer.disconnect();
+    };
+    // `savedAsideWidth` is a remount key, not a read value: when it flips the
+    // layout remounts and the observed element is replaced, so re-attach.
+  }, [savedAsideWidth]);
 
   const navigate = useCallback(
     (href: string) => {
@@ -123,8 +211,22 @@ function ChatShellInner({
 
   return (
     <AppLayout
+      key={savedAsideWidth ?? "default"}
       navigate={navigate}
+      scrollMode="content"
       sidebarCollapsible="offcanvas"
+      aside={
+        <Suspense fallback={null}>
+          <WorkspaceTreePanel ws={ws} />
+        </Suspense>
+      }
+      asideMobile="sheet"
+      asideResizable
+      asideDefaultSize={asideDefaultSize}
+      asideMinSize="220px"
+      asideMaxSize="480px"
+      asideToggleShortcut="mod+shift+b"
+      defaultAsideOpen
       navbar={
         <Suspense fallback={<ChatNavbar activePage={defaultActivePage} onSearch={onSearch} />}>
           <ChatNavbarWithPathname basePath={basePath} onSearch={onSearch} />

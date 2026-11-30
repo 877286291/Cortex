@@ -2,9 +2,9 @@
 
 import type {ChatActivePage} from "../data/chat";
 
-import {ArrowRightToSquare, Magnifier} from "@gravity-ui/icons";
+import {Magnifier} from "@gravity-ui/icons";
 import {Button, Kbd, Tooltip} from "@heroui/react";
-import {AppLayout, Navbar, Sidebar} from "@heroui-pro/react";
+import {AppLayout, AppLayoutAsideTrigger, Navbar, Sidebar} from "@heroui-pro/react";
 import {useMemo} from "react";
 
 import {useCortex} from "../lib/cortex-context";
@@ -63,17 +63,7 @@ export function ChatNavbar({activePage, onSearch}: ChatNavbarProps) {
               </div>
             </Tooltip.Content>
           </Tooltip>
-          {isThread ? (
-            <Tooltip delay={0}>
-              <Button className="hidden md:inline-flex" isDisabled size="sm">
-                <ArrowRightToSquare className="size-4" />
-                分享
-              </Button>
-              <Tooltip.Content placement="bottom">
-                <span className="text-xs">后端暂未提供分享链接</span>
-              </Tooltip.Content>
-            </Tooltip>
-          ) : null}
+          <AppLayoutAsideTrigger closedTooltip="显示工作区（⌘⇧B）" openTooltip="隐藏工作区（⌘⇧B）" />
         </div>
       </Navbar.Header>
     </Navbar>

@@ -7,6 +7,30 @@ body {
   background-color: var(--background);
 }
 
+/*
+ * Workaround for @heroui-pro/react: in a resizable layout the library forces
+ * width:100% on every sidebar/offcanvas wrapper (meant for resizable sidebars).
+ * Our sidebar is fixed-width and sits OUTSIDE the Resizable group, which made it
+ * swallow the whole viewport and collapse the main/aside panels to 0.
+ * Restore the normal offcanvas sizing for the non-resizable sidebar.
+ */
+[data-app-layout][data-resizable] > .sidebar__offcanvas-wrapper {
+  width: var(--sidebar-width);
+  transition: width var(--sidebar-duration) var(--sidebar-ease);
+}
+[data-app-layout][data-resizable] > .sidebar__offcanvas-wrapper[data-state="collapsed"] {
+  width: 0;
+}
+[data-app-layout][data-resizable] > .sidebar__offcanvas-wrapper [data-slot="sidebar"] {
+  width: var(--sidebar-width);
+}
+
+/* Workspace file preview in browser fullscreen (Esc exits natively). */
+.ws-preview-box:fullscreen {
+  background: var(--background);
+  border-radius: 0;
+}
+
 /* ── Login page micro-animations ──────────────────────────────────────── */
 @keyframes rise-in {
   from {
