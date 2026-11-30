@@ -98,7 +98,13 @@ export function ThreadMessage({message}: ThreadMessageProps) {
 
       <ChatMessagePrimitive.Body>
         {message.reasoning ? (
-          <ChainOfThought defaultExpanded={message.reasoning.defaultExpanded ?? false}>
+          // Key remount on the expand-state flip: expanded while thinking,
+          // auto-collapsed once the answer completes (demo behavior).
+          <ChainOfThought
+            defaultExpanded={message.reasoning.defaultExpanded ?? false}
+            isStreaming={message.status === "streaming"}
+            key={message.reasoning.defaultExpanded ? "thinking" : "thought"}
+          >
             <ChainOfThought.Trigger>{message.reasoning.trigger}</ChainOfThought.Trigger>
             <ChainOfThought.Content>
               <ChainOfThought.Steps>

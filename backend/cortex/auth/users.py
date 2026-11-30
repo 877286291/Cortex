@@ -3,8 +3,8 @@
 - Storage: SQLite at ``CORTEX_AUTH_DB`` (default ``~/.cortex/auth.db``).
 - Passwords: scrypt with a per-user salt.
 - Sessions: 32 random-byte tokens, 7-day TTL; only the SHA-256 hash is stored.
-- Identity travels to the client as a ``cortex_token`` cookie; direct HTTP routes
-  (workspace) also accept an ``x-user-id`` header for scripted clients.
+- Identity travels to the client as a ``cortex_token`` cookie. Login is
+  mandatory: routes without a valid session respond 401.
 """
 from __future__ import annotations
 
@@ -75,7 +75,7 @@ def assert_valid_username(username: str) -> None:
     s = (username or "").strip()
     if not (2 <= len(s) <= 32) or not _re_match(r"[a-z0-9._-]+", s.lower()):
         raise AuthError("用户名需为 2-32 位字母/数字（可含 . _ -）")
-    if s.lower() in ("admin", "root", "system"):
+    if s.lower() in ("root", "system"):
         raise AuthError("该用户名不可用")
 
 

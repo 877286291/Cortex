@@ -68,7 +68,7 @@ backend/                    # FastAPI + LangGraph backend (port 4111)
     ├── config.py           # .env config
     ├── identity.py         # per-request acting-user contextvar
     ├── llm.py              # ChatOpenAI factory (OpenAI-compatible)
-    ├── acting.py           # acting-user resolution (cookie / x-user-id / demo)
+    ├── acting.py           # acting-user resolution (session cookie, login required)
     ├── files.py            # path-safe workspace file helpers
     ├── workspace_sandbox.py# per-user Docker container management
     ├── stores.py           # TODO.md / USER.md / conversations.jsonl
@@ -163,9 +163,10 @@ CORTEX_COMPACT_AT=0                      # 0 -> auto (80% of detected context wi
   output is mapped to AG-UI events (`TEXT_MESSAGE_*`, `TOOL_CALL_*`,
   `TOOL_CALL_RESULT`) and the `data: {json}\n\n` SSE frames CopilotKit v2
   expects (its `EventEncoder.encodeSSE` without protobuf negotiation).
-- The **acting user** is resolved per request (session cookie → `x-user-id`
-  header → demo fallback) via a `contextvars` value, so the agent's tools and
-  the conversation record scope to the right workspace.
+- The **acting user** is resolved per request from the `cortex_token` session
+  cookie via a `contextvars` value, so the agent's tools and the conversation
+  record scope to the right workspace. Login is mandatory — requests without
+  a valid session get 401.
 
 ## Endpoints
 

@@ -1,5 +1,6 @@
 "use client";
 
+import {DEFAULT_AVATAR} from "../data/chat";
 import type {CortexUser} from "./api";
 
 /**
@@ -82,7 +83,7 @@ export function metaToChatThread(meta: ThreadMeta, user: CortexUser | null) {
     modelId: meta.modelId || DEFAULT_MODEL_ID,
     searchModeId: "quick-search",
     user: {
-      avatar: "",
+      avatar: DEFAULT_AVATAR,
       email: user?.id ?? "",
       name: user?.name ?? "访客",
     },

@@ -2,10 +2,31 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Any, Mapping
 
+from langchain_core.messages import AIMessageChunk
 from langchain_openai import ChatOpenAI
+from langchain_openai.chat_models import base as _lco_base
 
 from . import config
+
+# vLLM streams the model's chain-of-thought in a non-standard
+# ``reasoning_content`` delta field; LangChain's delta converter silently drops
+# unknown fields. Patch it so the reasoning text rides along in
+# ``additional_kwargs`` — the coordinator then streams it to the frontend as
+# AG-UI REASONING_* events (rendered as the "thinking process" block).
+_orig_convert_delta = _lco_base._convert_delta_to_message_chunk
+
+
+def _convert_delta_with_reasoning(_dict: Mapping[str, Any], default_class):
+    chunk = _orig_convert_delta(_dict, default_class)
+    rc = _dict.get("reasoning_content")
+    if rc and isinstance(chunk, AIMessageChunk):
+        chunk.additional_kwargs["reasoning_content"] = rc
+    return chunk
+
+
+_lco_base._convert_delta_to_message_chunk = _convert_delta_with_reasoning
 
 
 def _base_url() -> str:

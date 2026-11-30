@@ -26,6 +26,12 @@ export const chatStrings = {
     pending: "正在加载回复",
     thinking: "思考中...",
   },
+  reasoning: {
+    fallback: "思考过程",
+    streaming: "思考中...",
+    stepLabel: "思考",
+    thoughtFor: (seconds: number) => `思考了 ${seconds} 秒`,
+  },
   source: {
     sources: (count: number) => `${count} 个来源`,
   },

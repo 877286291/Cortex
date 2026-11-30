@@ -198,13 +198,20 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
     yield frame({"type": "RUN_STARTED", "threadId": thread_id, "runId": run_id,
                  "protocolVersion": PROTO_VERSION, "input": run_input})
 
-    state = {"text_id": None, "last_text_id": None, "final_text": ""}
+    state = {"text_id": None, "last_text_id": None, "reasoning_id": None, "final_text": ""}
 
     def _text_end():
         if state["text_id"] is not None:
             state["last_text_id"] = state["text_id"]
             state["text_id"] = None
             return frame({"type": "TEXT_MESSAGE_END", "messageId": state["last_text_id"]})
+        return None
+
+    def _reasoning_end():
+        if state["reasoning_id"] is not None:
+            mid = state["reasoning_id"]
+            state["reasoning_id"] = None
+            return frame({"type": "REASONING_END", "messageId": mid})
         return None
 
     def _finish(outcome="stop"):
@@ -221,6 +228,9 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
                 {"messages": compacted}, version="v2",
                 config={"recursion_limit": RECURSION_LIMIT}):
             if cancel_flag[0]:
+                rend = _reasoning_end()
+                if rend:
+                    yield rend
                 end = _text_end()
                 if end:
                     yield end
@@ -232,6 +242,15 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
                 continue
             if et == "on_chat_model_stream" and node == "agent":
                 chunk = ev["data"].get("chunk")
+                # Chain-of-thought (vLLM `reasoning_content`, surfaced by the
+                # llm.py patch) — streamed as its own REASONING_* block.
+                rc = (getattr(chunk, "additional_kwargs", None) or {}).get("reasoning_content") or ""
+                if rc:
+                    if state["reasoning_id"] is None:
+                        state["reasoning_id"] = _fid()
+                        yield frame({"type": "REASONING_START", "messageId": state["reasoning_id"]})
+                    yield frame({"type": "REASONING_CONTENT", "messageId": state["reasoning_id"],
+                                 "delta": rc})
                 content = getattr(chunk, "content", "")
                 if isinstance(content, list):
                     content = _content_of(content)
@@ -244,6 +263,9 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
                 yield frame({"type": "TEXT_MESSAGE_CONTENT", "messageId": state["text_id"],
                              "delta": content})
             elif et == "on_chat_model_end" and node == "agent":
+                rend = _reasoning_end()
+                if rend:
+                    yield rend
                 out = ev["data"].get("output")
                 text = getattr(out, "content", "") or ""
                 if isinstance(text, list):
@@ -280,6 +302,9 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
     except Exception as e:  # noqa: BLE001 - surface to the client as a run error
         import traceback
         traceback.print_exc()
+        rend = _reasoning_end()
+        if rend:
+            yield rend
         if state["text_id"] is not None:
             yield frame({"type": "TEXT_MESSAGE_END", "messageId": state["text_id"]})
         yield frame({"type": "RUN_ERROR", "message": str(e)})

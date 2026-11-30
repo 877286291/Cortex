@@ -5,6 +5,9 @@ const BACKEND_URL = process.env.CORTEX_BACKEND_URL ?? "http://localhost:4111";
 
 const nextConfig: NextConfig = {
   cacheComponents: true,
+  // The app is reached both via localhost and the machine's LAN IP; allow both
+  // so dev resources (HMR websocket, fonts) are not blocked cross-origin.
+  allowedDevOrigins: ["127.0.0.1", "localhost", "192.168.0.172"],
   experimental: {
     agentUpgrade: "security",
   },

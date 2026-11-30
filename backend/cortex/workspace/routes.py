@@ -8,8 +8,9 @@
     POST /admin/workspace/upgrade     {dryRun}           -> {ok,...,results}     (admin token)
 
 The `:userId` is almost always the literal sentinel ``me`` (the frontend calls
-``/workspace/me/*`` with the session cookie). tree/file/exec require an *authenticated*
-session so an unauthenticated caller can't browse or run commands in a workspace.
+``/workspace/me/*`` with the session cookie). All routes require a logged-in
+session — login is mandatory, so an unauthenticated caller can't browse or run
+commands in a workspace.
 """
 from __future__ import annotations
 
@@ -24,7 +25,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from ..acting import resolve_identity
 from .. import config
 from ..workspace_sandbox import (WorkspaceError, exec_in_workspace, list_files, list_tree,
-                                 read_workspace_file, sanitize_user_id, upload_file,
+                                 read_workspace_file, upload_file,
                                  upgrade_all_workspaces)
 
 router = APIRouter()
@@ -49,23 +50,15 @@ async def _safe_json(request: Request) -> dict:
 
 
 def _route_user_id(request: Request, user_id: str) -> str:
-    """Upload/list scoping: authenticated session, else the path param (or acting fallback)."""
-    uid, _name, authed = resolve_identity(request)
-    if authed:
-        return uid
-    if user_id == "me" or not user_id:
-        return uid
-    try:
-        return sanitize_user_id(user_id)
-    except WorkspaceError:
-        return uid
+    """Upload/list scoping: login is mandatory, so always the acting user's own workspace."""
+    return _require_auth_user(request)
 
 
 def _require_auth_user(request: Request) -> str:
-    uid, _name, authed = resolve_identity(request)
-    if not authed:
+    ident = resolve_identity(request)
+    if ident is None:
         raise _Err("authentication required", 401)
-    return uid
+    return ident[0]
 
 
 def _require_admin(request: Request) -> None:

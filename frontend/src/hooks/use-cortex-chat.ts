@@ -129,6 +129,7 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
         text: trimmed,
         attachments: files.map((f) => ({name: f.name, mimeType: f.type || undefined})),
         tools: [],
+        reasoning: "",
         status: "complete",
       };
 
@@ -152,7 +153,19 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
       }
 
       const history: AguiMessage[] = toAguiHistory([...messagesRef.current, userMsg]);
-      update([...messagesRef.current, userMsg]);
+      // Pending "thinking" placeholder: from the moment of send the thread
+      // shows the shimmer + dots (template demo behavior) until the backend's
+      // first reasoning/text token arrives; applyAguiEvent folds the real
+      // assistant message into it.
+      const thinking: LiveMessage = {
+        id: newId("assistant"),
+        role: "assistant",
+        text: "",
+        tools: [],
+        reasoning: "",
+        status: "streaming",
+      };
+      update([...messagesRef.current, userMsg, thinking]);
       setStatus("submitted");
       setError(null);
 

@@ -106,9 +106,56 @@ def _info_response() -> dict:
     }
 
 
+def _text_message_frames(message_id: str, role: str, text: str) -> list[dict]:
+    return [
+        {"type": "TEXT_MESSAGE_START", "messageId": message_id, "role": role},
+        {"type": "TEXT_MESSAGE_CONTENT", "messageId": message_id, "delta": text},
+        {"type": "TEXT_MESSAGE_END", "messageId": message_id},
+    ]
+
+
+def _user_turn_frames(run_input: dict) -> list[dict]:
+    """Frames for the user turn that starts this run.
+
+    The agent stream only carries *assistant* frames, so the user's own message
+    must be recorded explicitly — otherwise ``agent/connect`` replay renders the
+    thread without the user bubbles. The frontend appends the new user message
+    last in ``messages``, so the last user-role entry is the new turn.
+    """
+    for msg in reversed(run_input.get("messages") or []):
+        if msg.get("role") != "user":
+            continue
+        text = msg.get("content") or ""
+        if not text.strip():
+            return []
+        mid = msg.get("id") or "user-turn"
+        return _text_message_frames(mid, "user", text)
+    return []
+
+
+async def _seed_history_from_store(thread_id: str) -> None:
+    """Backfill an empty in-memory bucket from the durable turns.
+
+    After a process restart the frame buffer is gone; without this, the first
+    new run would create a bucket holding only that run's frames and the
+    pre-restart turns would silently drop out of ``agent/connect`` replay.
+    """
+    if HISTORY.get(thread_id):
+        return
+    uid = identity.user_id()
+    if not uid or not thread_id:
+        return
+    frames: list[dict] = []
+    for i, turn in enumerate(await asyncio.to_thread(stores.thread_turns, uid, thread_id), 1):
+        frames.extend(_text_message_frames(f"hist-{i}", turn["role"], turn["text"]))
+    if frames:
+        HISTORY.append(thread_id, frames)
+
+
 async def _run_stream(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str]:
     """Stream one run live, recording every frame into the thread history for replay."""
-    recorded: list[dict] = []
+    await _seed_history_from_store(thread_id)
+    recorded: list[dict] = list(_user_turn_frames(run_input))
     async for chunk in run_agent(thread_id, run_id, run_input):
         raw = chunk[len("data: "):].strip()
         if raw:
@@ -153,10 +200,14 @@ async def _connect_stream(thread_id: str, _run_id: str) -> AsyncIterator[str]:
 
 @router.post("/copilotkit")
 async def copilotkit(request: Request):
-    # The frontend proxies /copilotkit same-origin; resolve the acting user (session cookie
-    # or x-user-id, else the demo fallback) so the agent's tools + conversation record scope
-    # to the right workspace. This mirrors the old backend's setAuthContext(requestContext).
-    uid, uname, authed = resolve_identity(request)
+    # The frontend proxies /copilotkit same-origin; resolve the acting user from the
+    # session cookie so the agent's tools + conversation record scope to the right
+    # workspace. Login is mandatory — unauthenticated requests are rejected with 401.
+    ident = resolve_identity(request)
+    if ident is None:
+        return JSONResponse({"error": "authentication_required",
+                             "message": "登录已过期或未登录，请先登录"}, status_code=401)
+    uid, uname, authed = ident
     identity.set_identity(uid, uname, authed)
 
     if "application/json" not in request.headers.get("content-type", ""):

@@ -9,7 +9,7 @@ import Link from "next/link";
 import {useCallback} from "react";
 import type {CSSProperties} from "react";
 
-import {CHAT_NAV_ITEMS} from "../data/chat";
+import {CHAT_NAV_ITEMS, DEFAULT_AVATAR} from "../data/chat";
 import {resolveChatActivePage} from "../data/chat";
 import {useCortex} from "../lib/cortex-context";
 
@@ -91,6 +91,7 @@ function SidebarUserHeader({disableNavigation = false}: {disableNavigation?: boo
     return (
       <div className="flex items-center gap-3 px-1 py-1">
         <Avatar className="size-9">
+          <Avatar.Image alt="加载中" src={DEFAULT_AVATAR} />
           <Avatar.Fallback>-</Avatar.Fallback>
         </Avatar>
         <div className="flex min-w-0 flex-col" data-sidebar="label">
@@ -106,6 +107,7 @@ function SidebarUserHeader({disableNavigation = false}: {disableNavigation?: boo
     const block = (
       <>
         <Avatar className="size-9">
+          <Avatar.Image alt="未登录" src={DEFAULT_AVATAR} />
           <Avatar.Fallback style={AVATAR_TONES[0]}>
             <Person className="size-4" />
           </Avatar.Fallback>
@@ -138,6 +140,7 @@ function SidebarUserHeader({disableNavigation = false}: {disableNavigation?: boo
     <Dropdown>
       <Dropdown.Trigger className="hover:bg-default flex w-full items-center gap-3 rounded-lg px-1 py-1 text-left outline-none">
         <Avatar className="size-9">
+          <Avatar.Image alt={user.name} src={DEFAULT_AVATAR} />
           <Avatar.Fallback style={avatarToneOf(user.id)}>{initialsOf(user.name)}</Avatar.Fallback>
         </Avatar>
         <div className="flex min-w-0 flex-col" data-sidebar="label">

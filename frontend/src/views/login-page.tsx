@@ -1,7 +1,7 @@
 "use client";
 
 import {Check, Cpu, File} from "@gravity-ui/icons";
-import {Button, Input, Label} from "@heroui/react";
+import {Button, Form, Input, Label} from "@heroui/react";
 import Link from "next/link";
 import {useRouter} from "next/navigation";
 import {useCallback, useEffect, useState} from "react";
@@ -85,10 +85,17 @@ export function LoginPage() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  // Where to land after a successful (or already active) sign-in: the
+  // ?from= path the proxy left behind, else the new-chat page.
+  const redirectTarget = useCallback(() => {
+    const from = new URLSearchParams(window.location.search).get("from") ?? "";
+    return from.startsWith("/") && !from.startsWith("//") ? from : "/new";
+  }, []);
+
   // Already signed in — bounce back into the app.
   useEffect(() => {
-    if (authReady && user) router.replace("/");
-  }, [authReady, user, router]);
+    if (authReady && user) router.replace(redirectTarget());
+  }, [authReady, user, router, redirectTarget]);
 
   const resetFields = useCallback(() => {
     setUsername("");
@@ -114,14 +121,14 @@ export function LoginPage() {
           await register(username.trim(), password, name.trim());
         }
         resetFields();
-        router.replace("/new");
+        router.replace(redirectTarget());
       } catch (err) {
         setError(firstLine(err));
       } finally {
         setBusy(false);
       }
     },
-    [busy, mode, username, password, name, login, register, resetFields, router],
+    [busy, mode, username, password, name, login, register, resetFields, router, redirectTarget],
   );
 
   // Signed-in users bounce to the app; everyone else (including the brief
@@ -184,7 +191,7 @@ export function LoginPage() {
           {/* The label column auto-sizes to the longest label of the current
               mode (用户名 in login, 昵称（可选） in register), so inputs always
               share one left edge without dead space. */}
-          <form
+          <Form
             className="animate-rise-in grid grid-cols-[auto_1fr] items-center gap-x-3 gap-y-4"
             style={{animationDelay: "120ms"}}
             onSubmit={(e) => void handleSubmit(e)}
@@ -234,7 +241,7 @@ export function LoginPage() {
             <Button className="col-span-2 w-full" isPending={busy} type="submit">
               {COPY[mode].submit}
             </Button>
-          </form>
+          </Form>
 
           <div
             className="animate-rise-in mt-6 flex items-center justify-center gap-1 text-sm"
@@ -254,7 +261,7 @@ export function LoginPage() {
             className="text-muted animate-rise-in mt-8 text-center text-xs leading-relaxed"
             style={{animationDelay: "240ms"}}
           >
-            未登录时，会话仅保存在本浏览器。
+            登录是必须的——登录后可跨设备同步会话与隔离工作区。
           </p>
         </div>
       </div>

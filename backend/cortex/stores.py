@@ -268,7 +268,10 @@ def _should_record(user_id: str, text: str) -> bool:
 
 
 def _clamp(s: str) -> str:
-    t = re.sub(r"\s+", " ", (s or "")).strip()
+    # Keep interior whitespace/newlines: the durable text doubles as the
+    # agent/connect replay source after a restart, and markdown (tables,
+    # code blocks) renders correctly only with its line structure intact.
+    t = (s or "").strip()
     return t[:CONV_MAX_TEXT]
 
 

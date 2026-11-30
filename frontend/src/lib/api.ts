@@ -28,6 +28,9 @@ export type AguiEvent =
   | {type: "TEXT_MESSAGE_START"; messageId: string; role: "user" | "assistant"}
   | {type: "TEXT_MESSAGE_CONTENT"; messageId: string; delta: string}
   | {type: "TEXT_MESSAGE_END"; messageId: string}
+  | {type: "REASONING_START"; messageId: string}
+  | {type: "REASONING_CONTENT"; messageId: string; delta: string}
+  | {type: "REASONING_END"; messageId: string}
   | {type: "TOOL_CALL_START"; toolCallId: string; toolCallName: string; parentMessageId?: string}
   | {type: "TOOL_CALL_ARGS"; toolCallId: string; delta: string}
   | {type: "TOOL_CALL_END"; toolCallId: string}

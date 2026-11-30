@@ -3,6 +3,9 @@ import type {ComponentType} from "react";
 
 import {Compass, CopyPicture, SquarePlus} from "@gravity-ui/icons";
 
+/** Default avatar used wherever no per-user photo exists (sidebar, assistant messages). */
+export const DEFAULT_AVATAR = "https://heroui-assets.nyc3.cdn.digitaloceanspaces.com/avatars/blue-light.jpg";
+
 export type ChatNavItemId = "new" | "library" | "explore";
 
 export type ChatNavItem = {

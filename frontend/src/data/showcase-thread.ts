@@ -1,3 +1,4 @@
+import {DEFAULT_AVATAR} from "./chat";
 import type {ChatThread} from "./chat";
 
 export const SHOWCASE_MARKDOWN = `Here is a concise answer with **markdown** support:
@@ -35,6 +36,7 @@ export const SHOWCASE_THREAD: ChatThread = {
       avatar: {
         alt: "Assistant",
         fallback: "AI",
+        src: DEFAULT_AVATAR,
       },
       id: "showcase-4",
       markdown: SHOWCASE_MARKDOWN,
@@ -121,6 +123,10 @@ export const SHOWCASE_THREAD: ChatThread = {
       image: {
         alt: "组件架构图占位图",
         src: "https://heroui-assets.nyc3.cdn.digitaloceanspaces.com/images/egg.webp",
+      },
+      avatar: {
+        fallback: "AI",
+        src: DEFAULT_AVATAR,
       },
       role: "assistant",
       showAvatar: true,
