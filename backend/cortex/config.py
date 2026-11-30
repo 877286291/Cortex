@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 # Load the repo-root .env (the model / workspace settings live there).
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(_REPO_ROOT / ".env", override=False)
-load_dotenv(_REPO_ROOT / "server" / ".env", override=False)
+load_dotenv(_REPO_ROOT / "backend" / ".env", override=False)
 
 
 def _int(name: str, default: int) -> int:

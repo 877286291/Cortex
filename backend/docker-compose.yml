@@ -7,11 +7,11 @@
 #     TODO/USER/conversation files, auth.db) and is bind-mounted into the
 #     container, so rebuilds never touch user data.
 #   - the repo .env is mounted read-only at /opt/Cortex/.env (the path
-#     server/cortex/config.py resolves), keeping MODEL_* / CORTEX_* in one place.
+#     backend/cortex/config.py resolves), keeping MODEL_* / CORTEX_* in one place.
 #
 # Usage:
-#   docker compose -f server/docker-compose.yml up -d --build
-#   docker compose -f server/docker-compose.yml logs -f cortex-backend
+#   docker compose -f backend/docker-compose.yml up -d --build
+#   docker compose -f backend/docker-compose.yml logs -f cortex-backend
 
 services:
   cortex-backend:

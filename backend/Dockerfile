@@ -12,7 +12,7 @@ ENV PYTHONUNBUFFERED=1 \
     PIP_BREAK_SYSTEM_PACKAGES=1 \
     HOME=/root
 
-WORKDIR /opt/Cortex/server
+WORKDIR /opt/Cortex/backend
 
 # deps first (layer cache), then code (changes frequently)
 COPY requirements.txt .

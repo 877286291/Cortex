@@ -1,0 +1,219 @@
+"use client";
+
+/**
+ * Cortex backend client.
+ *
+ * The backend is a FastAPI app (port 4111) exposed same-origin through the
+ * Next.js rewrites (`/copilotkit`, `/auth`, `/workspace`), so every call here
+ * uses a relative path and the session cookie rides along automatically.
+ */
+
+// ── Types ──────────────────────────────────────────────────────────────────
+
+export interface CortexUser {
+  id: string;
+  name: string;
+  createdAt: string;
+}
+
+/** AG-UI events emitted by the backend over SSE (camelCase JSON). */
+export type AguiEvent =
+  | {
+      type: "RUN_STARTED";
+      threadId: string;
+      runId: string;
+      protocolVersion?: string;
+      input?: unknown;
+    }
+  | {type: "TEXT_MESSAGE_START"; messageId: string; role: "user" | "assistant"}
+  | {type: "TEXT_MESSAGE_CONTENT"; messageId: string; delta: string}
+  | {type: "TEXT_MESSAGE_END"; messageId: string}
+  | {type: "TOOL_CALL_START"; toolCallId: string; toolCallName: string; parentMessageId?: string}
+  | {type: "TOOL_CALL_ARGS"; toolCallId: string; delta: string}
+  | {type: "TOOL_CALL_END"; toolCallId: string}
+  | {type: "TOOL_CALL_RESULT"; messageId: string; toolCallId: string; content: string; role?: "tool"}
+  | {
+      type: "RUN_FINISHED";
+      threadId?: string;
+      runId?: string;
+      outcome?: {type: string};
+      metadata?: {mastra?: {finishReason?: string}};
+    }
+  | {type: "RUN_ERROR"; message: string};
+
+/** A message in the AG-UI history sent back to the backend on each run. */
+export type AguiMessage =
+  | {id: string; role: "user"; content: string}
+  | {
+      id: string;
+      role: "assistant";
+      content: string;
+      toolCalls?: {id: string; function: {name: string; arguments: string}}[];
+    }
+  | {id: string; role: "tool"; toolCallId: string; name: string; content: string};
+
+export interface RunInput {
+  threadId: string;
+  runId: string;
+  messages: AguiMessage[];
+}
+
+// ── Low-level envelope + SSE ───────────────────────────────────────────────
+
+/** POST one single-route envelope and stream the SSE events back via onEvent. */
+export async function streamEnvelope(
+  method: string,
+  body: Record<string, unknown>,
+  onEvent: (ev: AguiEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const res = await fetch("/copilotkit", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({method, body}),
+    signal,
+  });
+
+  if (!res.ok || !res.body) {
+    let detail = "";
+    try {
+      detail = (await res.text()).slice(0, 300);
+    } catch {
+      /* ignore */
+    }
+    throw new Error(`后端请求失败 (${res.status})${detail ? `：${detail}` : ""}`);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  for (;;) {
+    const {done, value} = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, {stream: true});
+
+    // SSE frames are separated by a blank line: "data: {json}\n\n"
+    let sep: number;
+    while ((sep = buffer.indexOf("\n\n")) !== -1) {
+      const frame = buffer.slice(0, sep);
+      buffer = buffer.slice(sep + 2);
+      for (const line of frame.split("\n")) {
+        const t = line.trim();
+        if (!t.startsWith("data:")) continue;
+        const payload = t.slice(5).trim();
+        if (!payload) continue;
+        try {
+          onEvent(JSON.parse(payload) as AguiEvent);
+        } catch {
+          // ignore partial / keepalive frames
+        }
+      }
+    }
+  }
+}
+
+function newId(prefix: string): string {
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+export const agui = {
+  /** Stream one agent turn. */
+  run(input: RunInput, onEvent: (ev: AguiEvent) => void, signal?: AbortSignal): Promise<void> {
+    return streamEnvelope("agent/run", input as unknown as Record<string, unknown>, onEvent, signal);
+  },
+
+  /** Replay a thread's stored history (in-memory frames, or the durable JSONL fallback). */
+  connect(threadId: string, onEvent: (ev: AguiEvent) => void, signal?: AbortSignal): Promise<void> {
+    return streamEnvelope(
+      "agent/connect",
+      {threadId, runId: newId("run")},
+      onEvent,
+      signal,
+    );
+  },
+
+  /** Ask the backend to stop the active run for a thread. */
+  async stop(threadId: string): Promise<void> {
+    try {
+      await fetch("/copilotkit", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({method: "agent/stop", body: {threadId}}),
+      });
+    } catch {
+      // best effort — the local AbortSignal already cuts the stream
+    }
+  },
+};
+
+// ── Auth ───────────────────────────────────────────────────────────────────
+
+interface AuthResponse {
+  user: CortexUser;
+  token: string;
+}
+
+async function authJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, init);
+  let data: unknown = null;
+  try {
+    data = await res.json();
+  } catch {
+    /* 204 etc. */
+  }
+  if (!res.ok) {
+    const message =
+      (data as {error?: string} | null)?.error ?? `请求失败 (${res.status})`;
+    throw new Error(message);
+  }
+  return data as T;
+}
+
+export const authApi = {
+  me(): Promise<{user: CortexUser | null}> {
+    // 401 -> {user:null} is a valid "not logged in" answer, not an error.
+    return fetch("/auth/me").then(async (res) => {
+      const data = (await res.json().catch(() => null)) as {user: CortexUser | null} | null;
+      return {user: data?.user ?? null};
+    });
+  },
+  login(username: string, password: string): Promise<CortexUser> {
+    return authJson<AuthResponse>("/auth/login", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({username, password}),
+    }).then((r) => r.user);
+  },
+  register(username: string, password: string, name: string): Promise<CortexUser> {
+    return authJson<AuthResponse>("/auth/register", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({username, password, name}),
+    }).then((r) => r.user);
+  },
+  async logout(): Promise<void> {
+    await fetch("/auth/logout", {method: "POST"});
+  },
+};
+
+// ── Workspace ──────────────────────────────────────────────────────────────
+
+export const workspaceApi = {
+  /** Upload a file into the user's workspace; returns its relative path. */
+  async uploadFile(file: File): Promise<{path: string}> {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    const res = await fetch("/workspace/me/files", {method: "POST", body: form});
+    let data: {ok?: boolean; path?: string; error?: string} | null = null;
+    try {
+      data = await res.json();
+    } catch {
+      /* ignore */
+    }
+    if (!res.ok || !data?.ok || !data.path) {
+      throw new Error(data?.error ?? `上传失败 (${res.status})`);
+    }
+    return {path: data.path};
+  },
+};

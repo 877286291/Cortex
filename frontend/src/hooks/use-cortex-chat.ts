@@ -1,0 +1,223 @@
+"use client";
+
+import type {ChatStatus} from "@heroui-pro/react";
+
+import type {AguiMessage} from "../lib/api";
+import type {LiveMessage} from "../lib/agui-chat";
+import {agui, workspaceApi} from "../lib/api";
+import {applyAguiEvent, deriveThreadMeta, finalizeAll, toAguiHistory} from "../lib/agui-chat";
+import {useCortex} from "../lib/cortex-context";
+import {takePendingChat} from "../lib/pending-chat";
+import {useCallback, useEffect, useRef, useState} from "react";
+
+function newId(prefix: string): string {
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException && err.name === "AbortError";
+}
+
+export interface UseCortexChatResult {
+  /** Live messages in display order. */
+  messages: LiveMessage[];
+  /** Composer status: ready / submitted / streaming / error. */
+  status: ChatStatus;
+  /** Last transport/run error (null when healthy). */
+  error: string | null;
+  /** True while the thread history is being replayed from the backend. */
+  replaying: boolean;
+  isBusy: boolean;
+  send: (text: string, files: File[]) => Promise<void>;
+  stop: () => void;
+}
+
+/**
+ * One conversation bound to a backend thread id.
+ *
+ * - On mount / thread switch: replay stored history via `agent/connect`.
+ * - `send`: appends the user turn, uploads attachments into the workspace,
+ *   streams `agent/run` and folds AG-UI events into `messages`.
+ * - `stop`: aborts the stream and flags the backend run for cancellation.
+ */
+export function useCortexChat(threadId: string): UseCortexChatResult {
+  const {touchThread} = useCortex();
+  const [messages, setMessages] = useState<LiveMessage[]>([]);
+  const [status, setStatus] = useState<ChatStatus>("ready");
+  const [error, setError] = useState<string | null>(null);
+  const [replaying, setReplaying] = useState(true);
+
+  // Working buffer: SSE frames can arrive several per network chunk and are
+  // processed synchronously, so the buffer (not the React state / a ref synced
+  // by an effect) is the source of truth between events.
+  const messagesRef = useRef<LiveMessage[]>([]);
+  const runAbortRef = useRef<AbortController | null>(null);
+  const threadRef = useRef(threadId);
+  const sendRef = useRef<(text: string, files: File[]) => Promise<void>>(async () => undefined);
+
+  useEffect(() => {
+    threadRef.current = threadId;
+  }, [threadId]);
+
+  const update = useCallback((next: LiveMessage[]) => {
+    messagesRef.current = next;
+    setMessages(next);
+  }, []);
+
+  const finalizeRun = useCallback(
+    (finalStatus: ChatStatus) => {
+      update(finalizeAll(messagesRef.current));
+      setStatus(finalStatus);
+      // Persist sidebar metadata from the finished conversation.
+      const all = messagesRef.current;
+      if (all.some((m) => m.role === "user")) {
+        const {title, preview} = deriveThreadMeta(all);
+        touchThread(threadRef.current, title, preview);
+      }
+    },
+    [touchThread, update],
+  );
+
+  // ── Replay the thread when it changes ─────────────────────────────────────
+  useEffect(() => {
+    let cancelled = false;
+    const controller = new AbortController();
+    // Cut any run that was in flight for the previous thread.
+    runAbortRef.current?.abort();
+    runAbortRef.current = null;
+
+    // Reset the conversation state for the newly opened thread.
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- state reset tied to the external thread-id input
+    update([]);
+    setStatus("ready");
+    setError(null);
+    setReplaying(true);
+
+    agui
+      .connect(threadId, (ev) => {
+        if (!cancelled) update(applyAguiEvent(messagesRef.current, ev));
+      }, controller.signal)
+      .then(() => {
+        if (cancelled) return;
+        update(finalizeAll(messagesRef.current));
+        setReplaying(false);
+        // A first turn stashed by the /new page rides along with the navigation.
+        const pending = takePendingChat(threadId);
+        if (pending) void sendRef.current(pending.text, pending.files);
+      })
+      .catch((err: unknown) => {
+        if (cancelled || isAbortError(err)) return;
+        setError(err instanceof Error ? err.message : "无法连接后端，请确认服务已启动。");
+        setReplaying(false);
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [threadId, update]);
+
+  // ── Send a user turn ──────────────────────────────────────────────────────
+  const send = useCallback(
+    async (text: string, files: File[]) => {
+      const trimmed = text.trim();
+      if (status !== "ready" || (!trimmed && !files.length)) return;
+
+      const userMsg: LiveMessage = {
+        id: newId("user"),
+        role: "user",
+        text: trimmed,
+        attachments: files.map((f) => ({name: f.name, mimeType: f.type || undefined})),
+        tools: [],
+        status: "complete",
+      };
+
+      // Upload attachments into the workspace; the agent can then read them.
+      let backendText = trimmed;
+      if (files.length) {
+        const refs: string[] = [];
+        try {
+          for (const file of files) {
+            const {path} = await workspaceApi.uploadFile(file);
+            refs.push(`@${path}`);
+          }
+          if (refs.length) {
+            backendText = `${trimmed}\n${refs.join("\n")}`;
+          }
+        } catch (err) {
+          setError(err instanceof Error ? `附件上传失败：${err.message}` : "附件上传失败");
+          return;
+        }
+        userMsg.backendText = backendText;
+      }
+
+      const history: AguiMessage[] = toAguiHistory([...messagesRef.current, userMsg]);
+      update([...messagesRef.current, userMsg]);
+      setStatus("submitted");
+      setError(null);
+
+      const controller = new AbortController();
+      runAbortRef.current = controller;
+      let started = false;
+
+      // If the user navigated to another thread, this stream is stale:
+      // it must not write into the new thread's buffer or meta.
+      const isStale = () => threadRef.current !== threadId;
+
+      try {
+        await agui.run(
+          {threadId, runId: newId("run"), messages: history},
+          (ev) => {
+            if (isStale()) return;
+            if (!started) {
+              started = true;
+              setStatus("streaming");
+            }
+            update(applyAguiEvent(messagesRef.current, ev));
+          },
+          controller.signal,
+        );
+        if (!isStale()) finalizeRun("ready");
+      } catch (err: unknown) {
+        if (isStale()) return;
+        if (isAbortError(err)) {
+          // User pressed stop: keep what we have, mark it complete.
+          finalizeRun("ready");
+          return;
+        }
+        const message = err instanceof Error ? err.message : "运行失败，请重试。";
+        // Keep the composer usable (ready) — the banner shows the failure.
+        setError(message);
+        setStatus("ready");
+        // Surface the error on the streaming bubble.
+        update((() => {
+          const all = messagesRef.current;
+          const idx = all.length - 1;
+          if (idx >= 0 && all[idx].role === "assistant" && all[idx].status === "streaming") {
+            const next = all.slice();
+            next[idx] = {...next[idx], status: "error", error: message, text: next[idx].text || `（运行出错：${message}）`};
+            return next;
+          }
+          return finalizeAll(all);
+        })());
+      } finally {
+        if (runAbortRef.current === controller) runAbortRef.current = null;
+      }
+    },
+    [status, threadId, update, finalizeRun],
+  );
+
+  useEffect(() => {
+    sendRef.current = send;
+  }, [send]);
+
+  // ── Stop the active run ───────────────────────────────────────────────────
+  const stop = useCallback(() => {
+    runAbortRef.current?.abort();
+    void agui.stop(threadRef.current);
+  }, []);
+
+  const isBusy = status === "submitted" || status === "streaming";
+
+  return {messages, status, error, replaying, isBusy, send, stop};
+}

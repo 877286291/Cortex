@@ -7,7 +7,7 @@ over the **AG-UI** protocol) and the frontend is a **React** app using
 endpoint (Ollama, a local vLLM, or a hosted one — see `.env`).
 
 ```
- web/  (Vite + React)   -- AG-UI over /copilotkit -->   FastAPI server :4111
+ frontend/ (Next.js + React)  -- AG-UI over /copilotkit -->   FastAPI backend :4111
     CopilotKit provider      <--- streaming events ---      coordinator (LangGraph)
     CopilotChat                                                       +-- planTask --> planner
     agent selector                                                    +-- researchTask --> analyst
@@ -58,7 +58,7 @@ home.
 ## Project layout
 
 ```
-server/                     # FastAPI + LangGraph backend (port 4111)
+backend/                    # FastAPI + LangGraph backend (port 4111)
 ├── app.py                  # FastAPI app (CORS + routers)
 ├── run.sh                  # dev run script (host process)
 ├── requirements.txt
@@ -80,8 +80,8 @@ server/                     # FastAPI + LangGraph backend (port 4111)
     ├── tools/              # exec, files, web, calc, delegate, bridge, ...
     ├── auth/               # scrypt SQLite users/sessions + /auth/* routes
     └── workspace/          # /workspace/* + /admin/* routes
-web/                        # React frontend (Vite, port 8100)
-└── src/App.tsx             # CopilotKit provider + CopilotChat + workspace panel
+frontend/                   # React frontend (Next.js, port 3004)
+└── src/                    # app views / components / data
 .env                        # model / workspace / auth config
 workspace.Dockerfile        # image for per-user workspace containers
 ```
@@ -93,14 +93,14 @@ OpenAI-compatible model server.
 
 ### Backend (FastAPI, port 4111) — Docker (recommended)
 
-The backend runs in a container (`server/Dockerfile`) using *docker-out-of-docker*:
+The backend runs in a container (`backend/Dockerfile`) using *docker-out-of-docker*:
 the host `docker` binary and `/var/run/docker.sock` are bind-mounted so the backend
 can still create/manage the per-user `cortex-ws-<userId>` containers. All state
 (`~/.cortex`, the auth DB, workspaces) is bind-mounted from the host, and the repo
 `.env` is mounted read-only, so rebuilds never touch user data.
 
 ```bash
-cd /opt/Cortex/server
+cd /opt/Cortex/backend
 docker compose up -d --build      # build + run, restart: unless-stopped
 docker compose logs -f cortex-backend
 ```
@@ -114,18 +114,18 @@ docker compose logs -f cortex-backend
 Run it directly on the host (no container) instead:
 
 ```bash
-cd /opt/Cortex/server
+cd /opt/Cortex/backend
 pip install -r requirements.txt
 ./run.sh                      # or: python3 -m uvicorn app:app --host 0.0.0.0 --port 4111
 ```
 
-### Frontend (Vite, port 8100) — in a second terminal
+### Frontend (Next.js, port 3004) — in a second terminal
 
 ```bash
-cd /opt/Cortex/web && npm run dev
+cd /opt/Cortex/frontend && npm run dev
 ```
 
-Open **http://localhost:8100**. Chat with Cortex.
+Open **http://localhost:3004**. Chat with Cortex.
 
 The Vite dev server proxies `/copilotkit`, `/auth`, and `/workspace` to
 `http://localhost:4111`, so the frontend uses relative paths and avoids CORS.
