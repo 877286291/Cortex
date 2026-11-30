@@ -19,11 +19,13 @@ import json
 import re
 import urllib.parse
 
+import asyncio
+
 from fastapi import APIRouter, File, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 
 from ..acting import resolve_identity
-from .. import config
+from .. import config, stores
 from ..workspace_sandbox import (WorkspaceError, exec_in_workspace, list_files, list_tree,
                                  read_workspace_file, upload_file,
                                  upgrade_all_workspaces)
@@ -207,6 +209,32 @@ async def exec_route(request: Request, user_id: str):
         return _json({"error": e.args[0]}, e.status)
     except WorkspaceError as e:
         return _json({"error": e.args[0] if e.args else "exec failed"}, 400)
+    except Exception as e:  # noqa: BLE001
+        return _json({"error": str(e)}, 500)
+
+
+@router.delete("/workspace/{user_id}/threads/{thread_id}")
+async def delete_thread(request: Request, user_id: str, thread_id: str):
+    """Delete one conversation thread (recorded turns) from the user's store."""
+    try:
+        uid = _require_auth_user(request)
+        n = await asyncio.to_thread(stores.delete_thread, uid, thread_id)
+        return _json({"ok": True, "deleted": n})
+    except _Err as e:
+        return _json({"error": e.args[0]}, e.status)
+    except Exception as e:  # noqa: BLE001
+        return _json({"error": str(e)}, 500)
+
+
+@router.delete("/workspace/{user_id}/threads")
+async def clear_threads(request: Request, user_id: str):
+    """Delete all conversation threads for the user."""
+    try:
+        uid = _require_auth_user(request)
+        n = await asyncio.to_thread(stores.clear_threads, uid)
+        return _json({"ok": True, "deleted": n})
+    except _Err as e:
+        return _json({"error": e.args[0]}, e.status)
     except Exception as e:  # noqa: BLE001
         return _json({"error": str(e)}, 500)
 

@@ -2,16 +2,18 @@
 
 import type {ChatNavItem, ChatNavItemId, ChatThread} from "../data/chat";
 
-import {Comment, Person, Power} from "@gravity-ui/icons";
-import {Avatar, Dropdown, Kbd, Label} from "@heroui/react";
+import {Comment, Person, Power, TrashBin} from "@gravity-ui/icons";
+import {AlertDialog, Avatar, Button, Dropdown, Kbd, Label} from "@heroui/react";
 import {Sidebar} from "@heroui-pro/react";
 import Link from "next/link";
-import {useCallback} from "react";
+import {useRouter} from "next/navigation";
+import {useCallback, useState} from "react";
 import type {CSSProperties} from "react";
 
 import {CHAT_NAV_ITEMS, DEFAULT_AVATAR} from "../data/chat";
 import {resolveChatActivePage} from "../data/chat";
 import {useCortex} from "../lib/cortex-context";
+import {chatStrings} from "../i18n/strings";
 
 export interface ChatSidebarProps {
   threads: readonly ChatThread[];
@@ -169,6 +171,28 @@ function SidebarContents({
   threads,
 }: SidebarContentsProps) {
   const activePage = resolveChatActivePage(pathname, basePath);
+  const router = useRouter();
+  const {clearThreads, deleteThread} = useCortex();
+  const [pendingDelete, setPendingDelete] = useState<ChatThread | null>(null);
+  const [clearOpen, setClearOpen] = useState(false);
+
+  const isThreadPage = (threadId: string) => {
+    const p = pathname || "";
+    return p === `${basePath}/${threadId}` || p === `/${threadId}` || p === threadId;
+  };
+
+  const confirmDelete = () => {
+    if (!pendingDelete) return;
+    deleteThread(pendingDelete.id);
+    if (isThreadPage(pendingDelete.id)) router.push(`${basePath}/new`);
+    setPendingDelete(null);
+  };
+
+  const confirmClear = () => {
+    clearThreads();
+    if (activePage.kind === "thread") router.push(`${basePath}/new`);
+    setClearOpen(false);
+  };
 
   return (
     <>
@@ -193,7 +217,21 @@ function SidebarContents({
         </Sidebar.Group>
         <Sidebar.Separator />
         <Sidebar.Group>
-          <Sidebar.GroupLabel>最近</Sidebar.GroupLabel>
+          <Sidebar.GroupLabel>
+            <span className="flex flex-1 items-center justify-between">
+              最近
+              {!disableNavigation && threads.length > 0 ? (
+                <button
+                  aria-label="清空全部会话"
+                  className="text-muted hover:text-danger text-xs font-medium transition-colors"
+                  onClick={() => setClearOpen(true)}
+                  type="button"
+                >
+                  {chatStrings.threads.clearAll}
+                </button>
+              ) : null}
+            </span>
+          </Sidebar.GroupLabel>
           <Sidebar.Menu aria-label="最近会话">
             {threads.map((thread) => (
               <ChatSidebarThreadItem
@@ -203,6 +241,7 @@ function SidebarContents({
                 idPrefix={idPrefix}
                 pathname={pathname}
                 thread={thread}
+                onDelete={setPendingDelete}
               />
             ))}
           </Sidebar.Menu>
@@ -213,6 +252,58 @@ function SidebarContents({
           ) : null}
         </Sidebar.Group>
       </Sidebar.Content>
+
+      {pendingDelete ? (
+        <AlertDialog.Backdrop isOpen onOpenChange={() => setPendingDelete(null)}>
+          <AlertDialog.Container>
+            <AlertDialog.Dialog className="sm:max-w-[400px]">
+              <AlertDialog.Header>
+                <AlertDialog.Icon status="danger">
+                  <TrashBin className="size-5" />
+                </AlertDialog.Icon>
+                <AlertDialog.Heading>{chatStrings.threads.deleteTitle}</AlertDialog.Heading>
+              </AlertDialog.Header>
+              <AlertDialog.Body>
+                <p>{chatStrings.threads.deleteBody(pendingDelete.title)}</p>
+              </AlertDialog.Body>
+              <AlertDialog.Footer>
+                <Button slot="close" variant="tertiary">
+                  {chatStrings.threads.cancel}
+                </Button>
+                <Button onPress={confirmDelete} slot="close" variant="danger">
+                  {chatStrings.threads.delete}
+                </Button>
+              </AlertDialog.Footer>
+            </AlertDialog.Dialog>
+          </AlertDialog.Container>
+        </AlertDialog.Backdrop>
+      ) : null}
+
+      {clearOpen ? (
+        <AlertDialog.Backdrop isOpen onOpenChange={() => setClearOpen(false)}>
+          <AlertDialog.Container>
+            <AlertDialog.Dialog className="sm:max-w-[400px]">
+              <AlertDialog.Header>
+                <AlertDialog.Icon status="danger">
+                  <TrashBin className="size-5" />
+                </AlertDialog.Icon>
+                <AlertDialog.Heading>{chatStrings.threads.clearAllTitle}</AlertDialog.Heading>
+              </AlertDialog.Header>
+              <AlertDialog.Body>
+                <p>{chatStrings.threads.clearAllBody(threads.length)}</p>
+              </AlertDialog.Body>
+              <AlertDialog.Footer>
+                <Button slot="close" variant="tertiary">
+                  {chatStrings.threads.cancel}
+                </Button>
+                <Button onPress={confirmClear} slot="close" variant="danger">
+                  {chatStrings.threads.clearAllConfirm}
+                </Button>
+              </AlertDialog.Footer>
+            </AlertDialog.Dialog>
+          </AlertDialog.Container>
+        </AlertDialog.Backdrop>
+      ) : null}
     </>
   );
 }
@@ -270,12 +361,14 @@ interface ChatSidebarThreadItemProps {
   idPrefix: string;
   pathname: string;
   thread: ChatThread;
+  onDelete?: (thread: ChatThread) => void;
 }
 
 function ChatSidebarThreadItem({
   basePath,
   disableNavigation,
   idPrefix,
+  onDelete,
   pathname,
   thread,
 }: ChatSidebarThreadItemProps) {
@@ -293,6 +386,19 @@ function ChatSidebarThreadItem({
         <Comment className="size-4" />
       </Sidebar.MenuIcon>
       <Sidebar.MenuLabel>{thread.title}</Sidebar.MenuLabel>
+      {!disableNavigation && onDelete ? (
+        <Sidebar.MenuActions className="ml-auto">
+          <Sidebar.MenuAction
+            aria-label={`删除会话「${thread.title}」`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onDelete(thread);
+            }}
+          >
+            <TrashBin className="text-muted hover:text-danger size-3.5" />
+          </Sidebar.MenuAction>
+        </Sidebar.MenuActions>
+      ) : null}
     </Sidebar.MenuItem>
   );
 }

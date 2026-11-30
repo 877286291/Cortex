@@ -219,4 +219,20 @@ export const workspaceApi = {
     }
     return {path: data.path};
   },
+  /** Delete one conversation thread from the backend store. */
+  async deleteThread(threadId: string): Promise<{deleted: number}> {
+    const res = await fetch(`/workspace/me/threads/${encodeURIComponent(threadId)}`, {
+      method: "DELETE",
+    });
+    const data = (await res.json().catch(() => null)) as {deleted?: number; error?: string} | null;
+    if (!res.ok) throw new Error(data?.error ?? `删除失败 (${res.status})`);
+    return {deleted: data?.deleted ?? 0};
+  },
+  /** Delete all conversation threads from the backend store. */
+  async clearThreads(): Promise<{deleted: number}> {
+    const res = await fetch("/workspace/me/threads", {method: "DELETE"});
+    const data = (await res.json().catch(() => null)) as {deleted?: number; error?: string} | null;
+    if (!res.ok) throw new Error(data?.error ?? `清空失败 (${res.status})`);
+    return {deleted: data?.deleted ?? 0};
+  },
 };

@@ -341,6 +341,49 @@ def thread_turns(user_id: str, thread_id: str, limit: int = 400) -> list[dict]:
         return []
 
 
+def delete_thread(user_id: str, thread_id: str) -> int:
+    """Remove every recorded turn of one thread. Returns the number of lines removed."""
+    tid = (thread_id or "").strip()
+    if not tid:
+        return 0
+    try:
+        p = _conv_path(user_id)
+        if not p.exists():
+            return 0
+        raw = p.read_text(encoding="utf8").split("\n")
+        kept, removed = [], 0
+        for line in raw:
+            if not line:
+                continue
+            try:
+                e = json.loads(line)
+            except json.JSONDecodeError:
+                kept.append(line)
+                continue
+            if e.get("threadId") == tid:
+                removed += 1
+            else:
+                kept.append(line)
+        if removed:
+            p.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf8")
+        return removed
+    except Exception:
+        return 0
+
+
+def clear_threads(user_id: str) -> int:
+    """Delete the whole conversation record. Returns the number of lines removed."""
+    try:
+        p = _conv_path(user_id)
+        if not p.exists():
+            return 0
+        n = sum(1 for line in p.read_text(encoding="utf8").split("\n") if line)
+        p.unlink()
+        return n
+    except Exception:
+        return 0
+
+
 def search_conversation(user_id: str, query: str, limit: int = 20, threads=None) -> dict:
     try:
         p = _conv_path(user_id)

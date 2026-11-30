@@ -35,6 +35,16 @@ export const chatStrings = {
   source: {
     sources: (count: number) => `${count} 个来源`,
   },
+  threads: {
+    clearAll: "清空",
+    clearAllBody: (count: number) => `将删除全部 ${count} 个历史会话，此操作无法撤销。`,
+    clearAllConfirm: "清空",
+    clearAllTitle: "清空全部会话？",
+    cancel: "取消",
+    delete: "删除",
+    deleteBody: (title: string) => `将删除会话「${title}」，此操作无法撤销。`,
+    deleteTitle: "删除这个会话？",
+  },
   tool: {
     approvalNeeded: "需要审批：",
     approve: "批准",

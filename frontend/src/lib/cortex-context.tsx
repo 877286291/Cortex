@@ -3,7 +3,7 @@
 import type {CortexUser} from "./api";
 import type {ChatThread} from "../data/chat";
 import type {ReactNode} from "react";
-import {authApi} from "./api";
+import {authApi, workspaceApi} from "./api";
 import {
   DEFAULT_MODEL_ID,
   loadThreadMetas,
@@ -26,7 +26,10 @@ interface CortexContextValue {
   threads: ChatThread[];
   /** Update a thread's title/preview + bump its position. */
   touchThread: (id: string, title: string, preview: string) => void;
+  /** Delete one thread (sidebar meta + backend record). */
   deleteThread: (id: string) => void;
+  /** Delete every thread (sidebar metas + backend records). */
+  clearThreads: () => void;
 }
 
 const CortexContext = createContext<CortexContextValue | null>(null);
@@ -101,6 +104,17 @@ export function CortexProvider({children}: {children: ReactNode}) {
       saveThreadMetas(next);
       return next;
     });
+    // Drop the backend's recorded turns too (best-effort — the sidebar is
+    // local-first; a failed call only leaves orphaned history on the server).
+    void workspaceApi.deleteThread(id).catch(() => undefined);
+  }, []);
+
+  const clearThreads = useCallback(() => {
+    setMetas(() => {
+      saveThreadMetas([]);
+      return [];
+    });
+    void workspaceApi.clearThreads().catch(() => undefined);
   }, []);
 
   const threads = useMemo(
@@ -109,8 +123,8 @@ export function CortexProvider({children}: {children: ReactNode}) {
   );
 
   const value = useMemo<CortexContextValue>(
-    () => ({user, authReady, login, register, logout, threads, touchThread, deleteThread}),
-    [user, authReady, login, register, logout, threads, touchThread, deleteThread],
+    () => ({user, authReady, login, register, logout, threads, touchThread, deleteThread, clearThreads}),
+    [user, authReady, login, register, logout, threads, touchThread, deleteThread, clearThreads],
   );
 
   return <CortexContext.Provider value={value}>{children}</CortexContext.Provider>;
