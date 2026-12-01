@@ -137,6 +137,8 @@ export type ChatThread = {
   title: string;
   preview: string;
   updatedAt: string;
+  /** Pinned conversations float above the rest in the sidebar list. */
+  pinned?: boolean;
   modelId: string;
   searchModeId: string;
   user: {

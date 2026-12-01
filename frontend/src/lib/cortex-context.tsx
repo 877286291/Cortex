@@ -8,8 +8,10 @@ import {
   DEFAULT_MODEL_ID,
   loadThreadMetas,
   metaToChatThread,
+  renameThreadMeta,
   removeThreadMeta,
   saveThreadMetas,
+  setThreadPinned as setThreadPinnedMeta,
   upsertThreadMeta,
   type ThreadMeta,
 } from "./threads";
@@ -26,6 +28,10 @@ interface CortexContextValue {
   threads: ChatThread[];
   /** Update a thread's title/preview + bump its position. */
   touchThread: (id: string, title: string, preview: string) => void;
+  /** Rename a thread (sidebar meta only; position and time are preserved). */
+  renameThread: (id: string, title: string) => void;
+  /** Pin or unpin a thread (pinned threads float to the top of the list). */
+  setThreadPinned: (id: string, pinned: boolean) => void;
   /** Delete one thread (sidebar meta + backend record). */
   deleteThread: (id: string) => void;
   /** Delete every thread (sidebar metas + backend records). */
@@ -91,8 +97,30 @@ export function CortexProvider({children}: {children: ReactNode}) {
         preview: preview || existing?.preview || title || "",
         updatedAt: Date.now(),
         modelId: existing?.modelId || DEFAULT_MODEL_ID,
+        // New activity must not silently unpin a pinned thread.
+        pinned: existing?.pinned,
+        pinnedAt: existing?.pinnedAt,
       };
       const next = upsertThreadMeta(current, meta);
+      saveThreadMetas(next);
+      return next;
+    });
+  }, []);
+
+  const renameThread = useCallback((id: string, title: string) => {
+    setMetas((current) => {
+      const next = renameThreadMeta(current, id, title);
+      if (next === current) return current;
+      saveThreadMetas(next);
+      return next;
+    });
+  }, []);
+
+  const setThreadPinned = useCallback((id: string, pinned: boolean) => {
+    setMetas((current) => {
+      const existing = current.find((m) => m.id === id);
+      if (!existing || Boolean(existing.pinned) === pinned) return current;
+      const next = setThreadPinnedMeta(current, id, pinned);
       saveThreadMetas(next);
       return next;
     });
@@ -123,8 +151,20 @@ export function CortexProvider({children}: {children: ReactNode}) {
   );
 
   const value = useMemo<CortexContextValue>(
-    () => ({user, authReady, login, register, logout, threads, touchThread, deleteThread, clearThreads}),
-    [user, authReady, login, register, logout, threads, touchThread, deleteThread, clearThreads],
+    () => ({
+      user,
+      authReady,
+      login,
+      register,
+      logout,
+      threads,
+      touchThread,
+      renameThread,
+      setThreadPinned,
+      deleteThread,
+      clearThreads,
+    }),
+    [user, authReady, login, register, logout, threads, touchThread, renameThread, setThreadPinned, deleteThread, clearThreads],
   );
 
   return <CortexContext.Provider value={value}>{children}</CortexContext.Provider>;

@@ -2,12 +2,22 @@
 
 import type {ChatNavItem, ChatNavItemId, ChatThread} from "../data/chat";
 
-import {Comment, Person, Power, TrashBin} from "@gravity-ui/icons";
-import {AlertDialog, Avatar, Button, Dropdown, Kbd, Label} from "@heroui/react";
+import {
+  Comment,
+  EllipsisVertical,
+  Pencil,
+  Person,
+  Pin,
+  PinFill,
+  PinSlash,
+  Power,
+  TrashBin,
+} from "@gravity-ui/icons";
+import {AlertDialog, Avatar, Button, Dropdown, Input, Kbd, Label, Modal} from "@heroui/react";
 import {Sidebar} from "@heroui-pro/react";
 import Link from "next/link";
 import {useRouter} from "next/navigation";
-import {useCallback, useState} from "react";
+import {useCallback, useMemo, useState} from "react";
 import type {CSSProperties} from "react";
 
 import {CHAT_NAV_ITEMS, DEFAULT_AVATAR} from "../data/chat";
@@ -172,9 +182,14 @@ function SidebarContents({
 }: SidebarContentsProps) {
   const activePage = resolveChatActivePage(pathname, basePath);
   const router = useRouter();
-  const {clearThreads, deleteThread} = useCortex();
+  const {clearThreads, deleteThread, renameThread, setThreadPinned} = useCortex();
   const [pendingDelete, setPendingDelete] = useState<ChatThread | null>(null);
+  const [pendingRename, setPendingRename] = useState<ChatThread | null>(null);
+  const [renameValue, setRenameValue] = useState("");
   const [clearOpen, setClearOpen] = useState(false);
+
+  const pinnedThreads = useMemo(() => threads.filter((t) => t.pinned), [threads]);
+  const recentThreads = useMemo(() => threads.filter((t) => !t.pinned), [threads]);
 
   const isThreadPage = (threadId: string) => {
     const p = pathname || "";
@@ -192,6 +207,21 @@ function SidebarContents({
     clearThreads();
     if (activePage.kind === "thread") router.push(`${basePath}/new`);
     setClearOpen(false);
+  };
+
+  const openRename = (thread: ChatThread) => {
+    setRenameValue(thread.title);
+    setPendingRename(thread);
+  };
+
+  const confirmRename = () => {
+    if (!pendingRename) return;
+    renameThread(pendingRename.id, renameValue);
+    setPendingRename(null);
+  };
+
+  const togglePin = (thread: ChatThread) => {
+    setThreadPinned(thread.id, !thread.pinned);
   };
 
   return (
@@ -216,6 +246,26 @@ function SidebarContents({
           </Sidebar.Menu>
         </Sidebar.Group>
         <Sidebar.Separator />
+        {pinnedThreads.length > 0 ? (
+          <Sidebar.Group>
+            <Sidebar.GroupLabel>{chatStrings.threads.pinnedGroup}</Sidebar.GroupLabel>
+            <Sidebar.Menu aria-label={chatStrings.threads.pinnedGroup}>
+              {pinnedThreads.map((thread) => (
+                <ChatSidebarThreadItem
+                  key={thread.id}
+                  basePath={basePath}
+                  disableNavigation={disableNavigation ?? false}
+                  idPrefix={idPrefix}
+                  pathname={pathname}
+                  thread={thread}
+                  onDelete={setPendingDelete}
+                  onPin={togglePin}
+                  onRename={openRename}
+                />
+              ))}
+            </Sidebar.Menu>
+          </Sidebar.Group>
+        ) : null}
         <Sidebar.Group>
           <Sidebar.GroupLabel>
             <span className="flex flex-1 items-center justify-between">
@@ -233,7 +283,7 @@ function SidebarContents({
             </span>
           </Sidebar.GroupLabel>
           <Sidebar.Menu aria-label="最近会话">
-            {threads.map((thread) => (
+            {recentThreads.map((thread) => (
               <ChatSidebarThreadItem
                 key={thread.id}
                 basePath={basePath}
@@ -242,6 +292,8 @@ function SidebarContents({
                 pathname={pathname}
                 thread={thread}
                 onDelete={setPendingDelete}
+                onPin={togglePin}
+                onRename={openRename}
               />
             ))}
           </Sidebar.Menu>
@@ -304,6 +356,43 @@ function SidebarContents({
           </AlertDialog.Container>
         </AlertDialog.Backdrop>
       ) : null}
+
+      {pendingRename ? (
+        <Modal>
+          <Modal.Backdrop isOpen onOpenChange={() => setPendingRename(null)}>
+            <Modal.Container>
+              <Modal.Dialog className="sm:max-w-[400px]">
+                <Modal.Header>
+                  <Modal.Heading>{chatStrings.threads.renameTitle}</Modal.Heading>
+                </Modal.Header>
+                <Modal.Body>
+                  <Input
+                    aria-label={chatStrings.threads.renameTitle}
+                    autoFocus
+                    className="w-full"
+                    maxLength={60}
+                    onChange={(e) => setRenameValue(e.target.value)}
+                    onKeyDown={(e) => {
+                      // IME composition Enter confirms a candidate, not the form.
+                      if (e.key === "Enter" && !e.nativeEvent.isComposing) confirmRename();
+                    }}
+                    placeholder={chatStrings.threads.renamePlaceholder}
+                    value={renameValue}
+                  />
+                </Modal.Body>
+                <Modal.Footer>
+                  <Button slot="close" variant="tertiary">
+                    {chatStrings.threads.cancel}
+                  </Button>
+                  <Button onPress={confirmRename} slot="close">
+                    {chatStrings.threads.renameSave}
+                  </Button>
+                </Modal.Footer>
+              </Modal.Dialog>
+            </Modal.Container>
+          </Modal.Backdrop>
+        </Modal>
+      ) : null}
     </>
   );
 }
@@ -362,6 +451,8 @@ interface ChatSidebarThreadItemProps {
   pathname: string;
   thread: ChatThread;
   onDelete?: (thread: ChatThread) => void;
+  onPin?: (thread: ChatThread) => void;
+  onRename?: (thread: ChatThread) => void;
 }
 
 function ChatSidebarThreadItem({
@@ -369,11 +460,14 @@ function ChatSidebarThreadItem({
   disableNavigation,
   idPrefix,
   onDelete,
+  onPin,
+  onRename,
   pathname,
   thread,
 }: ChatSidebarThreadItemProps) {
   const fullHref = `${basePath}/${thread.id}`;
   const isCurrent = pathname === fullHref || pathname === `/${thread.id}` || pathname === thread.id;
+  const pinLabel = thread.pinned ? chatStrings.threads.unpin : chatStrings.threads.pin;
 
   return (
     <Sidebar.MenuItem
@@ -385,18 +479,58 @@ function ChatSidebarThreadItem({
       <Sidebar.MenuIcon>
         <Comment className="size-4" />
       </Sidebar.MenuIcon>
-      <Sidebar.MenuLabel>{thread.title}</Sidebar.MenuLabel>
-      {!disableNavigation && onDelete ? (
+      <Sidebar.MenuLabel>
+        {thread.pinned ? (
+          <span className="flex min-w-0 items-center gap-1">
+            <PinFill className="text-muted size-3 shrink-0" />
+            <span className="truncate">{thread.title}</span>
+          </span>
+        ) : (
+          thread.title
+        )}
+      </Sidebar.MenuLabel>
+      {!disableNavigation && onDelete && onPin && onRename ? (
         <Sidebar.MenuActions className="ml-auto">
-          <Sidebar.MenuAction
-            aria-label={`删除会话「${thread.title}」`}
-            onClick={(e) => {
-              e.stopPropagation();
-              onDelete(thread);
-            }}
-          >
-            <TrashBin className="text-muted hover:text-danger size-3.5" />
-          </Sidebar.MenuAction>
+          {/* Official HeroUI sidebar pattern: a Dropdown trigger styled as a
+              menu action (hidden until the row is hovered). */}
+          <Dropdown>
+            <Dropdown.Trigger
+              aria-label={`${chatStrings.threads.moreActions}：${thread.title}`}
+              className="sidebar__menu-action"
+              data-slot="sidebar-menu-action"
+            >
+              <EllipsisVertical className="text-muted size-3.5" />
+            </Dropdown.Trigger>
+            <Dropdown.Popover className="w-44" offset={6} placement="right top">
+              <Dropdown.Menu aria-label={chatStrings.threads.moreActions}>
+                <Dropdown.Item
+                  id="rename"
+                  onPress={() => onRename(thread)}
+                  textValue={chatStrings.threads.rename}
+                >
+                  <Pencil className="text-muted size-4 shrink-0" />
+                  <Label>{chatStrings.threads.rename}</Label>
+                </Dropdown.Item>
+                <Dropdown.Item id="pin" onPress={() => onPin(thread)} textValue={pinLabel}>
+                  {thread.pinned ? (
+                    <PinSlash className="text-muted size-4 shrink-0" />
+                  ) : (
+                    <Pin className="text-muted size-4 shrink-0" />
+                  )}
+                  <Label>{pinLabel}</Label>
+                </Dropdown.Item>
+                <Dropdown.Item
+                  id="delete"
+                  onPress={() => onDelete(thread)}
+                  textValue={chatStrings.threads.delete}
+                  variant="danger"
+                >
+                  <TrashBin className="text-danger size-4 shrink-0" />
+                  <Label>{chatStrings.threads.delete}</Label>
+                </Dropdown.Item>
+              </Dropdown.Menu>
+            </Dropdown.Popover>
+          </Dropdown>
         </Sidebar.MenuActions>
       ) : null}
     </Sidebar.MenuItem>
