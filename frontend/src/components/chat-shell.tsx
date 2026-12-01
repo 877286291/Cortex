@@ -26,7 +26,12 @@ import {useWorkspace, WorkspaceTreePanel} from "./workspace-tree";
 const ASIDE_WIDTH_KEY = "cortex:aside-width";
 const ASIDE_WIDTH_DEFAULT = "320px";
 const ASIDE_WIDTH_MIN = 220;
-const ASIDE_WIDTH_MAX = 480;
+/**
+ * Drag bounds: the min stays a fixed px, the max is a percentage of the
+ * layout row so the workspace panel can grow large on wide screens
+ * (react-resizable-panels converts numbers to `%` and clamps on init).
+ */
+const ASIDE_MAX_PCT = 60;
 
 /**
  * Read the saved workspace width (client-only). Falls back to the default on
@@ -39,7 +44,11 @@ function readSavedAsideWidth(): string {
     const match = raw?.match(/^(\d+)px$/);
     if (match) {
       const px = Number(match[1]);
-      if (px >= ASIDE_WIDTH_MIN && px <= ASIDE_WIDTH_MAX) return `${px}px`;
+      // The live max is a percentage of the current viewport; reject only
+      // values that would overshoot it on *this* screen (the library would
+      // clamp anyway, but falling back to the default is cleaner).
+      const maxPx = Math.max(ASIDE_WIDTH_MIN, Math.round(window.innerWidth * (ASIDE_MAX_PCT / 100)));
+      if (px >= ASIDE_WIDTH_MIN && px <= maxPx) return `${px}px`;
     }
   } catch {
     // storage unavailable — fall through to the default
@@ -225,8 +234,8 @@ function ChatShellInner({
       asideMobile="sheet"
       asideResizable
       asideDefaultSize={asideDefaultSize}
-      asideMinSize="220px"
-      asideMaxSize="480px"
+      asideMinSize={`${ASIDE_WIDTH_MIN}px`}
+      asideMaxSize={ASIDE_MAX_PCT}
       asideToggleShortcut="mod+shift+b"
       defaultAsideOpen={defaultAsideOpen}
       navbar={
