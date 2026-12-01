@@ -13,7 +13,8 @@ ENV PYTHONUNBUFFERED=1 \
     HOME=/root
 
 # Headless Chromium (the agent's `browser` tool drives it over CDP to verify
-# the web pages it writes) + CJK fonts so Chinese pages render in screenshots.
+# the web pages it writes) + CJK fonts so Chinese pages render in screenshots
+# + headless LibreOffice (workspace Office files preview as converted PDFs).
 # apt over an HTTP domestic mirror (HTTPS to domestic mirrors fails cert
 # verification on this egress; official deb.debian.org is extremely slow).
 ARG APT_MIRROR=aliyun
@@ -36,6 +37,9 @@ RUN set -eux; \
         ca-certificates \
         chromium \
         fonts-noto-cjk \
+        libreoffice-writer \
+        libreoffice-calc \
+        libreoffice-impress \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/Cortex/backend

@@ -1,8 +1,10 @@
 "use client";
 
 import {
-  ArrowsExpand,
+  ArrowDownToLine,
   ArrowRotateRight,
+  ChevronsCollapseUpRight,
+  ChevronsExpandUpRight,
   Copy,
   Eye,
   FileArrowDown,
@@ -133,6 +135,23 @@ function formatBytes(size?: number): string {
 function isMarkdown(name: string): boolean {
   return /\.(md|markdown)$/i.test(name);
 }
+
+function isImageFile(name: string): boolean {
+  return /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i.test(name);
+}
+
+function isPdfFile(name: string): boolean {
+  return /\.pdf$/i.test(name);
+}
+
+function isOfficeFile(name: string): boolean {
+  return /\.(docx?|xlsx?|pptx?|odt|ods|odp)$/i.test(name);
+}
+
+/** Binary previews above these sizes would strain the browser tab. */
+const IMAGE_PREVIEW_MAX = 20 * 1024 * 1024;
+const PDF_PREVIEW_MAX = 100 * 1024 * 1024;
+const OFFICE_PREVIEW_MAX = 50 * 1024 * 1024;
 
 function isCodeFile(name: string): boolean {
   return /\.(py|js|jsx|ts|tsx|json|ya?ml|sh|css|html?|sql|toml|ini|cfg|env|txt)$/i.test(name);
@@ -1277,6 +1296,100 @@ interface PreviewResult {
   error: string | null;
 }
 
+/** Image preview with loading / broken-file states (browser decodes natively). */
+function ImagePreview({name, nonce, url}: {name: string; nonce: number; url: string}) {
+  const [status, setStatus] = useState<"loading" | "ok" | "error">("loading");
+
+  // Refresh bumps `nonce` (img src is unchanged) — reset so the spinner returns.
+  useEffect(() => {
+    setStatus("loading");
+  }, [url, nonce]);
+
+  if (status === "error") {
+    return (
+      <div className="text-muted flex min-h-80 flex-col items-center justify-center gap-1 px-4 text-center text-sm">
+        <span>图片加载失败，文件可能已损坏</span>
+        <span className="text-xs">可点击头部「下载」按钮查看原文件</span>
+      </div>
+    );
+  }
+  return (
+    <div className="flex min-h-80 items-center justify-center">
+      {status === "loading" && <span className="text-muted text-sm">加载中…</span>}
+      <img
+        key={`${url}#${nonce}`}
+        src={url}
+        alt={name}
+        onLoad={() => setStatus("ok")}
+        onError={() => setStatus("error")}
+        className="max-h-full max-w-full rounded object-contain"
+      />
+    </div>
+  );
+}
+
+/**
+ * Office preview: the server converts to PDF on first request (a few
+ * seconds), so warm the conversion with a HEAD request and show progress;
+ * the iframe then loads the cached PDF instantly.
+ */
+function OfficePreview({name, nonce, path}: {name: string; nonce: number; path: string}) {
+  const [state, setState] = useState<"converting" | "ready" | "error">("converting");
+  const [message, setMessage] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    setState("converting");
+    fetch(workspaceApi.previewUrl(path), {method: "HEAD", cache: "no-store"})
+      .then(async (res) => {
+        if (cancelled) return;
+        if (!res.ok) {
+          const data = (await res.json().catch(() => null)) as {error?: string} | null;
+          setMessage(data?.error ?? `转换失败 (${res.status})`);
+          setState("error");
+        } else {
+          setState("ready");
+        }
+      })
+      .catch((e: unknown) => {
+        if (cancelled) return;
+        setMessage(e instanceof Error ? e.message : "转换失败");
+        setState("error");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [path, nonce]);
+
+  const url = workspaceApi.previewUrl(path);
+
+  if (state === "error") {
+    return (
+      <div className="text-danger-soft-foreground bg-danger-soft flex min-h-80 flex-col items-center justify-center gap-1 rounded-md px-4 text-center text-sm">
+        <span>{message}</span>
+        <span className="text-xs">可点击头部「下载」按钮查看原文件</span>
+      </div>
+    );
+  }
+  return (
+    <div className="relative h-full min-h-80 w-full">
+      {state === "converting" && (
+        <div className="text-muted absolute inset-0 flex flex-col items-center justify-center gap-1 px-4 text-center text-sm">
+          <span>正在转换为 PDF，首次预览约需几秒…</span>
+        </div>
+      )}
+      {state === "ready" && (
+        <iframe
+          key={`${url}#${nonce}`}
+          src={url}
+          title={name}
+          className="border-border bg-background h-full w-full rounded-md border"
+        />
+      )}
+    </div>
+  );
+}
+
 function PreviewPanel({nonce, path, result}: PreviewPanelProps) {
   const boxRef = useRef<HTMLDivElement>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -1304,6 +1417,17 @@ function PreviewPanel({nonce, path, result}: PreviewPanelProps) {
   const error = fresh?.error ?? null;
   const loading = path != null && current == null && error == null;
   const fileName = path?.split("/").pop() ?? "";
+  const isImage = isImageFile(fileName);
+  const isPdf = isPdfFile(fileName);
+  const isOffice = isOfficeFile(fileName);
+  // JSON fetch is still used for the size; unknown (0) counts as "small enough".
+  const binaryTooLarge = isImage
+    ? (current?.size ?? 0) > IMAGE_PREVIEW_MAX
+    : isPdf
+      ? (current?.size ?? 0) > PDF_PREVIEW_MAX
+      : isOffice
+        ? (current?.size ?? 0) > OFFICE_PREVIEW_MAX
+        : false;
 
   return (
     <div ref={boxRef} className="ws-preview-box flex h-full min-h-0 flex-col">
@@ -1322,11 +1446,12 @@ function PreviewPanel({nonce, path, result}: PreviewPanelProps) {
             <Tooltip delay={0}>
               <Button
                 aria-label="下载文件"
+                isIconOnly
                 size="sm"
                 variant="secondary"
                 onPress={() => window.open(workspaceApi.downloadUrl(path), "_blank", "noopener")}
               >
-                下载
+                <ArrowDownToLine className="size-4" />
               </Button>
               <Tooltip.Content placement="bottom">
                 <span className="text-xs">下载</span>
@@ -1340,7 +1465,11 @@ function PreviewPanel({nonce, path, result}: PreviewPanelProps) {
                 variant="ghost"
                 onPress={toggleFullscreen}
               >
-                <ArrowsExpand className="size-4" />
+                {isFullscreen ? (
+                  <ChevronsCollapseUpRight className="size-4" />
+                ) : (
+                  <ChevronsExpandUpRight className="size-4" />
+                )}
               </Button>
               <Tooltip.Content placement="bottom">
                 <span className="text-xs">
@@ -1350,7 +1479,27 @@ function PreviewPanel({nonce, path, result}: PreviewPanelProps) {
             </Tooltip>
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto p-3">
-            {loading ? (
+            {isImage || isPdf || isOffice ? (
+              binaryTooLarge ? (
+                <div className="text-muted flex h-32 items-center justify-center px-4 text-center text-sm">
+                  {isImage
+                    ? "图片过大（超过 20MB），暂不在线预览，可下载后查看"
+                    : isOffice
+                      ? "Office 文件过大（超过 50MB），暂不在线预览，可下载后查看"
+                      : "PDF 过大（超过 100MB），暂不在线预览，可下载后查看"}
+                </div>
+              ) : isImage ? (
+                <ImagePreview name={fileName} nonce={nonce} url={workspaceApi.previewUrl(path)} />
+              ) : isOffice ? (
+                <OfficePreview name={fileName} nonce={nonce} path={path} />
+              ) : (
+                <iframe
+                  src={workspaceApi.previewUrl(path)}
+                  title={fileName}
+                  className="border-border bg-background h-full min-h-80 w-full rounded-md border"
+                />
+              )
+            ) : loading ? (
               <div className="text-muted flex h-32 items-center justify-center text-sm">加载中…</div>
             ) : error ? (
               <div className="text-danger-soft-foreground bg-danger-soft flex h-32 items-center justify-center rounded-md px-4 text-sm">

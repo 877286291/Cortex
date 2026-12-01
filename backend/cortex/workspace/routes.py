@@ -7,6 +7,9 @@
     GET  /workspace/:userId/tree?depth=n                -> {user,tree:[...]}   (auth)
     GET  /workspace/:userId/suggestions                  -> {user,suggestions:[{id,kind,text}]} (auth)
     GET  /workspace/:userId/file?path=rel               -> FilePreview          (auth)
+    GET  /workspace/:userId/file?path=rel&download=1    -> file bytes (attachment)
+    GET  /workspace/:userId/file?path=rel&inline=1      -> file bytes (inline, for image/PDF preview;
+                                                           Office files are LibreOffice-converted to PDF first)
     POST /workspace/:userId/exec      {command,timeoutMs}-> ExecRes              (auth)
     POST /admin/workspace/upgrade     {dryRun}           -> {ok,...,results}     (admin token)
 
@@ -30,6 +33,7 @@ from fastapi.responses import FileResponse, JSONResponse
 
 from ..acting import resolve_identity
 from .. import config, stores
+from ..office_preview import is_office_file, office_preview_pdf
 from ..suggestions import build_suggestions
 from ..workspace_sandbox import (WorkspaceError, exec_in_workspace, list_files, list_tree,
                                  read_workspace_file, upload_file,
@@ -258,14 +262,29 @@ async def suggestions(request: Request, user_id: str):
 
 
 @router.get("/workspace/{user_id}/file")
-async def file(request: Request, user_id: str, path: str = Query(""), download: int = Query(0)):
+async def file(request: Request, user_id: str, path: str = Query(""), download: int = Query(0), inline: int = Query(0)):
     try:
         uid = _require_auth_user(request)
-        if download:
+        if download or inline:
             target = _resolve_workspace_file(uid, path)
             if not target.is_file():
                 raise _Err("not found", 404)
-            return FileResponse(target, filename=target.name)
+            if inline and is_office_file(target.name):
+                # Office files have no native browser renderer: preview a
+                # LibreOffice-converted PDF (cached) instead of the original.
+                pdf = await office_preview_pdf(uid, path)
+                return FileResponse(
+                    pdf,
+                    filename=f"{target.name}.pdf",
+                    content_disposition_type="inline",
+                )
+            # inline=1 → browser renders in place (image/PDF preview);
+            # download=1 → Content-Disposition: attachment (original file).
+            return FileResponse(
+                target,
+                filename=target.name,
+                content_disposition_type="inline" if inline else "attachment",
+            )
         out = await read_workspace_file(uid, path)
         return _json(out)
     except _Err as e:

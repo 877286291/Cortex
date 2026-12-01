@@ -347,6 +347,10 @@ export const workspaceApi = {
   downloadUrl(path: string): string {
     return `/workspace/me/file?path=${encodeURIComponent(path)}&download=1`;
   },
+  /** Same-origin inline URL: browser renders the file in place (images / PDF). */
+  previewUrl(path: string): string {
+    return `/workspace/me/file?path=${encodeURIComponent(path)}&inline=1`;
+  },
   /** Run a one-shot shell command inside the user's isolated workspace. */
   async exec(command: string, timeoutMs?: number): Promise<WorkspaceExecResult> {
     const res = await fetch("/workspace/me/exec", {
