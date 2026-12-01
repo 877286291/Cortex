@@ -13,6 +13,7 @@ export const chatStrings = {
   },
   composer: {
     attach: "添加文件",
+    dropFiles: "松开以添加文件",
     model: "模型",
     removeAttachment: "移除附件",
     send: "发送消息",
