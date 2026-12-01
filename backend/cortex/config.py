@@ -78,6 +78,9 @@ KEEP_MESSAGES = _int("CORTEX_KEEP_MESSAGES", 20)
 MAX_SUMMARY_INPUT = _int("CORTEX_MAX_SUMMARY_INPUT", 150_000)
 
 # ── Misc ───────────────────────────────────────────────────────────────────
+# The user-facing timezone (the container itself runs UTC). Used for the
+# time-of-day habit suggestions on the new-chat page.
+USER_TZ = os.environ.get("CORTEX_USER_TZ", "Asia/Shanghai")
 ADMIN_TOKEN = os.environ.get("CORTEX_ADMIN_TOKEN", "")
 WEB_SEARCH_OFFLINE = os.environ.get("CORTEX_WEB_SEARCH") == "offline"
 SERVER_PORT = _int("PORT", 4111)

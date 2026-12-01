@@ -25,6 +25,12 @@ body {
   width: var(--sidebar-width);
 }
 
+/* Default sidebar (menu) width a bit wider than the library's 240px. */
+.sidebar__offcanvas-wrapper,
+[data-slot="sidebar"] {
+  --sidebar-width: 256px;
+}
+
 /* Workspace file preview in browser fullscreen (Esc exits natively). */
 .ws-preview-box:fullscreen {
   background: var(--background);

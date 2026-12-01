@@ -36,7 +36,7 @@ export function ChatPage({threadId}: ChatPageProps) {
     <div className="flex h-[calc(100svh-var(--chat-navbar-height,64px))] flex-col overflow-hidden">
       <ChatConversation className="min-h-0 flex-1">
         <ChatConversation.Content className="flex flex-col">
-          <div className="mx-auto flex w-full max-w-[714px] flex-col gap-8 px-4 pb-6 pt-10">
+          <div className="mx-auto flex w-full max-w-[calc(25%_+_535.5px)] flex-col gap-8 px-4 pb-6 pt-10">
             {error ? (
               <div
                 className="border-danger/40 bg-danger/10 text-danger mx-auto max-w-full rounded-xl border px-4 py-3 text-sm"
@@ -68,7 +68,7 @@ export function ChatPage({threadId}: ChatPageProps) {
       </ChatConversation>
 
       <div className="bg-background shrink-0 px-4 pb-4 pt-3">
-        <div className="mx-auto w-full max-w-[714px]">
+        <div className="mx-auto w-full max-w-[calc(25%_+_535.5px)]">
           {pendingActions.length ? (
             <div className="mb-3 flex flex-col gap-3">
               {pendingActions.map((t) =>

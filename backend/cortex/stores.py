@@ -362,6 +362,45 @@ def thread_turns(user_id: str, thread_id: str, limit: int = 400) -> list[dict]:
         return []
 
 
+def recent_user_texts(user_id: str, days: int = 14, max_msgs: int = 25,
+                      max_bytes: int = 512 * 1024) -> list[str]:
+    """The user's own messages, newest first, recorded within the last ``days`` days.
+
+    Used to personalize the new-chat starter prompts. Tails at most ``max_bytes``
+    of the JSONL so a cold page load never reads the whole (up to 2MB) history.
+    """
+    try:
+        p = _conv_path(user_id)
+        if not p.exists():
+            return []
+        size = p.stat().st_size
+        with p.open("rb") as f:
+            if size > max_bytes:
+                f.seek(size - max_bytes)
+                f.readline()  # drop the partial first line
+            data = f.read()
+        cutoff = int(time.time() * 1000) - days * 86400 * 1000
+        out: list[str] = []
+        for line in reversed(data.decode("utf8", "replace").splitlines()):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                e = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if e.get("role") != "user" or (e.get("t") or 0) < cutoff:
+                continue
+            text = (e.get("text") or "").strip()
+            if text:
+                out.append(text)
+            if len(out) >= max_msgs:
+                break
+        return out
+    except Exception:
+        return []
+
+
 def delete_thread(user_id: str, thread_id: str) -> int:
     """Remove every recorded turn of one thread. Returns the number of lines removed."""
     tid = (thread_id or "").strip()

@@ -95,10 +95,12 @@ function ChatSidebarWithPathname({
 function ChatShellInner({
   basePath,
   children,
+  defaultAsideOpen,
   disableNavigation,
 }: {
   basePath: string;
   children: ReactNode;
+  defaultAsideOpen: boolean;
   disableNavigation: boolean;
 }) {
   const router = useRouter();
@@ -226,7 +228,7 @@ function ChatShellInner({
       asideMinSize="220px"
       asideMaxSize="480px"
       asideToggleShortcut="mod+shift+b"
-      defaultAsideOpen
+      defaultAsideOpen={defaultAsideOpen}
       navbar={
         <Suspense fallback={<ChatNavbar activePage={defaultActivePage} onSearch={onSearch} />}>
           <ChatNavbarWithPathname basePath={basePath} onSearch={onSearch} />
@@ -267,13 +269,28 @@ export interface ChatShellProps {
   children: ReactNode;
   basePath?: string;
   disableNavigation?: boolean;
+  /**
+   * Initial open state of the workspace (aside) panel. Collapsed by default;
+   * the (app) layout feeds in the user's persisted choice from the
+   * `aside_state` cookie that AppLayout writes on every toggle.
+   */
+  defaultAsideOpen?: boolean;
 }
 
-export function ChatShell({basePath = "", children, disableNavigation = false}: ChatShellProps) {
+export function ChatShell({
+  basePath = "",
+  children,
+  defaultAsideOpen = false,
+  disableNavigation = false,
+}: ChatShellProps) {
   // CortexProvider now lives in the root layout (src/app/layout.tsx) so routes
   // outside the (app) group — e.g. /login — share the same auth state.
   return (
-    <ChatShellInner basePath={basePath} disableNavigation={disableNavigation}>
+    <ChatShellInner
+      basePath={basePath}
+      defaultAsideOpen={defaultAsideOpen}
+      disableNavigation={disableNavigation}
+    >
       {children}
     </ChatShellInner>
   );

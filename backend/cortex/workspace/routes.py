@@ -5,6 +5,7 @@
     POST /workspace/:userId/files/move     {from,to}        -> {ok,user,from,to}   (auth)
     GET  /workspace/:userId/files                       -> {user,files:[{name,size}]}
     GET  /workspace/:userId/tree?depth=n                -> {user,tree:[...]}   (auth)
+    GET  /workspace/:userId/suggestions                  -> {user,suggestions:[{id,kind,text}]} (auth)
     GET  /workspace/:userId/file?path=rel               -> FilePreview          (auth)
     POST /workspace/:userId/exec      {command,timeoutMs}-> ExecRes              (auth)
     POST /admin/workspace/upgrade     {dryRun}           -> {ok,...,results}     (admin token)
@@ -29,6 +30,7 @@ from fastapi.responses import FileResponse, JSONResponse
 
 from ..acting import resolve_identity
 from .. import config, stores
+from ..suggestions import build_suggestions
 from ..workspace_sandbox import (WorkspaceError, exec_in_workspace, list_files, list_tree,
                                  read_workspace_file, upload_file,
                                  upgrade_all_workspaces)
@@ -238,6 +240,19 @@ async def tree(request: Request, user_id: str, depth: int = Query(0)):
         return _json({"error": e.args[0]}, e.status)
     except WorkspaceError as e:
         return _json({"error": e.args[0] if e.args else "tree failed"}, 400)
+    except Exception as e:  # noqa: BLE001
+        return _json({"error": str(e)}, 500)
+
+
+@router.get("/workspace/{user_id}/suggestions")
+async def suggestions(request: Request, user_id: str):
+    """Personalized new-chat starter prompts (recent topics + workspace + habit)."""
+    try:
+        uid = _require_auth_user(request)
+        items = await asyncio.to_thread(build_suggestions, uid)
+        return _json({"user": uid, "suggestions": items})
+    except _Err as e:
+        return _json({"error": e.args[0]}, e.status)
     except Exception as e:  # noqa: BLE001
         return _json({"error": str(e)}, 500)
 

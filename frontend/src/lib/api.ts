@@ -263,6 +263,17 @@ export interface TodoItem {
   status: "pending" | "in_progress" | "done";
 }
 
+/**
+ * A personalized starter prompt from GET /workspace/me/suggestions.
+ * `kind` tells the UI which signal produced it (shown as a small tag):
+ * recent conversation topic / workspace file / time-of-day habit / static pool.
+ */
+export interface Suggestion {
+  id: string;
+  kind: "recent" | "workspace" | "habit" | "generic";
+  text: string;
+}
+
 /** One node of the user workspace directory tree (GET /workspace/me/tree). */
 export interface WorkspaceTreeNode {
   name: string;
@@ -293,6 +304,15 @@ export interface WorkspaceExecResult {
 }
 
 export const workspaceApi = {
+  /** Personalized new-chat starter prompts (backend picks from history + workspace). */
+  async suggestions(): Promise<Suggestion[]> {
+    const res = await fetch("/workspace/me/suggestions");
+    const data = (await res.json().catch(() => null)) as
+      | {suggestions?: Suggestion[]; error?: string}
+      | null;
+    if (!res.ok) throw new Error(data?.error ?? `获取建议失败 (${res.status})`);
+    return data?.suggestions ?? [];
+  },
   /** List the user's workspace directory tree. */
   async tree(depth?: number): Promise<WorkspaceTreeNode[]> {
     const qs = depth ? `?depth=${depth}` : "";
