@@ -38,8 +38,6 @@ export const chatStrings = {
     skip: "跳过",
   },
   reasoning: {
-    collapse: "收起",
-    expandAll: "展开全文",
     fallback: "思考过程",
     streaming: "思考中...",
     stepLabel: "思考",

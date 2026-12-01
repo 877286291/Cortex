@@ -1,6 +1,6 @@
 "use client";
 
-import {useLayoutEffect, useRef, useState} from "react";
+import {useLayoutEffect, useRef} from "react";
 
 import type {ChatMessage, ChatMessageReasoning, ChatMessageSource} from "../data/chat";
 
@@ -41,63 +41,31 @@ function renderSource(source: ChatMessageSource, key: string) {
 }
 
 /**
- * ChainOfThought body. Raw model reasoning is verbose, so the expanded view
- * is clamped to a short scrollable box (auto-following the tail while
- * streaming) with a "展开全文 / 收起" toggle instead of dumping the whole trace
- * and pushing the rest of the page away.
+ * ChainOfThought body. Raw model reasoning is verbose, so it is always
+ * clamped to a short scrollable box (auto-following the tail while
+ * streaming) instead of dumping the whole trace and pushing the rest of
+ * the page away.
  */
 function ReasoningContent({reasoning, streaming}: {reasoning: ChatMessageReasoning; streaming: boolean}) {
-  const [expanded, setExpanded] = useState(false);
-  const [clamped, setClamped] = useState(false);
   const boxRef = useRef<HTMLDivElement>(null);
 
   useLayoutEffect(() => {
     const el = boxRef.current;
-    if (!el) return;
-    if (streaming && !expanded) {
-      // Follow the live reasoning only while the user is at the tail.
-      const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
-      if (nearBottom) el.scrollTop = el.scrollHeight;
-    }
-    if (!expanded) {
-      setClamped(el.scrollHeight > el.clientHeight + 1);
-    }
-  }, [reasoning.steps, streaming, expanded]);
+    if (!el || !streaming) return;
+    // Follow the live reasoning only while the user is at the tail.
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+    if (nearBottom) el.scrollTop = el.scrollHeight;
+  }, [reasoning.steps, streaming]);
 
   return (
-    <div className="w-full">
-      {expanded ? (
-        <button
-          type="button"
-          className="text-foreground/70 hover:text-foreground mt-1 text-xs font-medium transition-colors"
-          onClick={() => setExpanded(false)}
-        >
-          {chatStrings.reasoning.collapse}
-        </button>
-      ) : null}
-
-      <div
-        ref={boxRef}
-        className={expanded ? undefined : "max-h-60 overflow-y-auto overscroll-contain"}
-      >
-        <ChainOfThought.Steps>
-          {reasoning.steps.map((step) => (
-            <ChainOfThought.Step key={step.label} label={step.label}>
-              {step.content}
-            </ChainOfThought.Step>
-          ))}
-        </ChainOfThought.Steps>
-      </div>
-
-      {clamped && !expanded ? (
-        <button
-          type="button"
-          className="text-foreground/70 hover:text-foreground mt-1 text-xs font-medium transition-colors"
-          onClick={() => setExpanded(true)}
-        >
-          {chatStrings.reasoning.expandAll}
-        </button>
-      ) : null}
+    <div ref={boxRef} className="max-h-60 w-full overflow-y-auto overscroll-contain">
+      <ChainOfThought.Steps>
+        {reasoning.steps.map((step) => (
+          <ChainOfThought.Step key={step.label} label={step.label}>
+            {step.content}
+          </ChainOfThought.Step>
+        ))}
+      </ChainOfThought.Steps>
     </div>
   );
 }
