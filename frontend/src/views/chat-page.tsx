@@ -1,11 +1,14 @@
 "use client";
 
 import {ChatConversation, ChatLoader} from "@heroui-pro/react";
+import {useMemo} from "react";
 
 import {ChatComposer} from "../components/chat-composer";
+import {ActionCard} from "../components/action-card";
+import {QuestionCard} from "../components/question-card";
 import {ThreadMessage} from "../components/thread-message";
 import {useCortexChat} from "../hooks/use-cortex-chat";
-import {toUiMessages} from "../lib/agui-chat";
+import {toUiMessages, type ToolCallState} from "../lib/agui-chat";
 import {chatStrings} from "../i18n/strings";
 
 export interface ChatPageProps {
@@ -16,6 +19,18 @@ export function ChatPage({threadId}: ChatPageProps) {
   const {messages, status, error, replaying, send, stop, decideApproval, decideQuestion} =
     useCortexChat(threadId);
   const uiMessages = toUiMessages(messages);
+  // Tool calls currently blocked on a user decision: the exec approval card
+  // (`requires-action`) and the askUserQuestion card (`requires-question`).
+  // Both render above the composer so the decision sits at the user's input.
+  const pendingActions = useMemo(() => {
+    const out: ToolCallState[] = [];
+    for (const m of messages) {
+      for (const t of m.tools) {
+        if (t.state === "requires-question" || t.state === "requires-action") out.push(t);
+      }
+    }
+    return out;
+  }, [messages]);
 
   return (
     <div className="flex h-[calc(100svh-var(--chat-navbar-height,64px))] flex-col overflow-hidden">
@@ -45,12 +60,7 @@ export function ChatPage({threadId}: ChatPageProps) {
             ) : null}
 
             {uiMessages.map((message) => (
-              <ThreadMessage
-                key={message.id}
-                message={message}
-                onQuestionAnswer={decideQuestion}
-                onToolApproval={decideApproval}
-              />
+              <ThreadMessage key={message.id} message={message} />
             ))}
           </div>
           <ChatConversation.ScrollAnchor />
@@ -59,6 +69,37 @@ export function ChatPage({threadId}: ChatPageProps) {
 
       <div className="bg-background shrink-0 px-4 pb-4 pt-3">
         <div className="mx-auto w-full max-w-[714px]">
+          {pendingActions.length ? (
+            <div className="mb-3 flex flex-col gap-3">
+              {pendingActions.map((t) =>
+                t.state === "requires-question" ? (
+                  <QuestionCard
+                    key={t.id}
+                    onAnswer={decideQuestion}
+                    tool={{
+                      input: t.input,
+                      state: "requires-question",
+                      toolCallId: t.id,
+                      toolName: t.name,
+                    }}
+                  />
+                ) : (
+                  <ActionCard
+                    key={t.id}
+                    onDecide={decideApproval}
+                    tool={{
+                      argsText: t.argsText,
+                      input: t.input,
+                      output: t.output,
+                      state: "requires-action",
+                      toolCallId: t.id,
+                      toolName: t.name,
+                    }}
+                  />
+                ),
+              )}
+            </div>
+          ) : null}
           <ChatComposer
             disabled={replaying}
             status={status}

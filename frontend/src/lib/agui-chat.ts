@@ -8,8 +8,6 @@ import type {
   ChatMessageReasoningStep,
   ChatMessageSource,
   ChatMessageSourceGroup,
-  ChatMessageTool,
-  ChatMessageToolGroup,
   ToolUiState,
 } from "../data/chat";
 import {DEFAULT_AVATAR} from "../data/chat";
@@ -455,18 +453,6 @@ export function toAguiHistory(msgs: readonly LiveMessage[]): AguiMessage[] {
   return out;
 }
 
-function toUiTool(t: ToolCallState): ChatMessageTool {
-  return {
-    argsText: t.argsText || undefined,
-    errorText: t.errorText,
-    input: t.input,
-    output: t.output,
-    state: t.state,
-    toolCallId: t.id,
-    toolName: t.name,
-  };
-}
-
 /** Flip one tool call to a new state (used for optimistic approval/question clicks). */
 export function setToolState(msgs: LiveMessage[], toolCallId: string, state: ToolUiState): LiveMessage[] {
   for (let i = msgs.length - 1; i >= 0; i--) {
@@ -502,46 +488,6 @@ export function clearStaleApprovals(msgs: LiveMessage[]): LiveMessage[] {
     };
   });
   return changed ? next : msgs;
-}
-
-/** Tool states blocked on a user decision (approval card / question card). */
-const AWAITING_USER_STATES: readonly ToolUiState[] = ["requires-action", "requires-question"];
-
-/**
- * Template convention for tool display: a single tool renders as its own
- * ChatTool card, while two or more tools are consolidated into one
- * collapsible ChatToolGroup ("N 个工具调用").
- *
- * Tools awaiting the user are ALWAYS rendered as standalone cards outside
- * the group: the group is collapsed by default, and an Approve/Reject (or
- * question) card hidden inside it would stall the run invisibly. ThreadMessage
- * renders `tools` after `toolGroup`, so the card sits at the message's bottom,
- * right where the user's attention is.
- */
-function toUiTools(tools: readonly ToolCallState[], hideTodoTools: boolean): {
-  tools?: readonly ChatMessageTool[];
-  toolGroup?: ChatMessageToolGroup;
-} {
-  if (!tools.length) return {};
-  // The TodoCard already renders the `todo` tool call nicely (its
-  // TODO_UPDATE lands with the same TOOL_CALL_RESULT) — drop the raw
-  // JSON card from the group.
-  const settled = tools.filter(
-    (t) => !AWAITING_USER_STATES.includes(t.state) && !(hideTodoTools && t.name === "todo"),
-  );
-  const awaiting = tools.filter((t) => AWAITING_USER_STATES.includes(t.state));
-  const out: {tools?: ChatMessageTool[]; toolGroup?: ChatMessageToolGroup} = {};
-  if (settled.length === 1) {
-    out.tools = [toUiTool(settled[0]) as ChatMessageTool];
-  } else if (settled.length > 1) {
-    out.toolGroup = {
-      active: settled.some((t) => t.state === "input-streaming"),
-      label: chatStrings.tool.toolCalls(settled.length),
-      tools: settled.map(toUiTool),
-    };
-  }
-  if (awaiting.length) out.tools = [...(out.tools ?? []), ...awaiting.map(toUiTool)];
-  return out;
 }
 
 /**
@@ -688,8 +634,8 @@ function avatarMessageIds(msgs: readonly LiveMessage[]): Set<string> {
     }
     if (
       pending &&
-      (m.text.trim() || m.tools.length > 0 || m.reasoning.trim() ||
-        m.narration.length > 0 || Boolean(m.todos?.length))
+      (m.text.trim() || m.reasoning.trim() || m.narration.length > 0 ||
+        Boolean(m.todos?.length))
     ) {
       ids.add(m.id);
       pending = false;
@@ -729,7 +675,6 @@ export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
     }
     if (m.status === "streaming") {
       const hasTodos = Boolean(m.todos?.length);
-      const {toolGroup, tools: uiTools} = toUiTools(m.tools, hasTodos);
       return {
         avatar: {src: DEFAULT_AVATAR},
         id: m.id,
@@ -740,8 +685,6 @@ export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
         // ChainOfThought, skip the shimmer so it doesn't duplicate content.
         text: m.text || (m.reasoning.trim() || m.narration.length ? undefined : chatStrings.loading.thinking),
         todos: hasTodos ? m.todos : undefined,
-        tools: uiTools,
-        toolGroup,
         sourceGroup: sourceGroups.get(m.id),
         reasoning: toUiReasoning(m),
         status: "streaming" as const,
@@ -751,15 +694,12 @@ export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
     // avatarMessageIds (one per reply, on the opening block).
     const hasText = Boolean(m.text.trim());
     const hasTodos = Boolean(m.todos?.length);
-    const {toolGroup, tools: uiTools} = toUiTools(m.tools, hasTodos);
     return {
       avatar: {src: DEFAULT_AVATAR},
       id: m.id,
       role: "assistant",
       markdown: m.text || undefined,
       todos: hasTodos ? m.todos : undefined,
-      tools: uiTools,
-      toolGroup,
       sourceGroup: sourceGroups.get(m.id),
       reasoning: toUiReasoning(m),
       showAvatar: avatarIds.has(m.id),

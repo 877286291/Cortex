@@ -2,10 +2,9 @@
 
 import {useLayoutEffect, useRef, useState} from "react";
 
-import type {ChatMessage, ChatMessageReasoning, ChatMessageSource, ChatMessageTool} from "../data/chat";
+import type {ChatMessage, ChatMessageReasoning, ChatMessageSource} from "../data/chat";
 
 import {
-  ApprovalCard,
   ChainOfThought,
   ChatLoader,
   ChatMessage as ChatMessagePrimitive,
@@ -13,8 +12,6 @@ import {
   ChatSources,
   TextShimmer,
 } from "@heroui-pro/react";
-import type {ApprovalCardQuestion, ApprovalCardSubmitResult} from "@heroui-pro/react";
-import {ChatTool, ChatToolGroup} from "@heroui-pro/react/chat-tool";
 import {Markdown} from "@heroui-pro/react/markdown";
 
 import {chatStrings} from "../i18n/strings";
@@ -25,10 +22,6 @@ import {TodoCard} from "./todo-card";
 
 export interface ThreadMessageProps {
   message: ChatMessage;
-  /** Called with (toolCallId, approved) when the user clicks Approve/Reject. */
-  onToolApproval?: (toolCallId: string, approved: boolean) => void;
-  /** Called with (toolCallId, answer) when the user answers a question card. */
-  onQuestionAnswer?: (toolCallId: string, answer: {selected: string[]; custom?: string}) => void;
 }
 
 function renderSource(source: ChatMessageSource, key: string) {
@@ -45,128 +38,6 @@ function renderSource(source: ChatMessageSource, key: string) {
   }
 
   return <ChatSource key={key} sourceType="document" title={source.title} />;
-}
-
-/** Human-readable "结果" line for a finished askUserQuestion tool call. */
-function questionResultText(output?: unknown): string | undefined {
-  if (typeof output !== "string" || !output.trim()) return undefined;
-  let d: {answered?: boolean; custom?: string | null; selected?: string[]};
-  try {
-    d = JSON.parse(output);
-  } catch {
-    return undefined;
-  }
-  if (typeof d.answered !== "boolean") return undefined;
-  if (!d.answered) return chatStrings.question.noAnswer;
-  const parts: string[] = [];
-  if (Array.isArray(d.selected) && d.selected.length) parts.push(d.selected.join("、"));
-  if (typeof d.custom === "string" && d.custom.trim()) parts.push(d.custom.trim());
-  return parts.length ? `${chatStrings.question.answeredPrefix}${parts.join("，")}` : chatStrings.question.noOption;
-}
-
-function QuestionCard({
-  tool,
-  onAnswer,
-}: {
-  tool: ChatMessageTool;
-  onAnswer?: (toolCallId: string, answer: {selected: string[]; custom?: string}) => void;
-}) {
-  const input = (tool.input ?? {}) as {allow_multiple?: boolean; options?: unknown; question?: string};
-  const options = Array.isArray(input.options)
-    ? input.options.map((o) => String(o)).filter(Boolean)
-    : [];
-  const question: ApprovalCardQuestion = {
-    allowCustom: true,
-    id: "q",
-    options: options.map((label) => ({id: label, label})),
-    selectionMode: input.allow_multiple ? "multiple" : "single",
-    title: input.question?.trim() || chatStrings.question.fallback,
-  };
-  const answerId = tool.toolCallId ?? "";
-  const submit = (result: ApprovalCardSubmitResult) => {
-    const a = result.answers[question.id];
-    onAnswer?.(answerId, {
-      custom: a?.custom?.trim() ? a.custom.trim() : undefined,
-      selected: a?.selected ?? [],
-    });
-  };
-  return (
-    <ApprovalCard
-      className="w-full"
-      onDismiss={() => onAnswer?.(answerId, {selected: []})}
-      onSubmit={submit}
-      questions={[question]}
-    >
-      <ApprovalCard.Header>
-        <ApprovalCard.Title />
-        <ApprovalCard.Dismiss aria-label={chatStrings.question.dismiss} />
-      </ApprovalCard.Header>
-      <ApprovalCard.Content>
-        <ApprovalCard.Options>
-          {(option) => <ApprovalCard.Option value={option.id} />}
-        </ApprovalCard.Options>
-        <ApprovalCard.CustomInput
-          aria-label={chatStrings.question.customLabel}
-          placeholder={chatStrings.question.customPlaceholder}
-        />
-      </ApprovalCard.Content>
-      <ApprovalCard.Footer>
-        <ApprovalCard.Actions>
-          <ApprovalCard.Skip>{chatStrings.question.skip}</ApprovalCard.Skip>
-          <ApprovalCard.Continue>{chatStrings.question.send}</ApprovalCard.Continue>
-        </ApprovalCard.Actions>
-      </ApprovalCard.Footer>
-    </ApprovalCard>
-  );
-}
-
-function renderTool(
-  tool: ChatMessageTool,
-  prefix: string,
-  key: string,
-  onToolApproval?: (toolCallId: string, approved: boolean) => void,
-  onQuestionAnswer?: (toolCallId: string, answer: {selected: string[]; custom?: string}) => void,
-) {
-  if (tool.state === "requires-question") {
-    return <QuestionCard key={key} onAnswer={onQuestionAnswer} tool={tool} />;
-  }
-  if (tool.state === "requires-action") {
-    return (
-      <ChatTool
-        key={key}
-        defaultExpanded
-        approveLabel={chatStrings.tool.approve}
-        argsText={tool.argsText}
-        input={tool.input}
-        output={tool.output}
-        rejectLabel={chatStrings.tool.reject}
-        state={tool.state}
-        toolCallId={tool.toolCallId}
-        toolName={tool.toolName}
-        triggerPrefix={`${chatStrings.tool.approvalNeeded} `}
-        onApprove={() => tool.toolCallId && onToolApproval?.(tool.toolCallId, true)}
-        onReject={() => tool.toolCallId && onToolApproval?.(tool.toolCallId, false)}
-      />
-    );
-  }
-
-  // A finished question reads better as "已选择：A" than as raw JSON.
-  const output = tool.toolName === "askUserQuestion"
-    ? questionResultText(tool.output) ?? tool.output
-    : tool.output;
-  return (
-    <ChatTool
-      key={key}
-      argsText={tool.argsText}
-      defaultExpanded={tool.state === "input-streaming"}
-      errorText={tool.errorText}
-      input={tool.input}
-      output={output}
-      state={tool.state}
-      toolName={tool.toolName}
-      triggerPrefix={`${prefix} `}
-    />
-  );
 }
 
 /**
@@ -231,15 +102,25 @@ function ReasoningContent({reasoning, streaming}: {reasoning: ChatMessageReasoni
   );
 }
 
-export function ThreadMessage({message, onToolApproval, onQuestionAnswer}: ThreadMessageProps) {
+export function ThreadMessage({message}: ThreadMessageProps) {
   // A streaming block that has produced no visible content yet (a
   // whitespace-only preamble turn between tool calls) and is not the tail
   // "live" message would render as a zero-height ghost — skip it entirely so
   // it can't stack a duplicate dots row or an extra gap between real blocks.
   if (
     message.status === "streaming" && !message.live &&
-    !message.text?.trim() && !message.tools?.length && !message.toolGroup &&
-    !message.reasoning && !message.todos?.length
+    !message.text?.trim() && !message.reasoning && !message.todos?.length
+  ) {
+    return null;
+  }
+  // A finalized assistant block whose only content was tool calls (hidden from
+  // the UI) would otherwise paint an empty avatar row — drop it.
+  if (
+    message.role === "assistant" && message.status === "complete" &&
+    !message.text?.trim() && !message.markdown?.trim() &&
+    !message.reasoning && !message.todos?.length &&
+    !message.listItems?.length && !message.image &&
+    !message.sourceGroup && !message.sources?.length
   ) {
     return null;
   }
@@ -283,33 +164,6 @@ export function ThreadMessage({message, onToolApproval, onQuestionAnswer}: Threa
             </ChainOfThought.Content>
           </ChainOfThought>
         ) : null}
-
-        {message.toolGroup ? (
-          <ChatToolGroup active={message.toolGroup.active} defaultExpanded={false}>
-            <ChatToolGroup.Trigger>{message.toolGroup.label}</ChatToolGroup.Trigger>
-            <ChatToolGroup.Content>
-              {message.toolGroup.tools.map((tool, index) =>
-                renderTool(
-                  tool,
-                  chatStrings.tool.used,
-                  `${tool.toolName}-${index}`,
-                  onToolApproval,
-                  onQuestionAnswer,
-                ),
-              )}
-            </ChatToolGroup.Content>
-          </ChatToolGroup>
-        ) : null}
-
-        {message.tools?.map((tool, index) =>
-          renderTool(
-            tool,
-            chatStrings.tool.used,
-            `${tool.toolName}-${index}`,
-            onToolApproval,
-            onQuestionAnswer,
-          ),
-        )}
 
         {message.todos?.length ? <TodoCard todos={message.todos} /> : null}
 
