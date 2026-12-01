@@ -1,5 +1,8 @@
 node_modules
 dist
+.next/
+.next-old-*/
+tmp/template-chat/
 .env
 .env.*
 *.db

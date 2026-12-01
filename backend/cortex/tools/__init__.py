@@ -8,12 +8,14 @@ from .exec_tool import exec
 from .file_tools import read, write, edit, glob, grep
 from .state_tools import todo, userMemory, conversation_search
 from .bridge_tools import show_widget, present_files, askUserQuestion
+from .browser_tool import browser
 from .domain_search import domain_search
 from .delegate import planTask, researchTask, subtasks
 
 # All tools the coordinator is registered with (same set as the Node backend).
 COORDINATOR_TOOLS = [
     planTask,
+    researchTask,
     webSearch,
     fetchWeb,
     date,
@@ -33,11 +35,12 @@ COORDINATOR_TOOLS = [
     show_widget,
     present_files,
     askUserQuestion,
+    browser,
 ]
 
 __all__ = [
     "webSearch", "fetchWeb", "date", "unit", "userMemory", "calculator", "exec",
     "todo", "subtasks", "read", "write", "edit", "glob", "grep", "domain_search",
     "conversation_search", "show_widget", "present_files", "askUserQuestion",
-    "planTask", "researchTask", "COORDINATOR_TOOLS",
+    "browser", "planTask", "researchTask", "COORDINATOR_TOOLS",
 ]

@@ -16,8 +16,10 @@ CopilotKit v2's ``EventEncoder.encodeSSE`` emits when the client does not negoti
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
+import time
 import uuid
 from typing import AsyncIterator, Any, Optional
 
@@ -25,8 +27,9 @@ from langchain_core.messages import (AIMessage, BaseMessage, HumanMessage, Syste
                                      ToolMessage)
 from langgraph.prebuilt import create_react_agent
 
-from .. import identity, llm
+from .. import approval, command_safety, config, identity, llm
 from ..tools import COORDINATOR_TOOLS
+from .auto_memory import fire_auto_remember
 from .context_compression import compact_messages, last_user_text, record_turn
 from .prompts import build_prompt
 
@@ -41,6 +44,50 @@ def _fid() -> str:
 def frame(obj: dict) -> str:
     """Serialize an AG-UI event dict into an SSE frame (matches the JS encoder)."""
     return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
+
+
+HEARTBEAT_S = 10
+
+
+async def _heartbeat(stream: AsyncIterator, interval: float = HEARTBEAT_S):
+    """Re-emit events from ``stream`` interleaved with SSE comment keep-alives.
+
+    A tool can block the graph for a long time with no events — most notably an
+    approval-gated ``exec`` waiting for the user, but also slow commands or a
+    busy model. A ~30s-idle proxy (the Next dev rewrites proxy) then drops the
+    connection and the client sees a network error. A comment line every
+    ``interval`` seconds keeps the stream alive; it is not a protocol event
+    (the frontend skips non-``data:`` lines) and is not recorded in thread
+    history (the bridge only records JSON ``data:`` frames).
+    """
+    q: "asyncio.Queue[tuple[str, Any]]" = asyncio.Queue()
+
+    async def feed():
+        try:
+            async for ev in stream:
+                await q.put(("event", ev))
+        finally:
+            await q.put(("end", None))
+
+    async def beat():
+        while True:
+            await asyncio.sleep(interval)
+            await q.put(("hb", None))
+
+    feeder = asyncio.create_task(feed())
+    beater = asyncio.create_task(beat())
+    try:
+        while True:
+            kind, ev = await q.get()
+            if kind == "end":
+                break
+            yield ": keepalive\n\n" if kind == "hb" else ev
+    finally:
+        beater.cancel()
+        if not feeder.done():
+            feeder.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await feeder
 
 
 # ── AG-UI message history -> LangChain messages ────────────────────────────
@@ -183,6 +230,7 @@ def _file_reference_note(lc_msgs: list[BaseMessage]) -> str:
 async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str]:
     """Yield AG-UI SSE frames for one run, streaming live from the LangGraph agent."""
     # System prompt reads the acting user via the contextvar set by the route.
+    identity.set_thread_id(thread_id)  # tools (approval gate) read it the same way
     lc_msgs = to_langchain_messages(run_input.get("messages") or [])
     # Fold any @-referenced workspace files into the system prompt (the model
     # requires the system message at the very front — so we append here, not after).
@@ -198,7 +246,15 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
     yield frame({"type": "RUN_STARTED", "threadId": thread_id, "runId": run_id,
                  "protocolVersion": PROTO_VERSION, "input": run_input})
 
-    state = {"text_id": None, "last_text_id": None, "reasoning_id": None, "final_text": ""}
+    state = {
+        "text_id": None, "last_text_id": None, "reasoning_id": None, "final_text": "",
+        # Wall-clock timing of the current reasoning block (epoch ms) so the
+        # client — live AND on agent/connect replay — can show the real
+        # "思考了 N 秒" instead of timing the instant replay.
+        "reasoning_started_at": None,
+        "reasoning_first_at": None, "reasoning_last_end_at": None,
+        "reasoning_parts": [],
+    }
 
     def _text_end():
         if state["text_id"] is not None:
@@ -211,11 +267,28 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
         if state["reasoning_id"] is not None:
             mid = state["reasoning_id"]
             state["reasoning_id"] = None
-            return frame({"type": "REASONING_END", "messageId": mid})
+            ev = {"type": "REASONING_END", "messageId": mid}
+            started = state["reasoning_started_at"]
+            if started is not None:
+                ended = int(time.time() * 1000)
+                state["reasoning_started_at"] = None
+                state["reasoning_last_end_at"] = ended
+                ev["metadata"] = {"reasoningStartedAt": started, "reasoningEndedAt": ended,
+                                  "reasoningDurationMs": max(0, ended - started)}
+            return frame(ev)
         return None
 
     def _finish(outcome="stop"):
         md = {"mastra": {"finishReason": outcome}}
+        # Wall-clock end of the run's thinking activity: narration-only runs
+        # (no REASONING_* frames) open the client's "思考了 N 秒" timer on the
+        # first TOOL_CALL_START with a client-side Date.now(), which survives
+        # no replay — stamping the end here lets agent/connect replay close
+        # that timer with the real time instead of the replay instant (which
+        # renders as "思考了 1 秒" for every block after a page refresh).
+        # Runs that had REASONING_* frames already closed their timer, so the
+        # client ignores this for them.
+        md["reasoningEndedAt"] = int(time.time() * 1000)
         ev = {"type": "RUN_FINISHED", "threadId": thread_id, "runId": run_id,
               "metadata": md}
         if outcome == "cancelled":
@@ -224,9 +297,11 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
 
     succeeded = False
     try:
-        async for ev in graph.astream_events(
+        # _heartbeat keeps the SSE alive while a tool blocks (approval waits can
+        # idle the stream for minutes); it also lets stop() land within ~10s.
+        async for ev in _heartbeat(graph.astream_events(
                 {"messages": compacted}, version="v2",
-                config={"recursion_limit": RECURSION_LIMIT}):
+                config={"recursion_limit": RECURSION_LIMIT})):
             if cancel_flag[0]:
                 rend = _reasoning_end()
                 if rend:
@@ -236,6 +311,10 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
                     yield end
                 yield _finish("cancelled")
                 return
+            if isinstance(ev, str):
+                # _heartbeat keepalive comment — forward verbatim, not an event.
+                yield ev
+                continue
             et = ev["event"]
             node = (ev.get("metadata") or {}).get("langgraph_node")
             if node != "agent" and node != "tools":
@@ -248,7 +327,13 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
                 if rc:
                     if state["reasoning_id"] is None:
                         state["reasoning_id"] = _fid()
-                        yield frame({"type": "REASONING_START", "messageId": state["reasoning_id"]})
+                        now_ms = int(time.time() * 1000)
+                        state["reasoning_started_at"] = now_ms
+                        if state["reasoning_first_at"] is None:
+                            state["reasoning_first_at"] = now_ms
+                        yield frame({"type": "REASONING_START", "messageId": state["reasoning_id"],
+                                     "metadata": {"reasoningStartedAt": now_ms}})
+                    state["reasoning_parts"].append(rc)
                     yield frame({"type": "REASONING_CONTENT", "messageId": state["reasoning_id"],
                                  "delta": rc})
                 content = getattr(chunk, "content", "")
@@ -278,22 +363,62 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
                     tcid = tc.get("id") or _fid()
                     name = tc.get("name") or ""
                     parent = state["last_text_id"] or _fid()
+                    # Wall-clock start for the "思考了 N 秒" timer: the client
+                    # uses it only when no REASONING_START opened one earlier,
+                    # i.e. exactly the narration-only case where the live run
+                    # fell back to client-side Date.now(). Replayed verbatim on
+                    # agent/connect, the duration survives a page refresh.
                     yield frame({"type": "TOOL_CALL_START", "toolCallId": tcid,
-                                 "toolCallName": name, "parentMessageId": parent})
+                                 "toolCallName": name, "parentMessageId": parent,
+                                 "metadata": {"reasoningStartedAt": int(time.time() * 1000)}})
                     yield frame({"type": "TOOL_CALL_ARGS", "toolCallId": tcid,
                                  "delta": json.dumps(tc.get("args", {}), ensure_ascii=False)})
                     yield frame({"type": "TOOL_CALL_END", "toolCallId": tcid})
+                    # Human-in-the-loop: gated tools ask the user before running.
+                    # The frame must go out before the tools node starts, because
+                    # the blocked tool only resumes once the user decides.
+                    # Only DANGEROUS exec commands gate: read-only ones (ls, cat,
+                    # git status, ...) run straight through — the tool enforces
+                    # the same check (command_safety.is_gated).
+                    if name in config.APPROVAL_TOOLS and command_safety.is_gated(name, tc.get("args") or {}):
+                        tc_args = tc.get("args") or {}
+                        approval.register(identity.user_id(), thread_id, tcid, name, tc_args)
+                        yield frame({"type": "TOOL_APPROVAL_REQUEST", "toolCallId": tcid,
+                                     "toolCallName": name, "args": tc_args})
+                    if name in config.QUESTION_TOOLS:
+                        tc_args = tc.get("args") or {}
+                        approval.register(identity.user_id(), thread_id, tcid, name, tc_args)
+                        yield frame({"type": "TOOL_QUESTION_REQUEST", "toolCallId": tcid,
+                                     "toolCallName": name, "args": tc_args})
             elif et == "on_tool_end" and node == "tools":
                 out = ev["data"].get("output")
                 tcid = getattr(out, "tool_call_id", "") or ""
+                tool_name = getattr(out, "name", "") or ""
                 content = getattr(out, "content", "")
-                if not isinstance(content, str):
+                raw_content = content
+                if isinstance(content, list):
+                    # Multimodal tool result (browser screenshots): the image
+                    # blocks go to the model only; the client gets the text.
+                    content = "".join(
+                        p.get("text", "") if isinstance(p, dict)
+                        else (p if isinstance(p, str) else "")
+                        for p in content)
+                elif not isinstance(content, str):
                     try:
                         content = json.dumps(content, ensure_ascii=False, default=str)
                     except Exception:
                         content = str(content)
                 yield frame({"type": "TOOL_CALL_RESULT", "messageId": _fid(),
                              "toolCallId": tcid, "content": content, "role": "tool"})
+                # Mirror the TODO checklist to the client as a dedicated frame
+                # (the conversation's TodoCard renders it live; frame-history
+                # replay keeps it fresh on reconnect). raw_content is the
+                # tool's dict before it was stringified for TOOL_CALL_RESULT.
+                if tool_name == "todo" and isinstance(raw_content, dict) \
+                        and isinstance(raw_content.get("todos"), list):
+                    yield frame({"type": "TODO_UPDATE",
+                                 "todos": raw_content["todos"],
+                                 "remaining": raw_content.get("remaining", 0)})
         end = _text_end()
         if end:
             yield end
@@ -307,11 +432,28 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
             yield rend
         if state["text_id"] is not None:
             yield frame({"type": "TEXT_MESSAGE_END", "messageId": state["text_id"]})
-        yield frame({"type": "RUN_ERROR", "message": str(e)})
+        # Same wall-clock close as _finish: an errored narration-only run would
+        # otherwise replay with its thinking timer collapsing to the replay
+        # instant ("思考了 1 秒").
+        yield frame({"type": "RUN_ERROR", "message": str(e),
+                     "metadata": {"reasoningEndedAt": int(time.time() * 1000)}})
     finally:
         # release the cancel slot on every exit path (finish / error / client abort)
         release_cancel(thread_id, cancel_flag)
+        # Unstick any approval-gated tool still waiting (run ended/cancelled).
+        approval.reject_all(identity.user_id(), thread_id)
 
     if succeeded:
-        # Best-effort conversation record (mirrors the record hook in the old backend).
-        await record_turn(identity.user_id(), thread_id, last_user_text(lc_msgs), state["final_text"])
+        uid = identity.user_id()
+        user_text = last_user_text(lc_msgs)
+        # Best-effort conversation record (mirrors the record hook in the old
+        # backend). The run's reasoning + its wall-clock bounds are persisted
+        # too, so agent/connect replay (after a refresh or restart) restores
+        # the thinking block with its real duration.
+        await record_turn(uid, thread_id, user_text, state["final_text"],
+                          reasoning="".join(state["reasoning_parts"]) or None,
+                          reasoning_started_at=state["reasoning_first_at"],
+                          reasoning_ended_at=state["reasoning_last_end_at"])
+        # Best-effort automatic long-term memory: capture durable personal facts
+        # into USER.md in the background (non-blocking, failures logged only).
+        fire_auto_remember(uid, user_text)

@@ -12,6 +12,7 @@ import os
 import re
 import shlex
 import subprocess
+import time
 from pathlib import Path
 
 from . import config
@@ -24,6 +25,7 @@ MAX_TIMEOUT_MS = 60_000
 MAX_BUFFER = 1024 * 1024
 TRUNCATE_AT = 4_000
 IMAGE_LABEL = "cortex.workspace-image"
+SPEC_LABEL = "cortex.workspace-spec"
 
 
 class WorkspaceError(Exception):
@@ -43,6 +45,68 @@ def container_name(user_id: str) -> str:
 
 def host_dir(user_id: str) -> Path:
     return config.WORKSPACE_BASE / user_id
+
+
+# ── Per-user storage cap ────────────────────────────────────────────────────
+# The host storage driver (overlayfs on ext4) can't cap a container's size,
+# so we measure it: the host workspace dir (the bind mount) plus the
+# container's writable layer (docker ps -s). Best-effort — a probe failure
+# counts as 0 so a measurement glitch never blocks work. Cached briefly so
+# back-to-back execs don't run du every time.
+_storage_cache: dict[str, tuple[float, int]] = {}
+_STORAGE_CACHE_TTL_S = 10.0
+
+
+def _parse_docker_size(s: str) -> int:
+    """Parse docker human sizes: '12.3MB (virtual 1.2GB)' -> 12.3MB bytes."""
+    m = re.match(r"([\d.]+)([BKMGT]?)\s*B?", s.strip())
+    if not m:
+        return 0
+    val = float(m.group(1))
+    mult = {"": 1, "B": 1, "K": 1024, "M": 1024 ** 2, "G": 1024 ** 3, "T": 1024 ** 4}
+    return int(val * mult[m.group(2).upper()])
+
+
+async def _workspace_storage_bytes(user_id: str) -> int:
+    """Approximate total user storage in bytes (host dir + writable layer)."""
+    now = time.monotonic()
+    hit = _storage_cache.get(user_id)
+    if hit and now - hit[0] < _STORAGE_CACHE_TTL_S:
+        return hit[1]
+    total = 0
+    directory = host_dir(user_id)
+    if directory.exists():
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "du", "-sB1", str(directory),
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=20)
+            total += int(out.decode().split()[0])
+        except Exception:
+            pass
+    name = container_name(user_id)
+    try:
+        r = await _docker(["ps", "-s", "--filter", f"name={name}", "--format", "{{.Size}}"],
+                          timeout=15)
+        if r["exit"] == 0 and r["stdout"].strip():
+            total += _parse_docker_size(r["stdout"].strip().splitlines()[0])
+    except Exception:
+        pass
+    _storage_cache[user_id] = (now, total)
+    return total
+
+
+async def _enforce_storage_limit(user_id: str, extra_bytes: int = 0) -> None:
+    """Raise WorkspaceError if the user is at/past the storage cap."""
+    limit = config.WS_STORAGE_LIMIT_BYTES
+    if limit <= 0:
+        return
+    total = await _workspace_storage_bytes(user_id)
+    if total + extra_bytes > limit:
+        gb = limit / 1024 ** 3
+        raise WorkspaceError(
+            f"工作区存储已达上限（{gb:.0f}GB，当前约 {total / 1024 ** 3:.1f}GB），"
+            f"请删除一些文件后再试。")
 
 
 def _truncate(s: str) -> str:
@@ -107,6 +171,13 @@ async def _container_image_version(name: str) -> str | None:
     return r["stdout"].strip() or None
 
 
+async def _container_spec_version(name: str) -> str | None:
+    r = await _docker(["inspect", "--format", f'{{index .Config.Labels "{SPEC_LABEL} }}', name])
+    if r["exit"] != 0:
+        return None
+    return r["stdout"].strip() or None
+
+
 async def _container_bind_source(name: str) -> str | None:
     fmt = '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}\n{{end}}{{end}}'
     r = await _docker(["inspect", "--format", fmt, name])
@@ -150,6 +221,16 @@ async def _create_container(name: str, directory: Path) -> None:
     create = await _docker([
         "run", "-d", "--name", name,
         "--label", f"{IMAGE_LABEL}={config.WS_IMAGE_VERSION}",
+        "--label", f"{SPEC_LABEL}={config.WS_CONTAINER_SPEC}",
+        # Resource limits: a user's (approved) command must not take down the
+        # host. Memory/CPU/PIDs cap the container; total storage (workspace
+        # dir + writable layer) is enforced app-side (see
+        # _enforce_storage_limit) because this host's storage driver can't set
+        # per-container size.
+        "--memory", config.WS_MEMORY_LIMIT,
+        "--memory-swap", config.WS_MEMORY_SWAP,
+        "--cpus", str(config.WS_CPU_LIMIT),
+        "--pids-limit", str(config.WS_PIDS_LIMIT),
         "-v", f"{directory}:{WORKDIR}",
         "-w", WORKDIR,
         "-e", "HOME=/home/workspace",
@@ -190,7 +271,8 @@ async def _migrate_workspace_user(name: str) -> None:
 
 async def _rebuild_if_stale(name: str, directory: Path, target: str) -> bool:
     ver = await _container_image_version(name)
-    if ver == target:
+    spec = await _container_spec_version(name)
+    if ver == target and spec == config.WS_CONTAINER_SPEC:
         return False
     bind = await _container_bind_source(name)
     if bind != str(directory):
@@ -279,6 +361,7 @@ async def exec_in_workspace(user_id: str, command: str, timeout_ms: int = DEFAUL
         raise WorkspaceError("empty command")
     await ensure_workspace(key)
     name = container_name(key)
+    await _enforce_storage_limit(key)
     t = min(timeout_ms or DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS)
     secs = max(1, round(t / 1000))
     started = asyncio.get_event_loop().time()
@@ -313,6 +396,7 @@ def sanitize_filename(name: str) -> str:
 async def upload_file(user_id: str, filename: str, data: bytes) -> dict:
     key = sanitize_user_id(user_id)
     await ensure_workspace(key)
+    await _enforce_storage_limit(key, len(data))
     safe = sanitize_filename(filename)
     dest = host_dir(key) / "uploads" / safe
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -384,6 +468,13 @@ async def read_workspace_file(user_id: str, rel_path: str) -> dict:
     if size > FILE_READ_MAX:
         return {"path": rel_path, "size": size, "notice": f"文件较大（{size} 字节），暂不预览"}
     data = abs_path.read_bytes()
+    # Preview only supports text: reject binaries (null bytes) and anything
+    # that is not valid UTF-8 (catches null-free binaries like some
+    # compressed/archived payloads, which would otherwise render as mojibake).
     if b"\x00" in data:
         return {"path": rel_path, "size": size, "notice": "二进制文件，暂不预览"}
-    return {"path": rel_path, "size": size, "content": data.decode("utf8", "replace")}
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return {"path": rel_path, "size": size, "notice": "二进制文件，暂不预览"}
+    return {"path": rel_path, "size": size, "content": text}

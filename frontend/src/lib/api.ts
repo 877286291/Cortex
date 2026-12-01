@@ -28,21 +28,48 @@ export type AguiEvent =
   | {type: "TEXT_MESSAGE_START"; messageId: string; role: "user" | "assistant"}
   | {type: "TEXT_MESSAGE_CONTENT"; messageId: string; delta: string}
   | {type: "TEXT_MESSAGE_END"; messageId: string}
-  | {type: "REASONING_START"; messageId: string}
+  | {
+      type: "REASONING_START";
+      messageId: string;
+      /** Wall-clock bounds (epoch ms) set by the backend — real on live runs
+       *  AND carried verbatim in agent/connect replay, so "思考了 N 秒"
+       *  survives a page refresh. */
+      metadata?: {reasoningStartedAt?: number; reasoningEndedAt?: number; reasoningDurationMs?: number};
+    }
   | {type: "REASONING_CONTENT"; messageId: string; delta: string}
-  | {type: "REASONING_END"; messageId: string}
-  | {type: "TOOL_CALL_START"; toolCallId: string; toolCallName: string; parentMessageId?: string}
+  | {
+      type: "REASONING_END";
+      messageId: string;
+      metadata?: {reasoningStartedAt?: number; reasoningEndedAt?: number; reasoningDurationMs?: number};
+    }
+  | {
+      type: "TOOL_CALL_START";
+      toolCallId: string;
+      toolCallName: string;
+      parentMessageId?: string;
+      /** Wall-clock start of the run's thinking block — used only when no
+       *  REASONING_START opened the timer earlier, so narration-only runs
+       *  keep their real "思考了 N 秒" across a page-refresh replay. */
+      metadata?: {reasoningStartedAt?: number};
+    }
   | {type: "TOOL_CALL_ARGS"; toolCallId: string; delta: string}
   | {type: "TOOL_CALL_END"; toolCallId: string}
   | {type: "TOOL_CALL_RESULT"; messageId: string; toolCallId: string; content: string; role?: "tool"}
+  | {type: "TOOL_APPROVAL_REQUEST"; toolCallId: string; toolCallName: string; args?: unknown}
+  | {type: "TOOL_QUESTION_REQUEST"; toolCallId: string; toolCallName: string; args?: unknown}
+  | {type: "TODO_UPDATE"; todos: TodoItem[]; remaining?: number}
   | {
       type: "RUN_FINISHED";
       threadId?: string;
       runId?: string;
       outcome?: {type: string};
-      metadata?: {mastra?: {finishReason?: string}};
+      /** Wall-clock end of the run's thinking activity — closes the
+       *  "思考了 N 秒" timer with the real time on replay (narration-only
+       *  runs have no REASONING_END carrying it). Ignored when the timer is
+       *  already closed. */
+      metadata?: {mastra?: {finishReason?: string}; reasoningEndedAt?: number};
     }
-  | {type: "RUN_ERROR"; message: string};
+  | {type: "RUN_ERROR"; message: string; metadata?: {reasoningEndedAt?: number}};
 
 /** A message in the AG-UI history sent back to the backend on each run. */
 export type AguiMessage =
@@ -136,6 +163,34 @@ export const agui = {
     );
   },
 
+  /** Approve or reject a pending tool call (human-in-the-loop). */
+  async decideApproval(threadId: string, toolCallId: string, approved: boolean): Promise<boolean> {
+    const res = await fetch("/agent/tool-approval", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({threadId, toolCallId, approved}),
+    });
+    const data = (await res.json().catch(() => null)) as {ok?: boolean; error?: string} | null;
+    if (!res.ok) throw new Error(data?.error ?? `授权请求失败 (${res.status})`);
+    return Boolean(data?.ok);
+  },
+
+  /** Answer a pending multiple-choice question (question card on a tool row). */
+  async decideQuestion(
+    threadId: string,
+    toolCallId: string,
+    answer: {selected: string[]; custom?: string},
+  ): Promise<boolean> {
+    const res = await fetch("/agent/tool-question", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({threadId, toolCallId, answer}),
+    });
+    const data = (await res.json().catch(() => null)) as {ok?: boolean; error?: string} | null;
+    if (!res.ok) throw new Error(data?.error ?? `回答提交失败 (${res.status})`);
+    return Boolean(data?.ok);
+  },
+
   /** Ask the backend to stop the active run for a thread. */
   async stop(threadId: string): Promise<void> {
     try {
@@ -202,6 +257,12 @@ export const authApi = {
 
 // ── Workspace ──────────────────────────────────────────────────────────────
 
+/** One step of the user's TODO checklist (wire format, mirrors backend stores.py). */
+export interface TodoItem {
+  text: string;
+  status: "pending" | "in_progress" | "done";
+}
+
 /** One node of the user workspace directory tree (GET /workspace/me/tree). */
 export interface WorkspaceTreeNode {
   name: string;
@@ -248,7 +309,13 @@ export const workspaceApi = {
     const data = (await res.json().catch(() => null)) as
       | ({path?: string; size?: number; content?: string; notice?: string} & {error?: string})
       | null;
-    if (!res.ok) throw new Error(data?.error ?? `读取文件失败 (${res.status})`);
+    if (!res.ok) {
+      const err = new Error(data?.error ?? `读取文件失败 (${res.status})`) as Error & {
+        status?: number;
+      };
+      err.status = res.status;
+      throw err;
+    }
     return {
       path: data?.path ?? path,
       size: data?.size ?? 0,
@@ -288,6 +355,56 @@ export const workspaceApi = {
       throw new Error(data?.error ?? `上传失败 (${res.status})`);
     }
     return {path: data.path};
+  },
+  /** Create an empty file in the user's workspace: { path: "rel/path.txt" }. */
+  async createFile(path: string): Promise<{path: string}> {
+    const res = await fetch("/workspace/me/files/create", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({path}),
+    });
+    const data = (await res.json().catch(() => null)) as
+      | {ok?: boolean; path?: string; error?: string}
+      | null;
+    if (!res.ok || !data?.ok) throw new Error(data?.error ?? `创建文件失败 (${res.status})`);
+    return {path: data.path ?? path};
+  },
+  /** Create a directory in the user's workspace: { path: "rel/newdir" }. */
+  async createDir(path: string): Promise<{path: string}> {
+    const res = await fetch("/workspace/me/files/dir", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({path}),
+    });
+    const data = (await res.json().catch(() => null)) as
+      | {ok?: boolean; path?: string; error?: string}
+      | null;
+    if (!res.ok || !data?.ok) throw new Error(data?.error ?? `创建文件夹失败 (${res.status})`);
+    return {path: data.path ?? path};
+  },
+  /** Delete a file or directory (recursively) from the user's workspace. */
+  async deleteFile(path: string): Promise<{path: string}> {
+    const res = await fetch(`/workspace/me/files?path=${encodeURIComponent(path)}`, {
+      method: "DELETE",
+    });
+    const data = (await res.json().catch(() => null)) as
+      | {ok?: boolean; path?: string; error?: string}
+      | null;
+    if (!res.ok || !data?.ok) throw new Error(data?.error ?? `删除失败 (${res.status})`);
+    return {path: data.path ?? path};
+  },
+  /** Move a file or directory inside the user's workspace: { from, to }. */
+  async moveFile(from: string, to: string): Promise<{from: string; to: string}> {
+    const res = await fetch("/workspace/me/files/move", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({from, to}),
+    });
+    const data = (await res.json().catch(() => null)) as
+      | {ok?: boolean; from?: string; to?: string; error?: string}
+      | null;
+    if (!res.ok || !data?.ok) throw new Error(data?.error ?? `移动失败 (${res.status})`);
+    return {from: data.from ?? from, to: data.to ?? to};
   },
   /** Delete one conversation thread from the backend store. */
   async deleteThread(threadId: string): Promise<{deleted: number}> {

@@ -38,7 +38,7 @@ def _extract_evidence(text, tokens, max_lines=12):
         score = sum(1 for t in tokens if t in low)
         scored.append({"line": line, "score": score})
     scored.sort(key=lambda s: (-s["score"], len(s["line"])))
-    kept = {s["line"] for s in scored if s["score"] > 0}[:max_lines]
+    kept = {s["line"] for s in scored if s["score"] > 0}
     ordered = [l for l in lines if l in kept][:max_lines]
     return "\n".join(ordered) if ordered else "\n".join(lines[:4])
 

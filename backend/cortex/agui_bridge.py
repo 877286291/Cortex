@@ -17,7 +17,7 @@ from typing import AsyncIterator, Optional
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from . import identity, stores
+from . import approval, identity, stores
 from .acting import resolve_identity
 from .agents.coordinator import frame, request_stop, run as run_agent
 
@@ -86,7 +86,8 @@ def _info_response() -> dict:
             "identity": {"type": "mastra", "name": _AGENT_ID},
             "tools": {"supported": True, "clientProvided": True},
             "reasoning": {"streaming": True},
-            "humanInTheLoop": {"supported": True, "interrupts": True, "approvals": True},
+            "humanInTheLoop": {"supported": True, "interrupts": True, "approvals": True,
+                               "questions": True},
         },
     }
     return {
@@ -112,6 +113,41 @@ def _text_message_frames(message_id: str, role: str, text: str) -> list[dict]:
         {"type": "TEXT_MESSAGE_CONTENT", "messageId": message_id, "delta": text},
         {"type": "TEXT_MESSAGE_END", "messageId": message_id},
     ]
+
+
+def _assistant_turn_frames(message_id: str, turn: dict) -> list[dict]:
+    """Frames for one durable assistant turn: its reasoning block first, then text.
+
+    Reconstructed from the JSONL record once the in-memory frame buffer is
+    gone (backend restart). The REASONING_* frames carry the run's original
+    wall-clock bounds so the client restores the real "思考了 N 秒" instead of
+    timing the instant replay. Mirrors the live ordering (reasoning -> text,
+    distinct message ids) so the render matches a live run.
+    """
+    frames: list[dict] = []
+    reasoning = (turn.get("reasoning") or "").strip()
+    if reasoning:
+        md: dict = {}
+        started = turn.get("reasoningStartedAt") or 0
+        ended = turn.get("reasoningEndedAt") or 0
+        if started:
+            md["reasoningStartedAt"] = int(started)
+        if ended:
+            md["reasoningEndedAt"] = int(ended)
+        rmid = f"{message_id}-r"
+        start_ev = {"type": "REASONING_START", "messageId": rmid}
+        end_ev = {"type": "REASONING_END", "messageId": rmid}
+        if md:
+            start_ev["metadata"] = dict(md)
+            end_ev["metadata"] = dict(md)
+        frames.extend([
+            start_ev,
+            {"type": "REASONING_CONTENT", "messageId": rmid, "delta": reasoning},
+            end_ev,
+        ])
+    if (turn.get("text") or "").strip():
+        frames.extend(_text_message_frames(message_id, "assistant", turn["text"]))
+    return frames
 
 
 def _user_turn_frames(run_input: dict) -> list[dict]:
@@ -147,7 +183,11 @@ async def _seed_history_from_store(thread_id: str) -> None:
         return
     frames: list[dict] = []
     for i, turn in enumerate(await asyncio.to_thread(stores.thread_turns, uid, thread_id), 1):
-        frames.extend(_text_message_frames(f"hist-{i}", turn["role"], turn["text"]))
+        if turn["role"] == "user":
+            if (turn.get("text") or "").strip():
+                frames.extend(_text_message_frames(f"hist-{i}", "user", turn["text"]))
+        else:
+            frames.extend(_assistant_turn_frames(f"hist-{i}", turn))
     if frames:
         HISTORY.append(thread_id, frames)
 
@@ -189,13 +229,14 @@ async def _connect_stream(thread_id: str, _run_id: str) -> AsyncIterator[str]:
         msg_id += 1
         mid = f"hist-{msg_id}"
         if turn["role"] == "user":
+            if not (turn.get("text") or "").strip():
+                continue
             yield frame({"type": "TEXT_MESSAGE_START", "messageId": mid, "role": "user"})
             yield frame({"type": "TEXT_MESSAGE_CONTENT", "messageId": mid, "delta": turn["text"]})
             yield frame({"type": "TEXT_MESSAGE_END", "messageId": mid})
         else:
-            yield frame({"type": "TEXT_MESSAGE_START", "messageId": mid, "role": "assistant"})
-            yield frame({"type": "TEXT_MESSAGE_CONTENT", "messageId": mid, "delta": turn["text"]})
-            yield frame({"type": "TEXT_MESSAGE_END", "messageId": mid})
+            for ev in _assistant_turn_frames(mid, turn):
+                yield frame(ev)
 
 
 @router.post("/copilotkit")
@@ -256,3 +297,62 @@ async def _empty_sse() -> AsyncIterator[str]:
     """No suggestions — an empty (immediately-closed) SSE stream."""
     if False:  # pragma: no cover - makes this an empty async generator
         yield ""
+
+
+# ── Tool approval decision (human-in-the-loop) ─────────────────────────────
+@router.post("/agent/tool-approval")
+async def tool_approval(request: Request):
+    """The user approved/rejected a pending tool call (Approve/Reject card).
+
+    Body: {threadId, toolCallId, approved}. Resolves the pending entry so the
+    blocked tool resumes (or returns a rejection result to the model).
+    """
+    ident = resolve_identity(request)
+    if ident is None:
+        return JSONResponse({"error": "authentication_required",
+                             "message": "登录已过期或未登录，请先登录"}, status_code=401)
+    uid, uname, authed = ident
+    identity.set_identity(uid, uname, authed)
+    body = _parse_envelope(await request.body())
+    ok = approval.resolve(
+        uid,
+        str(body.get("threadId") or "").strip(),
+        str(body.get("toolCallId") or "").strip(),
+        bool(body.get("approved")),
+    )
+    return JSONResponse({"ok": ok})
+
+
+# ── User-question answer (human-in-the-loop multiple choice) ───────────────
+@router.post("/agent/tool-question")
+async def tool_question(request: Request):
+    """The user answered a pending multiple-choice question (question card).
+
+    Body: {threadId, toolCallId, answer: {selected: [labels], custom?}}.
+    Empty `selected` means the user skipped/dismissed — the blocked tool
+    resumes with an "unanswered" result.
+    """
+    ident = resolve_identity(request)
+    if ident is None:
+        return JSONResponse({"error": "authentication_required",
+                             "message": "登录已过期或未登录，请先登录"}, status_code=401)
+    uid, uname, authed = ident
+    identity.set_identity(uid, uname, authed)
+    body = _parse_envelope(await request.body())
+    answer = body.get("answer")
+    selected = answer.get("selected") if isinstance(answer, dict) else None
+    if not isinstance(selected, list):
+        selected = []
+    selected = [str(x) for x in selected if str(x).strip()][:20]
+    custom = answer.get("custom") if isinstance(answer, dict) else None
+    custom = str(custom).strip()[:2000] if custom else None
+    payload: dict = {"selected": selected}
+    if custom:
+        payload["custom"] = custom
+    ok = approval.resolve(
+        uid,
+        str(body.get("threadId") or "").strip(),
+        str(body.get("toolCallId") or "").strip(),
+        payload,
+    )
+    return JSONResponse({"ok": ok})

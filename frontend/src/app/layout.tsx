@@ -6,8 +6,8 @@ import {CortexProvider} from "../lib/cortex-context";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  description: "基于 HeroUI Pro 构建的对话式聊天起步模板。",
-  title: "HeroUI Pro - 聊天模板",
+  description: "对话式 AI 助手，在隔离工作区中执行命令、读写文件、联网搜索。",
+  title: "Cortex",
 };
 
 export default function RootLayout({children}: {children: ReactNode}) {

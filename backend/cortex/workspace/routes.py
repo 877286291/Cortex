@@ -1,6 +1,8 @@
 """Workspace + admin HTTP routes (port of src/workspace/routes.ts).
 
     POST /workspace/:userId/files           multipart `file`  -> 201 {ok,user,path,bytes}
+    DELETE /workspace/:userId/files?path=rel                -> {ok,user,path}     (auth)
+    POST /workspace/:userId/files/move     {from,to}        -> {ok,user,from,to}   (auth)
     GET  /workspace/:userId/files                       -> {user,files:[{name,size}]}
     GET  /workspace/:userId/tree?depth=n                -> {user,tree:[...]}   (auth)
     GET  /workspace/:userId/file?path=rel               -> FilePreview          (auth)
@@ -17,6 +19,7 @@ from __future__ import annotations
 import hmac
 import json
 import re
+import shutil
 import urllib.parse
 
 import asyncio
@@ -149,6 +152,68 @@ async def create_dir(request: Request, user_id: str):
         return _json({"error": e.args[0]}, e.status)
     except WorkspaceError as e:
         return _json({"error": e.args[0] if e.args else "mkdir failed"}, 400)
+    except Exception as e:  # noqa: BLE001
+        return _json({"error": str(e)}, 500)
+
+
+@router.delete("/workspace/{user_id}/files")
+async def delete_file(request: Request, user_id: str, path: str = Query("")):
+    """Delete a file or directory (recursively): ?path=rel/path."""
+    try:
+        uid = _require_auth_user(request)
+        from ..workspace_sandbox import host_dir
+        target = _resolve_workspace_file(uid, path)
+        if target == host_dir(uid).resolve():
+            raise _Err("cannot delete the workspace root", 400)
+        if not target.exists():
+            raise _Err("not found", 404)
+        if target.is_dir():
+            shutil.rmtree(target)
+        else:
+            target.unlink()
+        return _json({"ok": True, "user": uid, "path": (path or "").strip().lstrip("/")}, 200)
+    except _Err as e:
+        return _json({"error": e.args[0]}, e.status)
+    except WorkspaceError as e:
+        return _json({"error": e.args[0] if e.args else "delete failed"}, 400)
+    except Exception as e:  # noqa: BLE001
+        return _json({"error": str(e)}, 500)
+
+
+@router.post("/workspace/{user_id}/files/move")
+async def move_file(request: Request, user_id: str):
+    """Move a file or directory inside the workspace: { from, to } (both relative)."""
+    try:
+        uid = _require_auth_user(request)
+        from ..workspace_sandbox import host_dir
+        body = await _safe_json(request)
+        src = _resolve_workspace_file(uid, body.get("from", ""))
+        dst = _resolve_workspace_file(uid, body.get("to", ""))
+        root = host_dir(uid).resolve()
+        if src == root:
+            raise _Err("cannot move the workspace root", 400)
+        if not src.exists():
+            raise _Err("not found", 404)
+        if dst.exists():
+            raise _Err("target already exists", 409)
+        if not dst.parent.exists():
+            raise _Err("target parent not found", 400)
+        if src.is_dir() and (dst == src or src in dst.parents):
+            raise _Err("cannot move a directory into its own subtree", 400)
+        shutil.move(str(src), str(dst))
+        return _json(
+            {
+                "ok": True,
+                "user": uid,
+                "from": (body.get("from") or "").strip().lstrip("/"),
+                "to": (body.get("to") or "").strip().lstrip("/"),
+            },
+            200,
+        )
+    except _Err as e:
+        return _json({"error": e.args[0]}, e.status)
+    except WorkspaceError as e:
+        return _json({"error": e.args[0] if e.args else "move failed"}, 400)
     except Exception as e:  # noqa: BLE001
         return _json({"error": str(e)}, 500)
 

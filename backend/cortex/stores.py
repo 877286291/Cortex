@@ -245,6 +245,9 @@ _CONV_FILE = "conversations.jsonl"
 CONV_MAX_FILE_BYTES = 2 * 1024 * 1024
 CONV_MAX_RECORDS = 4000
 CONV_MAX_TEXT = 2000
+# Reasoning is verbose raw chain-of-thought; cap it (the UI clamps display
+# anyway) so one long-thinking run can't dominate the 2MB conversation file.
+CONV_MAX_REASONING = 8000
 CONV_MAX_RESULT_BYTES = 1024 * 1024
 
 _dedupe: dict[str, float] = {}
@@ -275,10 +278,12 @@ def _clamp(s: str) -> str:
     return t[:CONV_MAX_TEXT]
 
 
-def record_conversation(user_id: str, thread_id=None, user_text=None, assistant_text=None) -> None:
+def record_conversation(user_id: str, thread_id=None, user_text=None, assistant_text=None,
+                        reasoning=None, reasoning_started_at=None, reasoning_ended_at=None) -> None:
     user_text = _clamp(user_text or "")
     assistant_text = _clamp(assistant_text or "")
-    if not user_text and not assistant_text:
+    reasoning = (reasoning or "").strip()[:CONV_MAX_REASONING]
+    if not user_text and not assistant_text and not reasoning:
         return
     try:
         p = _conv_path(user_id)
@@ -289,8 +294,18 @@ def record_conversation(user_id: str, thread_id=None, user_text=None, assistant_
     lines = []
     if user_text and _should_record(user_id, user_text):
         lines.append(json.dumps({"t": t, "threadId": thread_id, "role": "user", "text": user_text}, ensure_ascii=False))
-    if assistant_text:
-        lines.append(json.dumps({"t": t + 1, "threadId": thread_id, "role": "assistant", "text": assistant_text}, ensure_ascii=False))
+    if assistant_text or reasoning:
+        rec = {"t": t + 1, "threadId": thread_id, "role": "assistant", "text": assistant_text}
+        # Persisted reasoning + wall-clock bounds (epoch ms) let agent/connect
+        # replay restore the thinking block with its real duration after a
+        # backend restart (the in-memory frame buffer is gone then).
+        if reasoning:
+            rec["reasoning"] = reasoning
+        if reasoning_started_at:
+            rec["reasoningStartedAt"] = int(reasoning_started_at)
+        if reasoning_ended_at:
+            rec["reasoningEndedAt"] = int(reasoning_ended_at)
+        lines.append(json.dumps(rec, ensure_ascii=False))
     if not lines:
         return
     try:
@@ -333,9 +348,15 @@ def thread_turns(user_id: str, thread_id: str, limit: int = 400) -> list[dict]:
                     continue
                 role = e.get("role")
                 text = e.get("text") or ""
-                if role not in ("user", "assistant") or not text:
+                reasoning = e.get("reasoning") or ""
+                if role not in ("user", "assistant"):
                     continue
-                turns.append({"role": role, "text": text, "t": e.get("t") or 0})
+                if not text and not (role == "assistant" and reasoning):
+                    continue
+                turns.append({"role": role, "text": text, "t": e.get("t") or 0,
+                              "reasoning": reasoning,
+                              "reasoningStartedAt": e.get("reasoningStartedAt") or 0,
+                              "reasoningEndedAt": e.get("reasoningEndedAt") or 0})
         return turns[-limit:]
     except Exception:
         return []

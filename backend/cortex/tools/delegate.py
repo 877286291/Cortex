@@ -15,13 +15,20 @@ from ..tools.web import webSearch, fetchWeb
 from ..tools.datetime_tool import date
 from ..tools.unit_calc import unit, calculator
 from ..tools.exec_tool import exec as exec_tool
+from ..tools.file_tools import read, write, edit, glob, grep
 
 WORKER_INSTRUCTIONS = (
     "You are a focused worker sub-agent of the Cortex platform. You receive exactly ONE "
     "self-contained sub-task. Use your tools to do it well and return a concise, "
     "self-contained answer. Verify facts with tools before stating them. Answer in the same "
-    "language as the sub-task. Be concise. Do NOT ask the user anything."
+    "language as the sub-task. Be concise. Do NOT ask the user anything. "
+    "Your file tools (read/write/edit/glob/grep) address the user's workspace by relative "
+    "path; your exec tool runs bash in that workspace (working dir /home/workspace)."
 )
+
+# Tools available to every sub-agent (researchTask / subtasks workers).
+WORKER_TOOLS = [webSearch, fetchWeb, date, unit, calculator, exec_tool,
+                read, write, edit, glob, grep]
 
 
 async def _run_agent(prompt: str, tools, instructions: str) -> str:
@@ -60,8 +67,7 @@ async def researchTask(task: str) -> dict:
         "You are a precise specialist. Answer ONE focused task using your tools when they help. "
         "Verify with tool output before stating facts or numbers. Be concise."
     )
-    tools = [webSearch, fetchWeb, date, unit, calculator, exec_tool]
-    return {"answer": await _run_agent(task, tools, analyst_prompt)}
+    return {"answer": await _run_agent(task, WORKER_TOOLS, analyst_prompt)}
 
 
 @tool
@@ -74,11 +80,10 @@ async def subtasks(tasks: list[dict]) -> dict:
         tasks: 2-5 independent sub-tasks, each {task: str} with full context included.
     """
     tasks = tasks[:5]
-    worker_tools = [webSearch, fetchWeb, date, unit, calculator, exec_tool]
 
     async def run_one(i, t):
         try:
-            answer = await _run_agent(t.get("task", ""), worker_tools, WORKER_INSTRUCTIONS)
+            answer = await _run_agent(t.get("task", ""), WORKER_TOOLS, WORKER_INSTRUCTIONS)
             return {"index": i + 1, "task": t.get("task", ""), "ok": True, "answer": answer}
         except Exception as e:
             return {"index": i + 1, "task": t.get("task", ""), "ok": False,

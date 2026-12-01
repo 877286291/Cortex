@@ -5,7 +5,14 @@ import type {ChatStatus} from "@heroui-pro/react";
 import type {AguiMessage} from "../lib/api";
 import type {LiveMessage} from "../lib/agui-chat";
 import {agui, workspaceApi} from "../lib/api";
-import {applyAguiEvent, deriveThreadMeta, finalizeAll, toAguiHistory} from "../lib/agui-chat";
+import {
+  applyAguiEvent,
+  clearStaleApprovals,
+  deriveThreadMeta,
+  finalizeAll,
+  setToolState,
+  toAguiHistory,
+} from "../lib/agui-chat";
 import {useCortex} from "../lib/cortex-context";
 import {takePendingChat} from "../lib/pending-chat";
 import {useCallback, useEffect, useRef, useState} from "react";
@@ -30,6 +37,10 @@ export interface UseCortexChatResult {
   isBusy: boolean;
   send: (text: string, files: File[]) => Promise<void>;
   stop: () => void;
+  /** Approve/reject a pending tool call (Approve/Reject card on a tool row). */
+  decideApproval: (toolCallId: string, approved: boolean) => void;
+  /** Answer a pending multiple-choice question (question card on a tool row). */
+  decideQuestion: (toolCallId: string, answer: {selected: string[]; custom?: string}) => void;
 }
 
 /**
@@ -99,7 +110,8 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
       }, controller.signal)
       .then(() => {
         if (cancelled) return;
-        update(finalizeAll(messagesRef.current));
+        // Approvals can never outlive the page load that started the run.
+        update(clearStaleApprovals(finalizeAll(messagesRef.current)));
         setReplaying(false);
         // A first turn stashed by the /new page rides along with the navigation.
         const pending = takePendingChat(threadId);
@@ -130,6 +142,7 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
         attachments: files.map((f) => ({name: f.name, mimeType: f.type || undefined})),
         tools: [],
         reasoning: "",
+        narration: [],
         status: "complete",
       };
 
@@ -163,6 +176,7 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
         text: "",
         tools: [],
         reasoning: "",
+        narration: [],
         status: "streaming",
       };
       update([...messagesRef.current, userMsg, thinking]);
@@ -181,6 +195,9 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
         await agui.run(
           {threadId, runId: newId("run"), messages: history},
           (ev) => {
+            // A stale stream (user navigated away) must not write into the
+            // new thread's buffer — TODO_UPDATE included, since the card is
+            // per-thread now.
             if (isStale()) return;
             if (!started) {
               started = true;
@@ -230,7 +247,53 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
     void agui.stop(threadRef.current);
   }, []);
 
+  // ── Approve / reject a pending tool call ─────────────────────────────────
+  const decidingRef = useRef<Set<string>>(new Set());
+  const decideApproval = useCallback(
+    (toolCallId: string, approved: boolean) => {
+      if (decidingRef.current.has(toolCallId)) return;
+      decidingRef.current.add(toolCallId);
+      // Optimistic: the card switches to a plain waiting state at once; the
+      // backend's TOOL_CALL_RESULT (executed or rejected) lands right after.
+      update(setToolState(messagesRef.current, toolCallId, "input-available"));
+      agui
+        .decideApproval(threadRef.current, toolCallId, approved)
+        .catch((err: unknown) => {
+          // Roll back so the user can retry the click.
+          update(setToolState(messagesRef.current, toolCallId, "requires-action"));
+          setError(err instanceof Error ? err.message : "授权请求失败，请重试。");
+        })
+        .finally(() => {
+          decidingRef.current.delete(toolCallId);
+        });
+    },
+    [update],
+  );
+
+  // ── Answer a pending multiple-choice question ───────────────────────────
+  const answeringRef = useRef<Set<string>>(new Set());
+  const decideQuestion = useCallback(
+    (toolCallId: string, answer: {selected: string[]; custom?: string}) => {
+      if (answeringRef.current.has(toolCallId)) return;
+      answeringRef.current.add(toolCallId);
+      // Optimistic: the card switches to a plain waiting state at once; the
+      // backend's TOOL_CALL_RESULT (the user's choice) lands right after.
+      update(setToolState(messagesRef.current, toolCallId, "input-available"));
+      agui
+        .decideQuestion(threadRef.current, toolCallId, answer)
+        .catch((err: unknown) => {
+          // Roll back so the user can retry the click.
+          update(setToolState(messagesRef.current, toolCallId, "requires-question"));
+          setError(err instanceof Error ? err.message : "回答提交失败，请重试。");
+        })
+        .finally(() => {
+          answeringRef.current.delete(toolCallId);
+        });
+    },
+    [update],
+  );
+
   const isBusy = status === "submitted" || status === "streaming";
 
-  return {messages, status, error, replaying, isBusy, send, stop};
+  return {messages, status, error, replaying, isBusy, send, stop, decideApproval, decideQuestion};
 }

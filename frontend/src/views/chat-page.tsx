@@ -13,7 +13,8 @@ export interface ChatPageProps {
 }
 
 export function ChatPage({threadId}: ChatPageProps) {
-  const {messages, status, error, replaying, send, stop} = useCortexChat(threadId);
+  const {messages, status, error, replaying, send, stop, decideApproval, decideQuestion} =
+    useCortexChat(threadId);
   const uiMessages = toUiMessages(messages);
 
   return (
@@ -44,7 +45,12 @@ export function ChatPage({threadId}: ChatPageProps) {
             ) : null}
 
             {uiMessages.map((message) => (
-              <ThreadMessage key={message.id} message={message} />
+              <ThreadMessage
+                key={message.id}
+                message={message}
+                onQuestionAnswer={decideQuestion}
+                onToolApproval={decideApproval}
+              />
             ))}
           </div>
           <ChatConversation.ScrollAnchor />

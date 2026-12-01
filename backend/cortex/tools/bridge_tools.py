@@ -5,6 +5,8 @@ import re
 
 from langchain_core.tools import tool
 
+from .. import approval, identity
+
 MAX_HTML = 40_000
 _LINK_RE = re.compile(r"^https?://", re.I)
 
@@ -52,15 +54,35 @@ async def present_files(items: list[dict]) -> dict:
 
 @tool
 async def askUserQuestion(question: str, options: list[str], allow_multiple: bool = False) -> dict:
-    """Ask the user a structured multiple-choice question with tappable options. Use ONLY when
-    genuinely blocked on a decision that belongs to the user and the answers are a small discrete
-    set. Wait for the selection before acting.
+    """Ask the user a multiple-choice question and WAIT for their answer before continuing.
+    The question appears as an option card in the chat; the user taps one option (or types a
+    custom answer) and the result is returned here.
+
+    Use ONLY when you are genuinely blocked on a decision that belongs to the user: the request
+    is ambiguous, key information is missing, or several valid approaches lead to different
+    outcomes. Offer 2-6 concrete options as short labels. Do NOT use it for small talk, for
+    confirming work you can just do, or to avoid doing work.
 
     Args:
         question: The question, written so it makes sense on its own.
         options: 2-6 discrete answer options (each a short label).
         allow_multiple: Allow picking more than one option (default false).
+
+    Returns:
+        {"answered": true, "selected": [labels], "custom": "typed text" or null} when the user
+        answered; {"answered": false, ...} when they skipped it, closed the chat, or the wait
+        timed out — then pick a sensible default and continue, or ask in plain text.
     """
-    return {"kind": "ask",
-            "status": f"已向用户展示选择题「{question}」，含 {len(options)} 个选项。等待用户选择后再继续。",
-            "question": question, "options": options, "allow_multiple": allow_multiple}
+    uid = identity.user_id()
+    tid = identity.thread_id()
+    answer = await approval.wait_answer(uid, tid, "askUserQuestion",
+                                        {"question": question, "options": options})
+    if answer is None:
+        return {"answered": False,
+                "message": "The user did not answer (skipped, closed the chat, or the wait timed "
+                           "out). Pick a sensible default and continue, or ask in plain text."}
+    return {
+        "answered": True,
+        "selected": [str(x) for x in (answer.get("selected") or [])],
+        "custom": str(answer["custom"]).strip() if answer.get("custom") else None,
+    }

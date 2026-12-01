@@ -158,11 +158,14 @@ def last_user_text(messages: list) -> str:
 
 
 async def record_turn(user_id: str | None, thread_id: str | None, user_text: str,
-                      assistant_text: str) -> None:
+                      assistant_text: str, reasoning: str | None = None,
+                      reasoning_started_at: int | None = None,
+                      reasoning_ended_at: int | None = None) -> None:
     if not user_id:
         return
     try:
         await asyncio.to_thread(stores.record_conversation, user_id,
-                                thread_id, user_text, assistant_text)
+                                thread_id, user_text, assistant_text,
+                                reasoning, reasoning_started_at, reasoning_ended_at)
     except Exception as e:
         print(f"[conversation-store] record failed: {e}")

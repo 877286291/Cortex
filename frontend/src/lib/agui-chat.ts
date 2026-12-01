@@ -1,16 +1,16 @@
 "use client";
 
-import type {ToolPartState} from "@heroui-pro/react/chat-tool";
-
-import type {AguiEvent, AguiMessage} from "./api";
+import type {AguiEvent, AguiMessage, TodoItem} from "./api";
 import type {
   ChatMessage,
   ChatMessageAttachment,
   ChatMessageReasoning,
+  ChatMessageReasoningStep,
   ChatMessageSource,
   ChatMessageSourceGroup,
   ChatMessageTool,
   ChatMessageToolGroup,
+  ToolUiState,
 } from "../data/chat";
 import {DEFAULT_AVATAR} from "../data/chat";
 import {chatStrings} from "../i18n/strings";
@@ -19,9 +19,12 @@ import {chatStrings} from "../i18n/strings";
  * Local chat state driven by AG-UI events.
  *
  * One `LiveMessage` per `TEXT_MESSAGE_START` (user or assistant). Tool calls
- * attach to the most recent assistant message of the current run — matching
- * how the backend emits them (preamble text, then tool calls, then the
- * follow-up answer as a separate text message).
+ * attach to the run's single "activity" message. The backend emits each
+ * ReAct turn's preamble text as its own `TEXT_MESSAGE`, so a multi-step run
+ * would otherwise render one bubble per turn; the preamble of a turn that
+ * turns out to call tools is folded into the activity block's `narration`
+ * (rendered as ChainOfThought steps) — leaving one thinking block plus the
+ * final answer per reply, matching the template convention.
  */
 
 export interface ToolCallState {
@@ -31,7 +34,7 @@ export interface ToolCallState {
   input?: unknown;
   output?: string;
   errorText?: string;
-  state: ToolPartState;
+  state: ToolUiState;
 }
 
 export interface LiveMessage {
@@ -45,6 +48,19 @@ export interface LiveMessage {
   tools: ToolCallState[];
   /** Accumulated chain-of-thought (model `reasoning_content`). */
   reasoning: string;
+  /**
+   * Folded intermediate narration lines: each ReAct turn's preamble text
+   * (the model's "I will now do X" message) is moved here when that turn
+   * turns out to call tools, so it renders as a ChainOfThought step inside
+   * the run's activity block instead of as a separate bubble.
+   */
+  narration: string[];
+  /**
+   * The agent's TODO checklist (latest TODO_UPDATE of this run), rendered as
+   * a card inside this activity message. The raw `todo` tool call is hidden
+   * in favor of the card (see toUiTools).
+   */
+  todos?: TodoItem[];
   /** Live-run timing for the "Thought for Ns" trigger (absent on replay). */
   reasoningStartAt?: number;
   reasoningEndAt?: number;
@@ -53,7 +69,12 @@ export interface LiveMessage {
 }
 
 function blankAssistant(id: string): LiveMessage {
-  return {id, role: "assistant", text: "", tools: [], reasoning: "", status: "streaming"};
+  return {id, role: "assistant", text: "", tools: [], reasoning: "", narration: [], status: "streaming"};
+}
+
+/** Id for defensively created messages (reducer has no caller-provided id). */
+function genId(prefix: string): string {
+  return `${prefix}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 /**
@@ -119,9 +140,27 @@ export function applyAguiEvent(msgs: LiveMessage[], ev: AguiEvent): LiveMessage[
       return msgs;
     }
 
+    case "TODO_UPDATE": {
+      // Attach the checklist to this run's activity message so the
+      // conversation renders it as a live card; frame-history replay
+      // rebuilds the same card per run. The todo tool's TOOL_CALL_START
+      // creates the activity before its result, so the index is normally
+      // already set — the defensive branch only guards truncated replays.
+      const todos = Array.isArray(ev.todos) ? ev.todos : [];
+      if (runActivityIndex >= 0 && runActivityIndex < msgs.length) {
+        const next = msgs.slice();
+        next[runActivityIndex] = {...next[runActivityIndex], todos};
+        return next;
+      }
+      const {next, idx} = ensureActivity(msgs, genId("assistant"));
+      runActivityIndex = idx;
+      next[idx] = {...next[idx], todos};
+      return next;
+    }
+
     case "TEXT_MESSAGE_START": {
       if (ev.role === "user") {
-        return [...msgs, {id: ev.messageId, role: "user", text: "", status: "complete", tools: [], reasoning: ""}];
+        return [...msgs, {id: ev.messageId, role: "user", text: "", status: "complete", tools: [], reasoning: "", narration: []}];
       }
       // Reuse the pending "thinking" placeholder (sent with the user turn)
       // instead of stacking an empty assistant bubble on top of it. Only a
@@ -143,7 +182,9 @@ export function applyAguiEvent(msgs: LiveMessage[], ev: AguiEvent): LiveMessage[
       const {next, idx} = ensureActivity(msgs, ev.messageId);
       runActivityIndex = idx;
       const m = next[idx];
-      next[idx] = {...m, reasoningStartAt: m.reasoningStartAt ?? Date.now()};
+      // Prefer the backend's wall-clock start (carried verbatim in replay) —
+      // Date.now() here would measure the instant replay, not the real run.
+      next[idx] = {...m, reasoningStartAt: m.reasoningStartAt ?? (ev.metadata?.reasoningStartedAt ?? Date.now())};
       return next;
     }
 
@@ -160,7 +201,7 @@ export function applyAguiEvent(msgs: LiveMessage[], ev: AguiEvent): LiveMessage[
     case "REASONING_END": {
       if (runActivityIndex < 0 || runActivityIndex >= msgs.length) return msgs;
       const next = msgs.slice();
-      next[runActivityIndex] = {...next[runActivityIndex], reasoningEndAt: Date.now()};
+      next[runActivityIndex] = {...next[runActivityIndex], reasoningEndAt: ev.metadata?.reasoningEndedAt ?? Date.now()};
       return next;
     }
 
@@ -180,18 +221,50 @@ export function applyAguiEvent(msgs: LiveMessage[], ev: AguiEvent): LiveMessage[
     }
 
     case "TOOL_CALL_START": {
+      // A tool call proves the previous turn's text was an intermediate
+      // step (preamble), not the answer — the backend closes its
+      // TEXT_MESSAGE before the turn's first TOOL_CALL_START, so the text
+      // is complete. Fold it into the run's activity block as a narration
+      // step: the thread then renders one thinking block + one answer per
+      // reply (template convention) instead of one bubble per ReAct turn.
+      // Only "streaming" messages qualify: every earlier reply was
+      // finalized (complete/error) before this run could start, so a
+      // previous reply's final answer can never be folded away. (The first
+      // preamble can sit in the send-time placeholder, which predates
+      // RUN_STARTED — an index-based guard would miss it.)
+      let base = msgs;
+      let preamble: string | null = null;
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        const m = msgs[i];
+        if (m.role === "assistant" && m.status === "streaming" && !m.tools.length && m.text.trim()) {
+          preamble = m.text.trim();
+          base = msgs.filter((_, j) => j !== i);
+          break;
+        }
+      }
       // Every tool call of the run lands in the run's activity block, even
       // when it comes from a later ReAct turn — so multi-turn tool use shows
       // as one consolidated "N 个工具调用" group (template convention).
-      const {next, idx} = ensureActivity(msgs, `assistant-${ev.toolCallId}`);
+      const {next, idx} = ensureActivity(base, `assistant-${ev.toolCallId}`);
       runActivityIndex = idx;
+      const act = next[idx];
       const tool: ToolCallState = {
         id: ev.toolCallId,
         name: ev.toolCallName,
         argsText: "",
         state: "input-streaming",
       };
-      next[idx] = {...next[idx], tools: [...next[idx].tools, tool]};
+      next[idx] = {
+        ...act,
+        narration: preamble ? [...act.narration, preamble] : act.narration,
+        // Open the "思考了 Ns" timer at the first visible step when the
+        // model emitted no REASONING_* events of its own. Prefer the
+        // backend's wall-clock stamp: on agent/connect replay Date.now()
+        // would be the instant of replay, not the run — collapsing every
+        // block's duration to "思考了 1 秒" after a page refresh.
+        reasoningStartAt: act.reasoningStartAt ?? (ev.metadata?.reasoningStartedAt ?? Date.now()),
+        tools: [...act.tools, tool],
+      };
       return next;
     }
 
@@ -242,12 +315,49 @@ export function applyAguiEvent(msgs: LiveMessage[], ev: AguiEvent): LiveMessage[
       return msgs;
     }
 
+    case "TOOL_APPROVAL_REQUEST": {
+      // A gated tool (exec) is blocked until the user approves — show the
+      // Approve/Reject card on its tool row.
+      const next = msgs.slice();
+      for (let i = next.length - 1; i >= 0; i--) {
+        const ti = next[i].tools.findIndex((t) => t.id === ev.toolCallId);
+        if (ti === -1) continue;
+        const tools = next[i].tools.slice();
+        tools[ti] = {...tools[ti], state: "requires-action"};
+        next[i] = {...next[i], tools};
+        return next;
+      }
+      return msgs;
+    }
+
+    case "TOOL_QUESTION_REQUEST": {
+      // A question tool (askUserQuestion) is blocked until the user picks an
+      // option (or types one) — show the question card on its tool row.
+      const next = msgs.slice();
+      for (let i = next.length - 1; i >= 0; i--) {
+        const ti = next[i].tools.findIndex((t) => t.id === ev.toolCallId);
+        if (ti === -1) continue;
+        const tools = next[i].tools.slice();
+        tools[ti] = {...tools[ti], state: "requires-question"};
+        next[i] = {...next[i], tools};
+        return next;
+      }
+      return msgs;
+    }
+
     case "RUN_FINISHED": {
-      return finalizeAll(msgs);
+      // Close a still-open thinking timer with the run's real wall-clock end
+      // (narration-only runs have no REASONING_END carrying one) — without
+      // this, a replayed run gets finalized with Date.now() ≈ timer start and
+      // renders "思考了 1 秒".
+      const endedAt = ev.metadata?.reasoningEndedAt;
+      return finalizeAll(endedAt ? closeOpenTimers(msgs, endedAt) : msgs);
     }
 
     case "RUN_ERROR": {
-      const next = msgs.slice();
+      const endedAt = ev.metadata?.reasoningEndedAt;
+      const base = endedAt ? closeOpenTimers(msgs, endedAt) : msgs;
+      const next = base.slice();
       for (let i = next.length - 1; i >= 0; i--) {
         if (next[i].status !== "streaming") continue;
         next[i] = {
@@ -263,14 +373,40 @@ export function applyAguiEvent(msgs: LiveMessage[], ev: AguiEvent): LiveMessage[
   }
 }
 
+/**
+ * Close every still-open thinking timer with a recorded wall-clock end.
+ * Runs whose REASONING_END already closed the timer (with the block's own
+ * real end) are untouched — only narration-only runs, whose timer opened on
+ * the first TOOL_CALL_START and survives no frame of their own, need this.
+ */
+function closeOpenTimers(msgs: LiveMessage[], endedAt: number): LiveMessage[] {
+  let changed = false;
+  const next = msgs.map((m) => {
+    if (m.reasoningStartAt && !m.reasoningEndAt) {
+      changed = true;
+      return {...m, reasoningEndAt: endedAt};
+    }
+    return m;
+  });
+  return changed ? next : msgs;
+}
+
 /** Mark every streaming message as complete (called when a stream ends). */
 export function finalizeAll(msgs: LiveMessage[]): LiveMessage[] {
   let changed = false;
   const next = msgs
-    .map((m) => {
+    .map((orig) => {
+      let m = orig;
       if (m.status === "streaming") {
         changed = true;
-        return {...m, status: "complete" as const};
+        m = {...m, status: "complete" as const};
+      }
+      // Close an open thinking timer (narration folds start one even when
+      // the model emitted no REASONING_* events) so the finished block reads
+      // "思考了 N 秒" instead of the bare fallback label.
+      if (m.reasoningStartAt && !m.reasoningEndAt) {
+        changed = true;
+        m = {...m, reasoningEndAt: Date.now()};
       }
       return m;
     })
@@ -280,7 +416,8 @@ export function finalizeAll(msgs: LiveMessage[]): LiveMessage[] {
     .filter((m) => {
       const ghost =
         m.role === "assistant" && m.status === "complete" &&
-        !m.text.trim() && m.tools.length === 0 && !m.reasoning.trim();
+        !m.text.trim() && m.tools.length === 0 && !m.reasoning.trim() &&
+        !m.narration.length && !m.todos?.length;
       if (ghost) changed = true;
       return !ghost;
     });
@@ -325,28 +462,86 @@ function toUiTool(t: ToolCallState): ChatMessageTool {
     input: t.input,
     output: t.output,
     state: t.state,
+    toolCallId: t.id,
     toolName: t.name,
   };
 }
+
+/** Flip one tool call to a new state (used for optimistic approval/question clicks). */
+export function setToolState(msgs: LiveMessage[], toolCallId: string, state: ToolUiState): LiveMessage[] {
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const ti = msgs[i].tools.findIndex((t) => t.id === toolCallId);
+    if (ti === -1) continue;
+    const next = msgs.slice();
+    const tools = next[i].tools.slice();
+    tools[ti] = {...tools[ti], state};
+    next[i] = {...next[i], tools};
+    return next;
+  }
+  return msgs;
+}
+
+/** Tool states that only make sense while the run that created them is live. */
+const STALE_PENDING_STATES: readonly ToolUiState[] = ["requires-action", "requires-question"];
+
+/**
+ * After a reconnect/replay, any pending approval or question is stale — the
+ * backend run died with the previous page load, so the card can never be
+ * resolved. Demote those tools to a plain waiting state.
+ */
+export function clearStaleApprovals(msgs: LiveMessage[]): LiveMessage[] {
+  let changed = false;
+  const next = msgs.map((m) => {
+    if (!m.tools.some((t) => STALE_PENDING_STATES.includes(t.state))) return m;
+    changed = true;
+    return {
+      ...m,
+      tools: m.tools.map((t) =>
+        STALE_PENDING_STATES.includes(t.state) ? {...t, state: "input-available" as const} : t,
+      ),
+    };
+  });
+  return changed ? next : msgs;
+}
+
+/** Tool states blocked on a user decision (approval card / question card). */
+const AWAITING_USER_STATES: readonly ToolUiState[] = ["requires-action", "requires-question"];
 
 /**
  * Template convention for tool display: a single tool renders as its own
  * ChatTool card, while two or more tools are consolidated into one
  * collapsible ChatToolGroup ("N 个工具调用").
+ *
+ * Tools awaiting the user are ALWAYS rendered as standalone cards outside
+ * the group: the group is collapsed by default, and an Approve/Reject (or
+ * question) card hidden inside it would stall the run invisibly. ThreadMessage
+ * renders `tools` after `toolGroup`, so the card sits at the message's bottom,
+ * right where the user's attention is.
  */
-function toUiTools(tools: readonly ToolCallState[]): {
+function toUiTools(tools: readonly ToolCallState[], hideTodoTools: boolean): {
   tools?: readonly ChatMessageTool[];
   toolGroup?: ChatMessageToolGroup;
 } {
   if (!tools.length) return {};
-  if (tools.length === 1) return {tools: [toUiTool(tools[0]) as ChatMessageTool]};
-  return {
-    toolGroup: {
-      active: tools.some((t) => t.state === "input-streaming"),
-      label: chatStrings.tool.toolCalls(tools.length),
-      tools: tools.map(toUiTool),
-    },
-  };
+  // The TodoCard already renders the `todo` tool call nicely (its
+  // TODO_UPDATE lands with the same TOOL_CALL_RESULT) — drop the raw
+  // JSON card from the group.
+  const settled = tools.filter(
+    (t) => !AWAITING_USER_STATES.includes(t.state) && !(hideTodoTools && t.name === "todo"),
+  );
+  const awaiting = tools.filter((t) => AWAITING_USER_STATES.includes(t.state));
+  const out: {tools?: ChatMessageTool[]; toolGroup?: ChatMessageToolGroup} = {};
+  if (settled.length === 1) {
+    out.tools = [toUiTool(settled[0]) as ChatMessageTool];
+  } else if (settled.length > 1) {
+    out.toolGroup = {
+      active: settled.some((t) => t.state === "input-streaming"),
+      label: chatStrings.tool.toolCalls(settled.length),
+      tools: settled.map(toUiTool),
+    };
+  }
+  if (awaiting.length) out.tools = [...(out.tools ?? []), ...awaiting.map(toUiTool)];
+  return out;
 }
 
 /**
@@ -439,7 +634,7 @@ function segmentSourceGroups(msgs: readonly LiveMessage[]): Map<string, ChatMess
         sources.push(s);
       }
     }
-    if (activityId === null && (m.text.trim() || m.tools.length > 0 || m.reasoning.trim())) {
+    if (activityId === null && (m.text.trim() || m.tools.length > 0 || m.reasoning.trim() || m.narration.length > 0)) {
       activityId = m.id;
     }
     if (m.text.trim()) answerId = m.id;
@@ -448,10 +643,14 @@ function segmentSourceGroups(msgs: readonly LiveMessage[]): Map<string, ChatMess
   return groups;
 }
 
-/** Map accumulated reasoning into the template's ChainOfThought shape. */
+/**
+ * Map accumulated reasoning + folded narration into the template's
+ * ChainOfThought shape. The model's `reasoning_content` (when present) is
+ * the first step; each folded ReAct preamble becomes its own "步骤 N" step.
+ */
 function toUiReasoning(m: LiveMessage): ChatMessageReasoning | undefined {
   const text = m.reasoning.trim();
-  if (!text) return undefined;
+  if (!text && !m.narration.length) return undefined;
   const streaming = m.status === "streaming";
   let trigger: string = chatStrings.reasoning.fallback;
   if (streaming) {
@@ -460,9 +659,14 @@ function toUiReasoning(m: LiveMessage): ChatMessageReasoning | undefined {
     const seconds = Math.max(1, Math.round((m.reasoningEndAt - m.reasoningStartAt) / 1000));
     trigger = chatStrings.reasoning.thoughtFor(seconds);
   }
+  const steps: ChatMessageReasoningStep[] = [];
+  if (text) steps.push({label: chatStrings.reasoning.stepLabel, content: text});
+  m.narration.forEach((line, i) => {
+    steps.push({label: `步骤 ${i + 1}`, content: line});
+  });
   return {
     defaultExpanded: streaming,
-    steps: [{label: chatStrings.reasoning.stepLabel, content: text}],
+    steps,
     trigger,
   };
 }
@@ -482,7 +686,11 @@ function avatarMessageIds(msgs: readonly LiveMessage[]): Set<string> {
       pending = true;
       continue;
     }
-    if (pending && (m.text.trim() || m.tools.length > 0 || m.reasoning.trim())) {
+    if (
+      pending &&
+      (m.text.trim() || m.tools.length > 0 || m.reasoning.trim() ||
+        m.narration.length > 0 || Boolean(m.todos?.length))
+    ) {
       ids.add(m.id);
       pending = false;
     }
@@ -490,10 +698,26 @@ function avatarMessageIds(msgs: readonly LiveMessage[]): Set<string> {
   return ids;
 }
 
+/**
+ * Id of the tail streaming assistant message, i.e. the reply's single live
+ * "working" indicator. During a long run every in-flight block (the activity
+ * message with thinking/tools, each preamble text message, the trailing
+ * placeholder) has status "streaming"; only the last one may show the
+ * loading dots — otherwise the thread stacks one "• • •" row per model turn.
+ */
+function liveMessageId(msgs: readonly LiveMessage[]): string | null {
+  let id: string | null = null;
+  for (const m of msgs) {
+    if (m.role === "assistant" && m.status === "streaming") id = m.id;
+  }
+  return id;
+}
+
 /** Convert live state into the template's `ChatMessage` render shape. */
 export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
   const avatarIds = avatarMessageIds(msgs);
   const sourceGroups = segmentSourceGroups(msgs);
+  const liveId = liveMessageId(msgs);
   return msgs.map((m) => {
     if (m.role === "user") {
       return {
@@ -504,15 +728,18 @@ export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
       };
     }
     if (m.status === "streaming") {
-      const {toolGroup, tools: uiTools} = toUiTools(m.tools);
+      const hasTodos = Boolean(m.todos?.length);
+      const {toolGroup, tools: uiTools} = toUiTools(m.tools, hasTodos);
       return {
         avatar: {src: DEFAULT_AVATAR},
         id: m.id,
+        live: m.id === liveId,
         role: "assistant",
         // Before the first token: the "思考中..." shimmer + dots, like the
-        // template demo. While reasoning streams, the ChainOfThought shows
-        // the live thinking text instead of the shimmer.
-        text: m.text || (m.reasoning.trim() ? undefined : chatStrings.loading.thinking),
+        // template demo. While reasoning/narration is shown by the
+        // ChainOfThought, skip the shimmer so it doesn't duplicate content.
+        text: m.text || (m.reasoning.trim() || m.narration.length ? undefined : chatStrings.loading.thinking),
+        todos: hasTodos ? m.todos : undefined,
         tools: uiTools,
         toolGroup,
         sourceGroup: sourceGroups.get(m.id),
@@ -523,12 +750,14 @@ export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
     // The substantive answer carries the action row; the avatar follows
     // avatarMessageIds (one per reply, on the opening block).
     const hasText = Boolean(m.text.trim());
-    const {toolGroup, tools: uiTools} = toUiTools(m.tools);
+    const hasTodos = Boolean(m.todos?.length);
+    const {toolGroup, tools: uiTools} = toUiTools(m.tools, hasTodos);
     return {
       avatar: {src: DEFAULT_AVATAR},
       id: m.id,
       role: "assistant",
       markdown: m.text || undefined,
+      todos: hasTodos ? m.todos : undefined,
       tools: uiTools,
       toolGroup,
       sourceGroup: sourceGroups.get(m.id),

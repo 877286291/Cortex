@@ -33,6 +33,18 @@ def get_identity() -> Identity:
     return _current.get()
 
 
+_thread_id: contextvars.ContextVar[str] = contextvars.ContextVar("cortex_thread_id", default="")
+
+
+def set_thread_id(thread_id: str) -> None:
+    _thread_id.set(thread_id or "")
+
+
+def thread_id() -> str:
+    """The AG-UI thread id of the current run (empty outside a run)."""
+    return _thread_id.get()
+
+
 def user_id() -> str:
     """The acting user's id (used by tools that act on the user's workspace)."""
     return _current.get().user_id

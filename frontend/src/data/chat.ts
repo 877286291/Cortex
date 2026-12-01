@@ -3,6 +3,8 @@ import type {ComponentType} from "react";
 
 import {Compass, CopyPicture, SquarePlus} from "@gravity-ui/icons";
 
+import type {TodoItem} from "../lib/api";
+
 /** Default avatar used wherever no per-user photo exists (sidebar, assistant messages). */
 export const DEFAULT_AVATAR = "https://heroui-assets.nyc3.cdn.digitaloceanspaces.com/avatars/blue-light.jpg";
 
@@ -45,12 +47,21 @@ export type ChatMessageReasoning = {
   trigger: string;
 };
 
+/**
+ * ToolPartState + "requires-question": the agent asked a multiple-choice
+ * question (askUserQuestion) and is blocked until the user picks an option.
+ * Rendered by a custom option card, not ChatTool.
+ */
+export type ToolUiState = ToolPartState | "requires-question";
+
 export type ChatMessageTool = {
   argsText?: string;
   errorText?: string;
   input?: unknown;
   output?: unknown;
-  state: ToolPartState;
+  state: ToolUiState;
+  /** AG-UI toolCallId — needed to resolve approvals (Approve/Reject) and questions. */
+  toolCallId?: string;
   toolName: string;
 };
 
@@ -100,11 +111,22 @@ export type ChatMessage = {
   loaderLabel?: string;
   markdown?: string;
   listItems?: string[];
+  /**
+   * True for the reply's tail streaming message — the single one allowed to
+   * show the ChatLoader.Dots "working" indicator (others stay dot-free so a
+   * long multi-tool run doesn't stack duplicated dot rows).
+   */
+  live?: boolean;
   reasoning?: ChatMessageReasoning;
   showAvatar?: boolean;
   sourceGroup?: ChatMessageSourceGroup;
   sources?: readonly ChatMessageSource[];
   status?: ChatAssistantStatus;
+  /**
+   * The agent's live TODO checklist (set by TODO_UPDATE frames, attached to
+   * the run's activity message). Rendered as a TodoCard in the conversation.
+   */
+  todos?: readonly TodoItem[];
   text?: string;
   toolGroup?: ChatMessageToolGroup;
   tools?: readonly ChatMessageTool[];

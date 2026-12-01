@@ -3,18 +3,26 @@
 import {
   ArrowsExpand,
   ArrowRotateRight,
+  Copy,
+  Eye,
+  FileArrowDown,
   FileCode,
+  FilePlus,
   FileText,
   Folder,
   FolderOpen,
+  FolderPlus,
   FolderTree,
+  House,
   Terminal,
+  TrashBin,
 } from "@gravity-ui/icons";
-import {Button, Tabs, Tooltip} from "@heroui/react";
-import {FileTree, useAppLayout} from "@heroui-pro/react";
+import {AlertDialog, Button, Input, Label, Modal, Tabs, Tooltip} from "@heroui/react";
+import {ContextMenu, FileTree, useAppLayout} from "@heroui-pro/react";
 import {Markdown} from "@heroui-pro/react/markdown";
 import {usePathname} from "next/navigation";
 import {Collection} from "react-aria-components/Collection";
+import {DropIndicator, useDragAndDrop} from "react-aria-components";
 import {
   memo,
   useCallback,
@@ -33,7 +41,14 @@ import type {WorkspaceFilePreview, WorkspaceTreeNode} from "../lib/api";
 /** Auto-refresh cadence while the panel is open (agent writes files mid-run). */
 const POLL_INTERVAL_MS = 15_000;
 
-/** Workspace tree node extended with a stable RAC key (its relative path). */
+/**
+ * Synthetic root row: the workspace's home directory. Real node ids are
+ * workspace-relative paths (never starting with "/"), so this id cannot
+ * collide with an actual file or folder.
+ */
+const HOME_DIR_ID = "/home";
+
+/** Workspace tree node extended with a stable key (its relative path). */
 interface WsNode {
   id: string;
   name: string;
@@ -41,6 +56,43 @@ interface WsNode {
   size?: number;
   expanded?: boolean;
   children?: WsNode[];
+}
+
+/**
+ * Right-click "new file / new folder" dialog draft, lifted into useWorkspace
+ * so the typed name survives aside remounts (see the useWorkspace note).
+ */
+export interface WsCreateDraft {
+  kind: "file" | "dir";
+  /** Node the new item goes under; HOME_DIR_ID means the workspace root. */
+  parentKey: string;
+  name: string;
+  busy: boolean;
+  error: string | null;
+}
+
+/** Parent key of a node id; top-level entries resolve to the synthetic home root. */
+function parentKeyOf(id: string): string {
+  const idx = id.lastIndexOf("/");
+  return idx > 0 ? id.slice(0, idx) : HOME_DIR_ID;
+}
+
+/** Translate the backend's English error strings for the create endpoints. */
+function mapCreateError(message: string): string {
+  if (/already exists/i.test(message)) return "同名文件或文件夹已存在";
+  if (/invalid/i.test(message)) return "名称不合法（不能包含 / \\ 或 :）";
+  if (/escape/i.test(message)) return "无效的路径";
+  return message;
+}
+
+/** Translate the backend's English error strings for the move endpoint. */
+function mapMoveError(message: string): string {
+  if (/target already exists/i.test(message)) return "目标位置已存在同名项";
+  if (/target parent not found/i.test(message)) return "目标目录不存在";
+  if (/own subtree/i.test(message)) return "不能移动到自身的子目录";
+  if (/not found/i.test(message)) return "文件或文件夹已不存在";
+  if (/workspace root/i.test(message)) return "不能移动工作区根目录";
+  return message;
 }
 
 function toWsNodes(nodes: WorkspaceTreeNode[], parent = ""): WsNode[] {
@@ -57,7 +109,7 @@ function toWsNodes(nodes: WorkspaceTreeNode[], parent = ""): WsNode[] {
   });
 }
 
-/** Directories the server asked to start expanded (top levels). */
+/** Directories the server asked to start expanded (upper levels). */
 function collectDefaultExpanded(nodes: WsNode[]): string[] {
   const out: string[] = [];
   const walk = (list: WsNode[]) => {
@@ -103,12 +155,25 @@ function FileIcon({name}: {name: string}) {
  * panel. Keeping the state one level up makes tabs/terminal/preview survive.
  */
 export function useWorkspace() {
+  const pathname = usePathname();
   const [tab, setTab] = useState("dirs");
   const [tree, setTree] = useState<WsNode[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
-  /** Directories expanded on first load (server hint); RAC keeps state after. */
-  const [defaultExpandedKeys, setDefaultExpandedKeys] = useState<string[]>([]);
+  /**
+   * Expanded directory keys — the FileTree's controlled source of truth.
+   * Lifted above the tree because the aside remounts on tab switches +
+   * breakpoint changes; seeded from the server hint, then user-driven.
+   */
+  const [expandedKeys, setExpandedKeys] = useState<string[]>([]);
+  /**
+   * Selected row keys — the FileTree's controlled source of truth.
+   * Set on left-click and right-click (so the context menu's target row is
+   * highlighted); cleared when the active workspace changes.
+   */
+  const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
+  /** Pathname of the workspace whose expansion hint was applied. */
+  const seededWs = useRef<string | null>(null);
   const [previewPath, setPreviewPath] = useState<string | null>(null);
   /** Pathname of the chat whose file is open (paths are workspace-scoped). */
   const [previewChat, setPreviewChat] = useState<string | null>(null);
@@ -117,8 +182,9 @@ export function useWorkspace() {
   const [previewResult, setPreviewResult] = useState<PreviewResult | null>(null);
   const [termEntries, setTermEntries] = useState<TermEntry[]>([]);
   const [termRunning, setTermRunning] = useState(false);
+  /** Right-click "new file / new folder" naming dialog (null = closed). */
+  const [createDraft, setCreateDraft] = useState<WsCreateDraft | null>(null);
   const requestId = useRef(0);
-  const hadData = useRef(false);
   const termHistory = useRef<string[]>([]);
   const termHistIdx = useRef(-1);
   const termSeq = useRef(0);
@@ -128,17 +194,22 @@ export function useWorkspace() {
     try {
       const nodes = toWsNodes(await workspaceApi.tree());
       if (id !== requestId.current) return;
-      if (!hadData.current) {
-        hadData.current = true;
-        setDefaultExpandedKeys(collectDefaultExpanded(nodes));
-      }
       setTree(nodes);
       setError(null);
+      // First successful load of a workspace: seed expansion from the server
+      // hint. Polls and manual refreshes keep the user's current expansion.
+      if (seededWs.current !== pathname) {
+        seededWs.current = pathname;
+        // Include the synthetic home root: the server hint only covers real dirs.
+        setExpandedKeys([HOME_DIR_ID, ...collectDefaultExpanded(nodes)]);
+        // The selection belonged to the previous workspace.
+        setSelectedKeys([]);
+      }
     } catch (e) {
       if (id !== requestId.current) return;
       if (!silent) setError(e instanceof Error ? e.message : "获取目录失败");
     }
-  }, []);
+  }, [pathname]);
 
   const handleRefresh = useCallback(async () => {
     setRefreshing(true);
@@ -154,6 +225,8 @@ export function useWorkspace() {
     setPreviewPath(null);
     setPreviewChat(null);
     setPreviewResult(null);
+    // The preview tab disappears with the file; fall back if it was selected.
+    setTab((t) => (t === "preview" ? "dirs" : t));
   }, []);
 
   // Fetch the open preview file (survives tab + aside remounts).
@@ -247,13 +320,111 @@ export function useWorkspace() {
     return hist[idx];
   }, []);
 
+  /** Open the naming dialog for a new file/folder under `parentKey`. */
+  const startCreate = useCallback((kind: "file" | "dir", parentKey: string) => {
+    setCreateDraft({
+      kind,
+      parentKey,
+      name: kind === "file" ? "new-file.txt" : "new-folder",
+      busy: false,
+      error: null,
+    });
+  }, []);
+
+  /** Confirm the naming dialog: create, expand the parent, refresh the tree. */
+  const confirmCreate = useCallback(async () => {
+    const draft = createDraft;
+    if (!draft || draft.busy) return;
+    const name = draft.name.trim();
+    if (!name) {
+      setCreateDraft((d) => (d ? {...d, error: "名称不能为空"} : d));
+      return;
+    }
+    if (name === "." || name === ".." || /[/\\:]/.test(name)) {
+      setCreateDraft((d) => (d ? {...d, error: "名称不合法（不能包含 / \\ 或 :）"} : d));
+      return;
+    }
+    if (name.length > 128) {
+      setCreateDraft((d) => (d ? {...d, error: "名称过长（最多 128 个字符）"} : d));
+      return;
+    }
+    const parent = draft.parentKey === HOME_DIR_ID ? "" : draft.parentKey;
+    const rel = parent ? `${parent}/${name}` : name;
+    setCreateDraft((d) => (d ? {...d, busy: true, error: null} : d));
+    try {
+      if (draft.kind === "file") {
+        await workspaceApi.createFile(rel);
+      } else {
+        await workspaceApi.createDir(rel);
+      }
+      // Make sure the new entry is visible.
+      setExpandedKeys((prev) =>
+        prev.includes(draft.parentKey) ? prev : [...prev, draft.parentKey],
+      );
+      setCreateDraft(null);
+      await load(true);
+    } catch (e) {
+      setCreateDraft((d) =>
+        d
+          ? {...d, busy: false, error: mapCreateError(e instanceof Error ? e.message : "创建失败")}
+          : d,
+      );
+    }
+  }, [createDraft, load, setExpandedKeys]);
+
+  /** Pending delete confirmation (null = closed). */
+  const [pendingDelete, setPendingDelete] = useState<{path: string; isDir: boolean} | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  const requestDelete = useCallback((path: string, isDir: boolean) => {
+    setDeleteError(null);
+    setPendingDelete({path, isDir});
+  }, []);
+
+  /**
+   * Confirm delete. Closes the dialog on success; keeps it open with an
+   * inline error on failure (so the danger button must not use slot="close").
+   */
+  const confirmDelete = useCallback(async () => {
+    const target = pendingDelete;
+    if (!target || deleteBusy) return;
+    setDeleteBusy(true);
+    setDeleteError(null);
+    try {
+      await workspaceApi.deleteFile(target.path);
+      if (
+        previewPath != null &&
+        (previewPath === target.path || previewPath.startsWith(target.path + "/"))
+      ) {
+        closePreview();
+      }
+      // A selection on the deleted node (or inside it) is now dangling.
+      setSelectedKeys((prev) =>
+        prev.length > 0 && (prev[0] === target.path || prev[0].startsWith(target.path + "/"))
+          ? []
+          : prev,
+      );
+      setPendingDelete(null);
+      await load(true);
+    } catch (e) {
+      const message = e instanceof Error ? e.message : "删除失败";
+      setDeleteError(/not found/i.test(message) ? "文件或文件夹已不存在" : message);
+    } finally {
+      setDeleteBusy(false);
+    }
+  }, [pendingDelete, deleteBusy, load, previewPath, closePreview]);
+
   return {
     tab,
     setTab,
     tree,
     error,
     refreshing,
-    defaultExpandedKeys,
+    expandedKeys,
+    setExpandedKeys,
+    selectedKeys,
+    setSelectedKeys,
     load,
     handleRefresh,
     previewPath,
@@ -266,23 +437,44 @@ export function useWorkspace() {
     termRunning,
     runCommand,
     navTermHistory,
+    createDraft,
+    setCreateDraft,
+    startCreate,
+    confirmCreate,
+    pendingDelete,
+    setPendingDelete,
+    requestDelete,
+    deleteBusy,
+    deleteError,
+    confirmDelete,
   };
 }
 
 export type WorkspaceState = ReturnType<typeof useWorkspace>;
 
 /**
- * Right-hand workspace panel, split into three tabs:
- * 目录 (directory tree) · 终端 (one-shot shell) · 预览 (file preview, fullscreen-able).
+ * Right-hand workspace panel, split into tabs:
+ * 目录 (directory tree) · 终端 (one-shot shell) · 预览 (file preview,
+ * fullscreen-able). The agent's TODO checklist is no longer a tab here —
+ * it renders as a card inside the conversation (see TodoCard).
  */
 export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
   const pathname = usePathname();
   const isAsideOpen = useAppLayout()?.isAsideOpen ?? true;
   // Destructure stable (useCallback) refs so effect deps don't track the
   // whole ws object (recreated every render).
-  const {load, openPreview, closePreview, previewPath, previewChat} = ws;
+  const {
+    load,
+    openPreview,
+    closePreview,
+    previewPath,
+    previewChat,
+    setExpandedKeys,
+    setSelectedKeys,
+  } = ws;
 
   // Initial load + reload when the active chat (workspace) changes.
+  // Expansion re-seeding for the new workspace happens inside load().
   useEffect(() => {
     void load();
   }, [load, pathname]);
@@ -314,15 +506,174 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
     return map;
   }, [ws.tree]);
 
+  // Wrap the workspace contents in a synthetic 家目录 root so the tree
+  // shows the full hierarchy (家目录 → top-level entries), like an OS
+  // file explorer.
+  const treeItems = useMemo<WsNode[]>(
+    () =>
+      ws.tree
+        ? [{id: HOME_DIR_ID, name: "家目录", type: "dir", children: ws.tree}]
+        : [],
+    [ws.tree],
+  );
+
+  // Files open in the 预览 tab; folders just expand/collapse in place.
+  // Selection is controlled (see FileTree selectedKeys) so it persists and
+  // can be driven by right-clicks as well.
   const handleSelectionChange = useCallback(
     (keys: Key | Set<Key>) => {
       const key = keys instanceof Set ? keys.values().next().value : keys;
+      setSelectedKeys(key && key !== "none" ? [String(key)] : []);
       if (!key || key === "none") return;
       const node = byId.get(String(key));
       if (node?.type === "file") openPreview(node.id, pathname ?? "/new");
     },
-    [byId, openPreview, pathname],
+    [byId, openPreview, pathname, setSelectedKeys],
   );
+
+  // Clicking a directory row (anywhere except the chevron, which toggles on
+  // its own) expands/collapses it, like an OS file explorer. Right-clicking
+  // opens our own context menu (TreeContextMenu). Both are bound as native
+  // listeners (not React onClick) so they work even when React's delegated
+  // event dispatch is unavailable for this subtree.
+  const treeWrapRef = useRef<HTMLDivElement>(null);
+  /** Open context menu: right-clicked node id (null = blank area) + cursor point. */
+  const [menu, setMenu] = useState<{key: string | null; x: number; y: number} | null>(null);
+  useEffect(() => {
+    const el = treeWrapRef.current;
+    if (!el) return;
+    const onClick = (e: MouseEvent) => {
+      const target = e.target as HTMLElement;
+      if (target.closest(".file-tree__chevron, button")) return;
+      const key = target.closest<HTMLElement>(".file-tree__item")?.dataset.key;
+      if (!key) return;
+      if (key !== HOME_DIR_ID && byId.get(key)?.type !== "dir") return;
+      setExpandedKeys((prev) =>
+        prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key],
+      );
+    };
+    const onContextMenu = (e: MouseEvent) => {
+      e.preventDefault();
+      const key =
+        (e.target as Element).closest<HTMLElement>(".file-tree__item")?.dataset.key ?? null;
+      // Highlight the right-clicked row so the menu's target is obvious
+      // (blank area → no selection).
+      setSelectedKeys(key ? [key] : []);
+      setMenu({key, x: e.clientX, y: e.clientY});
+    };
+    el.addEventListener("click", onClick);
+    el.addEventListener("contextmenu", onContextMenu);
+    return () => {
+      el.removeEventListener("click", onClick);
+      el.removeEventListener("contextmenu", onContextMenu);
+    };
+  }, [byId, setExpandedKeys, setSelectedKeys]);
+
+  // Context-menu targets: the right-clicked node (or the home root for blank
+  // space) and the folder that would receive a new file/folder.
+  const menuNode = menu?.key ? byId.get(menu.key) ?? null : null;
+  const menuCreateParent = menuNode
+    ? menuNode.type === "dir"
+      ? menuNode.id
+      : parentKeyOf(menuNode.id)
+    : HOME_DIR_ID;
+
+  const copyPath = useCallback(async (path: string) => {
+    try {
+      await navigator.clipboard.writeText(path);
+    } catch {
+      // Fallback for non-secure contexts where the async API is unavailable.
+      const ta = document.createElement("textarea");
+      ta.value = path;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+    }
+  }, []);
+
+  // ── Drag & drop: move files/folders between directories ──
+  /** Transient move-failure banner (null = hidden); successes are silent. */
+  const [dndNotice, setDndNotice] = useState<string | null>(null);
+  const dndTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dndBusy = useRef(false);
+
+  const flashDndNotice = useCallback((text: string) => {
+    setDndNotice(text);
+    if (dndTimer.current) clearTimeout(dndTimer.current);
+    dndTimer.current = setTimeout(() => setDndNotice(null), 4000);
+  }, []);
+  useEffect(
+    () => () => {
+      if (dndTimer.current) clearTimeout(dndTimer.current);
+    },
+    [],
+  );
+
+  /** Resolve where a drop lands and move the dragged nodes there. */
+  const handleDrop = useCallback(
+    async (keys: Set<Key>, targetKey: string, dropPosition: string) => {
+      if (dndBusy.current) return;
+      const nameOf = (id: string) => byId.get(id)?.name ?? id.split("/").pop() ?? id;
+      // "on" a directory (or the home root) → move into it; "on" a file or
+      // before/after a row → move into that row's parent directory.
+      const targetNode = byId.get(targetKey);
+      const targetParent =
+        dropPosition === "on" && (targetNode?.type === "dir" || targetKey === HOME_DIR_ID)
+          ? targetKey
+          : parentKeyOf(targetKey);
+      const relTarget = targetParent === HOME_DIR_ID ? "" : targetParent;
+      dndBusy.current = true;
+      let moved = 0;
+      const errors: string[] = [];
+      for (const rawKey of keys) {
+        const id = String(rawKey);
+        if (id === targetParent || targetParent.startsWith(id + "/")) {
+          errors.push(`「${nameOf(id)}」不能移动到自身或其子目录`);
+          continue;
+        }
+        const name = nameOf(id);
+        const to = relTarget ? `${relTarget}/${name}` : name;
+        if (to === id) continue; // dropped back onto its own location
+        try {
+          await workspaceApi.moveFile(id, to);
+          moved += 1;
+        } catch (e) {
+          errors.push(`「${name}」${mapMoveError(e instanceof Error ? e.message : "移动失败")}`);
+        }
+      }
+      dndBusy.current = false;
+      if (moved > 0) {
+        // A preview of a moved-away file must not survive the refresh.
+        if (
+          previewPath != null &&
+          [...keys].some((k) => {
+            const id = String(k);
+            return previewPath === id || previewPath.startsWith(id + "/");
+          })
+        ) {
+          closePreview();
+        }
+        await load(true);
+      }
+      if (errors.length) {
+        flashDndNotice(errors.join("；"));
+      }
+    },
+    [byId, closePreview, flashDndNotice, load, previewPath],
+  );
+
+  const {dragAndDropHooks} = useDragAndDrop({
+    getItems: (keys) => [...keys].map((k) => ({"text/plain": String(k)})),
+    onMove: (state) => {
+      void handleDrop(state.keys, String(state.target.key), state.target.dropPosition);
+    },
+    renderDropIndicator: (target) => (
+      <DropIndicator className="h-0.5 rounded-full bg-accent" target={target} />
+    ),
+  });
 
   return (
     <div className="bg-background flex h-full w-full flex-col">
@@ -355,10 +706,19 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
         <Tabs.List className="shrink-0">
           <Tabs.Tab id="dirs">目录</Tabs.Tab>
           <Tabs.Tab id="term">终端</Tabs.Tab>
-          <Tabs.Tab id="preview">预览</Tabs.Tab>
+          {/* The preview tab only exists while a file is open. */}
+          {ws.previewPath != null && <Tabs.Tab id="preview">预览</Tabs.Tab>}
         </Tabs.List>
 
         <Tabs.Panel className="min-h-0 flex-1 overflow-y-auto" id="dirs">
+          {dndNotice ? (
+            <div
+              role="status"
+              className="text-danger border-danger/40 bg-danger/10 mx-2 mt-2 rounded-md border px-3 py-1.5 text-xs"
+            >
+              {dndNotice}
+            </div>
+          ) : null}
           {ws.error ? (
             <div className="text-muted flex flex-col items-center gap-2 px-4 py-8 text-center text-sm">
               <span>{ws.error}</span>
@@ -381,11 +741,19 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
               工作区还是空的，和 Cortex 聊天或上传文件后会出现在这里。
             </div>
           ) : (
-            <FileTree
-              aria-label="工作区目录"
-              defaultExpandedKeys={ws.defaultExpandedKeys}
-              items={ws.tree}
+            // h-full so right-clicks on the blank area below the rows land on
+            // the wrapper and get the root-level menu (new file/folder/refresh).
+            <div ref={treeWrapRef} className="h-full">
+              <FileTree
+                aria-label="工作区目录"
+                dragAndDropHooks={dragAndDropHooks}
+              expandedKeys={ws.expandedKeys}
+              items={treeItems}
+              onExpandedChange={(keys) =>
+                ws.setExpandedKeys(Array.from(keys, String))
+              }
               onSelectionChange={handleSelectionChange}
+              selectedKeys={ws.selectedKeys}
               selectionBehavior="replace"
               selectionMode="single"
               size="sm"
@@ -396,14 +764,18 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
                   <FileTree.Item
                     dragIcon={false}
                     icon={
-                      isDir
-                        ? ({isExpanded}) =>
-                            isExpanded ? (
-                              <FolderOpen className="text-accent size-4" />
-                            ) : (
-                              <Folder className="text-accent size-4" />
-                            )
-                        : <FileIcon name={item.name} />
+                      item.id === HOME_DIR_ID ? (
+                        <House className="text-accent size-4" />
+                      ) : isDir ? (
+                        ({isExpanded}) =>
+                          isExpanded ? (
+                            <FolderOpen className="text-accent size-4" />
+                          ) : (
+                            <Folder className="text-accent size-4" />
+                          )
+                      ) : (
+                        <FileIcon name={item.name} />
+                      )
                     }
                     id={item.id}
                     textValue={item.name}
@@ -415,7 +787,8 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
                   </FileTree.Item>
                 );
               }}
-            </FileTree>
+              </FileTree>
+            </div>
           )}
         </Tabs.Panel>
 
@@ -428,11 +801,278 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
           />
         </Tabs.Panel>
 
-        <Tabs.Panel className="min-h-0 flex-1" id="preview">
-          <PreviewPanel nonce={ws.previewNonce} path={ws.previewPath} result={ws.previewResult} />
-        </Tabs.Panel>
+        {ws.previewPath != null && (
+          <Tabs.Panel className="min-h-0 flex-1" id="preview">
+            <PreviewPanel nonce={ws.previewNonce} path={ws.previewPath} result={ws.previewResult} />
+          </Tabs.Panel>
+        )}
       </Tabs>
+
+      <TreeContextMenu
+        menu={menu}
+        menuNode={menuNode}
+        onClose={() => setMenu(null)}
+        onCreate={(kind) => {
+          setMenu(null);
+          ws.startCreate(kind, menuCreateParent);
+        }}
+        onPreview={() => {
+          setMenu(null);
+          if (menuNode?.type === "file") openPreview(menuNode.id, pathname ?? "/new");
+        }}
+        onDownload={() => {
+          setMenu(null);
+          if (menuNode?.type === "file")
+            window.open(workspaceApi.downloadUrl(menuNode.id), "_blank", "noopener");
+        }}
+        onCopyPath={() => {
+          setMenu(null);
+          if (menu?.key) void copyPath(menu.key);
+        }}
+        onRefresh={() => {
+          setMenu(null);
+          void ws.handleRefresh();
+        }}
+        onDelete={() => {
+          setMenu(null);
+          if (menuNode) ws.requestDelete(menuNode.id, menuNode.type === "dir");
+        }}
+      />
+
+      {ws.pendingDelete ? (
+        <AlertDialog.Backdrop
+          isOpen
+          onOpenChange={(open) => {
+            if (!open && !ws.deleteBusy) ws.setPendingDelete(null);
+          }}
+        >
+          <AlertDialog.Container>
+            <AlertDialog.Dialog className="sm:max-w-[400px]">
+              <AlertDialog.Header>
+                <AlertDialog.Icon status="danger">
+                  <TrashBin className="size-5" />
+                </AlertDialog.Icon>
+                <AlertDialog.Heading>
+                  删除「{ws.pendingDelete.path.split("/").pop()}」？
+                </AlertDialog.Heading>
+              </AlertDialog.Header>
+              <AlertDialog.Body>
+                <p>
+                  {ws.pendingDelete.isDir
+                    ? "该文件夹及其全部内容将被永久删除，此操作无法撤销。"
+                    : "该文件将被永久删除，此操作无法撤销。"}
+                </p>
+                {ws.deleteError ? (
+                  <p className="text-danger mt-2 text-xs">{ws.deleteError}</p>
+                ) : null}
+              </AlertDialog.Body>
+              <AlertDialog.Footer>
+                <Button
+                  isDisabled={ws.deleteBusy}
+                  slot="close"
+                  variant="tertiary"
+                  onPress={() => ws.setPendingDelete(null)}
+                >
+                  取消
+                </Button>
+                <Button isPending={ws.deleteBusy} variant="danger" onPress={() => void ws.confirmDelete()}>
+                  删除
+                </Button>
+              </AlertDialog.Footer>
+            </AlertDialog.Dialog>
+          </AlertDialog.Container>
+        </AlertDialog.Backdrop>
+      ) : null}
+
+      {ws.createDraft ? (
+        <CreateNameDialog
+          draft={ws.createDraft}
+          parentName={
+            ws.createDraft.parentKey === HOME_DIR_ID
+              ? "家目录"
+              : (byId.get(ws.createDraft.parentKey)?.name ?? ws.createDraft.parentKey)
+          }
+          onChange={(patch) => ws.setCreateDraft((d) => (d ? {...d, ...patch} : d))}
+          onClose={() => ws.setCreateDraft(null)}
+          onConfirm={() => void ws.confirmCreate()}
+        />
+      ) : null}
     </div>
+  );
+}
+
+// ── 右键菜单 ────────────────────────────────────────────────────────────────
+
+interface TreeContextMenuProps {
+  /** null = closed; otherwise the right-clicked node id + cursor point. */
+  menu: {key: string | null; x: number; y: number} | null;
+  menuNode: WsNode | null;
+  onClose: () => void;
+  onCreate: (kind: "file" | "dir") => void;
+  onPreview: () => void;
+  onDownload: () => void;
+  onCopyPath: () => void;
+  onRefresh: () => void;
+  onDelete: () => void;
+}
+
+/**
+ * Right-click menu for the directory tree.
+ *
+ * The tree has many dynamic rows, so none of them can be a ContextMenu.Trigger
+ * of its own. The parent instead captures `contextmenu` on the tree wrapper
+ * (native listener, same pattern as the row-click handler) and opens this
+ * controlled menu. The invisible 1px trigger is pinned to the cursor point,
+ * so the popover — which anchors to its trigger — appears where the user
+ * right-clicked.
+ */
+function TreeContextMenu({
+  menu,
+  menuNode,
+  onClose,
+  onCreate,
+  onPreview,
+  onDownload,
+  onCopyPath,
+  onRefresh,
+  onDelete,
+}: TreeContextMenuProps) {
+  const isFile = menuNode?.type === "file";
+  const onBlank = menu != null && menu.key == null;
+  return (
+    <ContextMenu open={menu != null} onOpenChange={(open) => !open && onClose()}>
+      <ContextMenu.Trigger
+        className="pointer-events-none fixed h-px w-px opacity-0"
+        style={menu ? {left: menu.x, top: menu.y} : {left: -100, top: -100}}
+      >
+        {null}
+      </ContextMenu.Trigger>
+      <ContextMenu.Popover>
+        <ContextMenu.Menu>
+          <ContextMenu.Item
+            textValue="新建文件"
+            onAction={() => onCreate("file")}
+          >
+            <FilePlus className="text-muted size-4" />
+            <Label>新建文件</Label>
+          </ContextMenu.Item>
+          <ContextMenu.Item
+            textValue="新建文件夹"
+            onAction={() => onCreate("dir")}
+          >
+            <FolderPlus className="text-muted size-4" />
+            <Label>新建文件夹</Label>
+          </ContextMenu.Item>
+          <ContextMenu.Separator />
+          {isFile ? (
+            <>
+              <ContextMenu.Item textValue="预览" onAction={onPreview}>
+                <Eye className="text-muted size-4" />
+                <Label>预览</Label>
+              </ContextMenu.Item>
+              <ContextMenu.Item textValue="下载" onAction={onDownload}>
+                <FileArrowDown className="text-muted size-4" />
+                <Label>下载</Label>
+              </ContextMenu.Item>
+            </>
+          ) : null}
+          {menu?.key ? (
+            <>
+              <ContextMenu.Item textValue="复制路径" onAction={onCopyPath}>
+                <Copy className="text-muted size-4" />
+                <Label>复制路径</Label>
+              </ContextMenu.Item>
+              <ContextMenu.Separator />
+              <ContextMenu.Item textValue="删除" variant="danger" onAction={onDelete}>
+                <TrashBin className="text-danger size-4" />
+                <Label>删除</Label>
+              </ContextMenu.Item>
+            </>
+          ) : null}
+          {onBlank ? (
+            <ContextMenu.Item textValue="刷新" onAction={onRefresh}>
+              <ArrowRotateRight className="text-muted size-4" />
+              <Label>刷新</Label>
+            </ContextMenu.Item>
+          ) : null}
+        </ContextMenu.Menu>
+      </ContextMenu.Popover>
+    </ContextMenu>
+  );
+}
+
+// ── 新建文件/文件夹命名对话框 ─────────────────────────────────────────────────
+
+interface CreateNameDialogProps {
+  draft: WsCreateDraft;
+  /** Display name of the parent folder, for the hint line. */
+  parentName: string;
+  onChange: (patch: Partial<WsCreateDraft>) => void;
+  onClose: () => void;
+  onConfirm: () => void;
+}
+
+function CreateNameDialog({draft, parentName, onChange, onClose, onConfirm}: CreateNameDialogProps) {
+  const isFile = draft.kind === "file";
+  return (
+    <Modal.Backdrop
+      isDismissable={!draft.busy}
+      isOpen
+      onOpenChange={(open) => {
+        if (!open && !draft.busy) onClose();
+      }}
+    >
+      <Modal.Container>
+        <Modal.Dialog className="sm:max-w-[400px]">
+          <Modal.Header>
+            <span className="bg-accent/15 text-accent flex size-9 shrink-0 items-center justify-center rounded-full">
+              {isFile ? <FilePlus className="size-4" /> : <FolderPlus className="size-4" />}
+            </span>
+            <Modal.Heading>{isFile ? "新建文件" : "新建文件夹"}</Modal.Heading>
+            <span className="flex-1" />
+            <Modal.CloseTrigger isDisabled={draft.busy} />
+          </Modal.Header>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              onConfirm();
+            }}
+          >
+            <Modal.Body>
+              <Label className="text-muted mb-1.5 text-xs font-medium" htmlFor="ws-create-name">
+                名称
+              </Label>
+              <Input
+                autoFocus
+                id="ws-create-name"
+                name="name"
+                placeholder={isFile ? "例如 notes.md" : "例如 research"}
+                value={draft.name}
+                onChange={(e) => onChange({name: e.target.value, error: null})}
+                onFocus={(e) => e.currentTarget.select()}
+              />
+              {draft.error ? (
+                <p className="text-danger mt-1.5 text-xs">{draft.error}</p>
+              ) : (
+                <p className="text-muted mt-1.5 text-xs">将创建在「{parentName}」下</p>
+              )}
+            </Modal.Body>
+            <Modal.Footer>
+              <Button isDisabled={draft.busy} variant="tertiary" onPress={onClose}>
+                取消
+              </Button>
+              <Button
+                isDisabled={draft.busy || !draft.name.trim()}
+                isPending={draft.busy}
+                type="submit"
+              >
+                创建
+              </Button>
+            </Modal.Footer>
+          </form>
+        </Modal.Dialog>
+      </Modal.Container>
+    </Modal.Backdrop>
   );
 }
 

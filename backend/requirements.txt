@@ -12,3 +12,4 @@ ag-ui-protocol
 pydantic
 httpx
 python-multipart
+websockets
