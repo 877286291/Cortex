@@ -183,8 +183,14 @@ def build_suggestions(user_id: str, limit: int = LIMIT) -> list[dict]:
     for i, topic in enumerate(_recent_topics(user_id)):
         add("recent", _RECENT_TEMPLATES[i % len(_RECENT_TEMPLATES)].format(topic=topic))
 
-    # 2) recently touched workspace files
+    # 2) recently touched workspace files — but skip a file that a card
+    # already added points at: the user's last message often IS this very
+    # suggestion clicked last time, so the recent-topic card and the
+    # workspace card would otherwise say the same thing.
     for rel in _recent_files(user_id):
+        stem = Path(rel).name
+        if any(stem in item["text"] for item in out):
+            continue
         add("workspace", _file_suggestion(rel))
 
     # 3) time-of-day ritual
