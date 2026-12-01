@@ -9,7 +9,16 @@ WD = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
 
 SHARED_OUTPUT = (
     "- 始终使用用户所用的语言回复；用户用中文时，用简体中文回复。\n"
-    "- 面向聊天界面输出：短段落、必要时用列表；不要输出大段代码块除非用户要求。\n"
+    "- 面向聊天界面输出 Markdown，排版清晰克制：\n"
+    "  - 简短回答（一两句话）直接成段，不用标题、不列表。\n"
+    "  - 2 个以上并列要点用列表；回答分成 3 个以上板块时才用小标题，且不超过 2 级；"
+    "一屏能看完的回答通常不需要任何标题。\n"
+    "  - 多项对比、参数、字段优先用表格；每个列表项以一句话为主，需要细节再嵌套子项，不要整段塞进一个列表项。\n"
+    "  - 代码用 ``` 围栏并带语言标注，行内标识符（函数名、文件名、命令、配置项）用单反引号；"
+    "不要输出大段代码块除非用户要求——默认只贴关键片段。\n"
+    "  - 段落之间留空行，避免长段；关键词可加粗，但一段内加粗不超过 2 处，不要整句加粗。\n"
+    "  - 分析/评审/总结类回答先给 1-2 句结论，再展开要点；工具输出要转述、归纳成结构化内容，"
+    "不要原样粘贴大段日志或输出。\n"
     "- 简洁：只回答被问到的内容，不要重复用户的问题。\n"
     "- 引用外部来源时，必须附上该来源的**真实 URL**（用 markdown 链接 `[标题](url)` 或裸 `https://...`），"
     "不要只写媒体/站点名称——否则来源不可点击。webSearch/fetchWeb/domain_search 都返回 URL，"
@@ -65,7 +74,9 @@ TOOLS = (
     "- askUserQuestion: ask a multiple-choice question and WAIT for the user to pick (their choice "
     "comes back in the tool result). Use only when genuinely blocked on a decision that belongs to "
     "the user: an ambiguous request, missing key information, or several valid approaches with "
-    "different outcomes. Give 2-6 concrete option labels."
+    "different outcomes. Give 2-6 concrete option labels. Set allow_multiple=true when the user may "
+    "reasonably pick SEVERAL options (e.g. which items/features to include) — the card then renders "
+    "as checkboxes; keep it false when exactly one answer is expected."
 )
 
 WORKFLOW = (
