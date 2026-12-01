@@ -21,6 +21,12 @@ const nextConfig: NextConfig = {
   allowedDevOrigins: ["127.0.0.1", "localhost", "192.168.0.172"],
   experimental: {
     agentUpgrade: "security",
+    // Next's proxy truncates request bodies at 10MB by default — a workspace
+    // upload above that would send a partial multipart, the backend would
+    // hang ~30s waiting for the rest and answer 500. Raise the cap so large
+    // xlsx/pptx uploads stream through (the body is buffered in Node up to
+    // this size before being proxied).
+    proxyClientMaxBodySize: "512mb",
   },
   devIndicators: {
     position: "bottom-right",

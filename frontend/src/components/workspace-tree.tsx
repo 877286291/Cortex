@@ -3,26 +3,40 @@
 import {
   ArrowDownToLine,
   ArrowRotateRight,
+  ArrowUpFromLine,
   ChevronsCollapseUpRight,
   ChevronsExpandUpRight,
   Copy,
+  Database,
   Eye,
+  File as FileOutline,
   FileArrowDown,
   FileCode,
+  FileLetterP,
+  FileLetterW,
+  FileLetterX,
   FilePlus,
   FileText,
+  FileZipper,
+  Filmstrip,
+  Font,
   Folder,
+  FolderArrowUp,
   FolderOpen,
   FolderPlus,
   FolderTree,
   House,
+  MusicNote,
+  Picture,
   Terminal,
   TrashBin,
+  Video,
 } from "@gravity-ui/icons";
 import {AlertDialog, Button, Input, Label, Modal, Tabs, Tooltip} from "@heroui/react";
 import {ContextMenu, FileTree, useAppLayout} from "@heroui-pro/react";
 import {Markdown} from "@heroui-pro/react/markdown";
 import {usePathname} from "next/navigation";
+import * as XLSX from "xlsx";
 import {Collection} from "react-aria-components/Collection";
 import {DropIndicator, useDragAndDrop} from "react-aria-components";
 import {
@@ -33,6 +47,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type ChangeEvent,
   type KeyboardEvent,
 } from "react";
 import type {Key} from "react";
@@ -125,6 +140,54 @@ function collectDefaultExpanded(nodes: WsNode[]): string[] {
   return out;
 }
 
+/** A dropped file with the folder path it should be written under. */
+type DroppedItem = {file: File; relPath: string};
+
+/** Minimal structural type for the (deprecated but universal) FileSystemEntry API. */
+interface FsEntry {
+  name: string;
+  isFile: boolean;
+  isDirectory: boolean;
+  file: (cb: (f: File) => void, err?: (e: Error) => void) => void;
+  createReader: () => {
+    readEntries: (cb: (entries: FsEntry[]) => void, err?: (e: Error) => void) => void;
+  };
+}
+
+/**
+ * Flatten a dropped FileSystemEntry (file or directory) into (file, relPath)
+ * pairs, recursing into directories so OS folder drags keep their structure.
+ */
+function entryToFiles(entry: FsEntry, prefix = ""): Promise<DroppedItem[]> {
+  return new Promise((resolve) => {
+    if (entry.isFile) {
+      entry.file((f) => resolve([{file: f, relPath: `${prefix}${f.name}`}]), () => resolve([]));
+      return;
+    }
+    if (!entry.isDirectory) {
+      resolve([]);
+      return;
+    }
+    const reader = entry.createReader();
+    const all: FsEntry[] = [];
+    const drain = () =>
+      reader.readEntries(
+        (batch) => {
+          if (!batch.length) {
+            Promise.all(all.map((en) => entryToFiles(en, `${prefix}${entry.name}/`))).then(
+              (lists) => resolve(lists.flat()),
+            );
+          } else {
+            all.push(...batch);
+            drain(); // readEntries caps at 100 entries per call
+          }
+        },
+        () => resolve([]),
+      );
+    drain();
+  });
+}
+
 function formatBytes(size?: number): string {
   if (size == null) return "";
   if (size < 1024) return `${size} B`;
@@ -148,21 +211,42 @@ function isOfficeFile(name: string): boolean {
   return /\.(docx?|xlsx?|pptx?|odt|ods|odp)$/i.test(name);
 }
 
+/** Spreadsheets we can render natively in the browser (SheetJS) — no
+ *  server-side conversion, so the preview shows the original file. */
+function isSheetFile(name: string): boolean {
+  return /\.(xlsx?|csv|tsv)$/i.test(name);
+}
+
 /** Binary previews above these sizes would strain the browser tab. */
 const IMAGE_PREVIEW_MAX = 20 * 1024 * 1024;
 const PDF_PREVIEW_MAX = 100 * 1024 * 1024;
 const OFFICE_PREVIEW_MAX = 50 * 1024 * 1024;
 
-function isCodeFile(name: string): boolean {
-  return /\.(py|js|jsx|ts|tsx|json|ya?ml|sh|css|html?|sql|toml|ini|cfg|env|txt)$/i.test(name);
-}
+/**
+ * File icon by type, colored like OS file managers (Excel = green,
+ * Word = blue, PDF = red, …). Unknown types fall back to the muted
+ * generic file outline.
+ */
+const FILE_GLYPHS: {exts: string[]; Icon: typeof FileOutline; cls: string}[] = [
+  {exts: ["xlsx", "xls", "csv", "tsv", "ods", "numbers"], Icon: FileLetterX, cls: "text-emerald-500"},
+  {exts: ["doc", "docx", "dot", "rtf", "odt", "pages"], Icon: FileLetterW, cls: "text-blue-500"},
+  {exts: ["ppt", "pptx", "pps", "pot", "potx", "key", "odp"], Icon: Filmstrip, cls: "text-orange-500"},
+  {exts: ["pdf"], Icon: FileLetterP, cls: "text-red-500"},
+  {exts: ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "heic", "avif", "tif", "tiff"], Icon: Picture, cls: "text-violet-500"},
+  {exts: ["mp4", "mov", "avi", "mkv", "webm", "flv", "wmv", "m4v", "mpg", "mpeg"], Icon: Video, cls: "text-rose-500"},
+  {exts: ["mp3", "wav", "flac", "ogg", "m4a", "aac", "wma", "opus", "mid", "midi"], Icon: MusicNote, cls: "text-fuchsia-500"},
+  {exts: ["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "zst", "iso", "dmg"], Icon: FileZipper, cls: "text-amber-500"},
+  {exts: ["db", "sqlite", "sqlite3", "sql", "mdb", "accdb"], Icon: Database, cls: "text-indigo-400"},
+  {exts: ["py", "js", "jsx", "ts", "tsx", "mjs", "cjs", "json", "yaml", "yml", "toml", "ini", "cfg", "env", "sh", "bash", "css", "scss", "less", "html", "htm", "xml", "c", "cc", "cpp", "h", "hpp", "cs", "go", "rs", "java", "php", "rb", "swift", "kt", "lua", "r"], Icon: FileCode, cls: "text-cyan-500"},
+  {exts: ["ttf", "otf", "woff", "woff2", "eot"], Icon: Font, cls: "text-teal-500"},
+  {exts: ["txt", "md", "markdown", "log", "rst"], Icon: FileText, cls: "text-slate-400"},
+];
 
 function FileIcon({name}: {name: string}) {
-  return isCodeFile(name) ? (
-    <FileCode className="text-muted size-4" />
-  ) : (
-    <FileText className="text-muted size-4" />
-  );
+  const ext = name.includes(".") ? name.slice(name.lastIndexOf(".") + 1).toLowerCase() : "";
+  const glyph = FILE_GLYPHS.find((g) => g.exts.includes(ext));
+  const Icon = glyph?.Icon ?? FileOutline;
+  return <Icon className={`${glyph?.cls ?? "text-muted"} size-4`} />;
 }
 
 /**
@@ -434,12 +518,59 @@ export function useWorkspace() {
     }
   }, [pendingDelete, deleteBusy, load, previewPath, closePreview]);
 
+  // ── Upload (files / whole folder) into a workspace directory ──
+  /** True while an upload request is in flight. */
+  const [uploading, setUploading] = useState(false);
+  /** Transient upload result banner (null = hidden). */
+  const [uploadNotice, setUploadNotice] = useState<{text: string; error: boolean} | null>(null);
+  const uploadNoticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      if (uploadNoticeTimer.current) clearTimeout(uploadNoticeTimer.current);
+    },
+    [],
+  );
+
+  /**
+   * Upload browser files into a workspace directory ("" = root). Folder
+   * uploads keep their structure via webkitRelativePath. Expands the
+   * destination and refreshes the tree on success.
+   */
+  const uploadFilesTo = useCallback(
+    async (destDir: string, items: {file: File; relPath: string}[]) => {
+      if (!items.length || uploading) return;
+      setUploading(true);
+      setUploadNotice(null);
+      const flashError = (text: string) => {
+        setUploadNotice({text, error: true});
+        if (uploadNoticeTimer.current) clearTimeout(uploadNoticeTimer.current);
+        uploadNoticeTimer.current = setTimeout(() => setUploadNotice(null), 5000);
+      };
+      try {
+        await workspaceApi.uploadFiles(items, destDir);
+        const targetKey = destDir || HOME_DIR_ID;
+        setExpandedKeys((prev) => (prev.includes(targetKey) ? prev : [...prev, targetKey]));
+        await load(true);
+        // No success banner: the refreshed tree showing the new file is the
+        // feedback (per user request). Failures still surface in red.
+      } catch (e) {
+        flashError(e instanceof Error ? e.message : "上传失败");
+      } finally {
+        setUploading(false);
+      }
+    },
+    [uploading, load, setExpandedKeys],
+  );
+
   return {
     tab,
     setTab,
     tree,
     error,
     refreshing,
+    uploading,
+    uploadNotice,
+    uploadFilesTo,
     expandedKeys,
     setExpandedKeys,
     selectedKeys,
@@ -490,6 +621,7 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
     previewChat,
     setExpandedKeys,
     setSelectedKeys,
+    uploadFilesTo,
   } = ws;
 
   // Initial load + reload when the active chat (workspace) changes.
@@ -513,6 +645,52 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
     return () => clearInterval(id);
   }, [isAsideOpen, load]);
 
+  // ── Upload pickers (files / folder) ─────────────────────────────────────
+  // Hidden <input type=file>; the context menu / header buttons set
+  // `uploadTarget` (the destination dir, "" = root) and click the matching one.
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
+  const [uploadTarget, setUploadTarget] = useState<string | null>(null);
+
+  const openPicker = useCallback((kind: "files" | "folder", dest: string) => {
+    setUploadTarget(dest);
+    (kind === "files" ? fileInputRef : folderInputRef).current?.click();
+  }, []);
+
+  const onFilesPicked = useCallback(
+    (e: ChangeEvent<HTMLInputElement>) => {
+      const files = Array.from(e.target.files ?? []);
+      e.target.value = ""; // allow re-picking the same files
+      const dest = uploadTarget;
+      setUploadTarget(null);
+      if (dest == null || !files.length) return;
+      // webkitRelativePath is set for folder-picker selections
+      // ("pickedFolder/sub/file.txt"); plain multi-file picks are flat.
+      const items = files.map((f) => ({
+        file: f,
+        relPath: (f as File & {webkitRelativePath?: string}).webkitRelativePath || f.name,
+      }));
+      void ws.uploadFilesTo(dest, items);
+    },
+    [uploadTarget, ws],
+  );
+
+  // ── Drag & drop upload from the OS ───────────────────────────────────────
+  // External drags carry "Files" in dataTransfer.types; internal tree drags
+  // carry only "text/plain" (react-aria's DnD), so the two never collide:
+  // this handler uploads OS files, react-aria keeps moving tree rows.
+  /** null = no file drag over the panel; otherwise the dir that would receive it. */
+  const [osDropDir, setOsDropDir] = useState<string | null>(null);
+  /** Box (panel-relative) of the target dir's ROW — only that row is highlighted. */
+  const [osDropRow, setOsDropRow] = useState<{
+    key: string;
+    top: number;
+    left: number;
+    width: number;
+    height: number;
+  } | null>(null);
+  const dirsPanelRef = useRef<HTMLDivElement>(null);
+
   const byId = useMemo(() => {
     const map = new Map<string, WsNode>();
     const walk = (list: WsNode[]) => {
@@ -524,6 +702,118 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
     if (ws.tree) walk(ws.tree);
     return map;
   }, [ws.tree]);
+
+  // Header upload buttons target the SELECTED directory (root when nothing
+  // is selected) — so "upload into X" works without drag & drop: pick a
+  // folder in the tree, then click 上传文件 / 上传文件夹.
+  const selectedDir = useMemo(() => {
+    const key = ws.selectedKeys[0];
+    if (!key) return null;
+    const node = byId.get(key);
+    if (!node) return null; // dangling selection (node deleted since)
+    const dir = node.type === "dir" ? node.id : parentKeyOf(node.id);
+    return dir === HOME_DIR_ID ? "" : dir;
+  }, [ws.selectedKeys, byId]);
+  const uploadDestName =
+    selectedDir == null || selectedDir === ""
+      ? "家目录"
+      : byId.get(selectedDir)?.name ?? selectedDir;
+
+  useEffect(() => {
+    const el = dirsPanelRef.current;
+    if (!el) return;
+    const hasFiles = (e: DragEvent) =>
+      Array.from(e.dataTransfer?.types ?? []).includes("Files");
+    // Destination: hovered dir row, the parent of a hovered file row, or the
+    // workspace root when hovering blank space.
+    const dirForEvent = (e: DragEvent): string | null => {
+      const key = (e.target as Element).closest<HTMLElement>(".file-tree__item")?.dataset.key;
+      if (!key || key === HOME_DIR_ID) return "";
+      const node = byId.get(key);
+      if (!node) return null; // over an unknown row — decline the drop
+      const dir = node.type === "dir" ? node.id : parentKeyOf(node.id);
+      return dir === HOME_DIR_ID ? "" : dir;
+    };
+    // Box of the target dir's row (panel-relative); null when there is no
+    // row to point at (empty workspace) — the fallback overlay is used.
+    const rowForDir = (dir: string) => {
+      const key = dir === "" ? HOME_DIR_ID : dir;
+      const rowEl = el.querySelector<HTMLElement>(`[data-key="${CSS.escape(key)}"]`);
+      if (!rowEl) return null;
+      const panel = el.getBoundingClientRect();
+      const row = rowEl.getBoundingClientRect();
+      return {key, top: row.top - panel.top, left: row.left - panel.left, width: row.width, height: row.height};
+    };
+    // All handlers are registered in the CAPTURE phase, and file drags are
+    // stopped here (at the panel boundary), BEFORE any tree row sees them.
+    // Why: the tree's per-row DnD (react-aria useDrop, backing row-move)
+    // handles the same events at the React root — i.e. AFTER any ancestor
+    // listener — and for drags it doesn't recognize (OS files) it writes
+    // dataTransfer.dropEffect = "none". As the last write, that "none" wins:
+    // real drags over a row show the forbidden cursor and the browser never
+    // dispatches "drop". (Synthetic dispatchEvent tests can't catch this —
+    // they bypass the browser's dropEffect gate.) Internal row drags carry
+    // only text/plain, so hasFiles() is false and they pass through
+    // untouched. e.target is already the hovered element in the capture
+    // phase, so dirForEvent keeps working unchanged.
+    const onDragEnter = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.stopPropagation();
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+    };
+    const onDragOver = (e: DragEvent) => {
+      if (!hasFiles(e) || e.dataTransfer == null) return;
+      e.stopPropagation();
+      const dir = dirForEvent(e);
+      if (dir == null) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "copy";
+      setOsDropDir((cur) => (cur === dir ? cur : dir));
+      // Re-measure only when the target dir changes — the row is static
+      // while the cursor sits on it.
+      const row = rowForDir(dir);
+      setOsDropRow((cur) => (row && cur?.key === row.key ? cur : row));
+    };
+    const onDragLeave = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.stopPropagation();
+      if (!el.contains(e.relatedTarget as Node | null)) {
+        setOsDropDir(null);
+        setOsDropRow(null);
+      }
+    };
+    const onDrop = (e: DragEvent) => {
+      const dt = e.dataTransfer;
+      if (!hasFiles(e) || dt == null) return;
+      e.stopPropagation();
+      e.preventDefault();
+      const dir = dirForEvent(e) ?? "";
+      setOsDropDir(null);
+      setOsDropRow(null);
+      const items = Array.from(dt.items ?? []);
+      const plainFiles = Array.from(dt.files ?? []); // capture: dt may null after drop
+      const entries = items
+        .map((it) => (it as unknown as {webkitGetAsEntry?: () => FsEntry | null}).webkitGetAsEntry?.())
+        .filter((en): en is FsEntry => en != null);
+      void (async () => {
+        const dropped = entries.length
+          ? (await Promise.all(entries.map((en) => entryToFiles(en)))).flat()
+          : plainFiles.map((f) => ({file: f, relPath: f.name}));
+        if (dropped.length) void uploadFilesTo(dir, dropped);
+      })();
+    };
+    el.addEventListener("dragenter", onDragEnter, true);
+    el.addEventListener("dragover", onDragOver, true);
+    el.addEventListener("dragleave", onDragLeave, true);
+    el.addEventListener("drop", onDrop, true);
+    return () => {
+      el.removeEventListener("dragenter", onDragEnter, true);
+      el.removeEventListener("dragover", onDragOver, true);
+      el.removeEventListener("dragleave", onDragLeave, true);
+      el.removeEventListener("drop", onDrop, true);
+    };
+  }, [byId, uploadFilesTo]);
 
   // Wrap the workspace contents in a synthetic 家目录 root so the tree
   // shows the full hierarchy (家目录 → top-level entries), like an OS
@@ -563,10 +853,18 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
     if (!el) return;
     const onClick = (e: MouseEvent) => {
       const target = e.target as HTMLElement;
-      if (target.closest(".file-tree__chevron, button")) return;
+      if (target.closest(".file-tree__chevron")) return;
       const key = target.closest<HTMLElement>(".file-tree__item")?.dataset.key;
       if (!key) return;
       if (key !== HOME_DIR_ID && byId.get(key)?.type !== "dir") return;
+      // Selecting the dir row makes it the destination of the header
+      // upload buttons (uploadDestName); single-click also toggles
+      // expand, like an OS file explorer. (The row body is a <button> —
+      // it has no handler of its own, so it must be handled here.)
+      // Deferred by one tick: react-aria may answer the same click with
+      // onSelectionChange("none") (row body is a <button>), which would
+      // wipe a synchronously-set selection.
+      setTimeout(() => setSelectedKeys([key]), 0);
       setExpandedKeys((prev) =>
         prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key],
       );
@@ -702,6 +1000,40 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
         <span className="flex-1" />
         <Tooltip delay={0}>
           <Button
+            aria-label={`上传文件到「${uploadDestName}」`}
+            isDisabled={ws.uploading}
+            isIconOnly
+            size="sm"
+            variant="ghost"
+            onPress={() => openPicker("files", selectedDir ?? "")}
+          >
+            <ArrowUpFromLine className="size-4" />
+          </Button>
+          <Tooltip.Content placement="bottom">
+            <span className="text-xs">
+              上传文件到「{uploadDestName}」
+            </span>
+          </Tooltip.Content>
+        </Tooltip>
+        <Tooltip delay={0}>
+          <Button
+            aria-label={`上传文件夹到「${uploadDestName}」`}
+            isDisabled={ws.uploading}
+            isIconOnly
+            size="sm"
+            variant="ghost"
+            onPress={() => openPicker("folder", selectedDir ?? "")}
+          >
+            <FolderArrowUp className="size-4" />
+          </Button>
+          <Tooltip.Content placement="bottom">
+            <span className="text-xs">
+              上传文件夹到「{uploadDestName}」
+            </span>
+          </Tooltip.Content>
+        </Tooltip>
+        <Tooltip delay={0}>
+          <Button
             aria-label="刷新"
             isDisabled={ws.refreshing}
             isIconOnly
@@ -730,12 +1062,25 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
         </Tabs.List>
 
         <Tabs.Panel className="min-h-0 flex-1 overflow-y-auto" id="dirs">
+          <div ref={dirsPanelRef} className="relative h-full">
           {dndNotice ? (
             <div
               role="status"
               className="text-danger border-danger/40 bg-danger/10 mx-2 mt-2 rounded-md border px-3 py-1.5 text-xs"
             >
               {dndNotice}
+            </div>
+          ) : null}
+          {ws.uploading || ws.uploadNotice ? (
+            <div
+              role="status"
+              className={
+                ws.uploadNotice?.error
+                  ? "text-danger border-danger/40 bg-danger/10 mx-2 mt-2 rounded-md border px-3 py-1.5 text-xs"
+                  : "text-success border-success/40 bg-success/10 mx-2 mt-2 rounded-md border px-3 py-1.5 text-xs"
+              }
+            >
+              {ws.uploading ? "正在上传…" : ws.uploadNotice!.text}
             </div>
           ) : null}
           {ws.error ? (
@@ -809,6 +1154,28 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
               </FileTree>
             </div>
           )}
+          {osDropRow ? (
+            // Highlight ONLY the target dir's row — the rest of the panel
+            // stays untouched (the old full-panel blue flood was too loud).
+            // A small chip names the destination (release = upload there).
+            <div
+              className="pointer-events-none absolute z-20"
+              style={{top: osDropRow.top, left: osDropRow.left, width: osDropRow.width, height: osDropRow.height}}
+            >
+              <div className="bg-accent/15 absolute inset-0 rounded-md ring-2 ring-accent" />
+              <span className="border-border bg-background/95 text-foreground absolute top-full left-0 mt-0.5 block max-w-full truncate rounded px-1.5 py-0.5 text-xs shadow-sm">
+                松开上传到「{osDropRow.key === HOME_DIR_ID ? "家目录" : byId.get(osDropRow.key)?.name ?? osDropRow.key}」
+              </span>
+            </div>
+          ) : osDropDir != null ? (
+            // No row to point at (empty workspace) → panel-level hint.
+            <div className="border-accent bg-accent/10 pointer-events-none absolute inset-0 z-20 flex items-center justify-center rounded-md border-2 border-dashed">
+              <span className="bg-background/90 text-foreground rounded-md px-3 py-1.5 text-sm font-medium">
+                松开上传到「{osDropDir === "" ? "家目录" : byId.get(osDropDir)?.name ?? osDropDir}」
+              </span>
+            </div>
+          ) : null}
+          </div>
         </Tabs.Panel>
 
         <Tabs.Panel className="min-h-0 flex-1" id="term">
@@ -831,6 +1198,14 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
         menu={menu}
         menuNode={menuNode}
         onClose={() => setMenu(null)}
+        onUploadFiles={() => {
+          setMenu(null);
+          openPicker("files", menuCreateParent === HOME_DIR_ID ? "" : menuCreateParent);
+        }}
+        onUploadFolder={() => {
+          setMenu(null);
+          openPicker("folder", menuCreateParent === HOME_DIR_ID ? "" : menuCreateParent);
+        }}
         onCreate={(kind) => {
           setMenu(null);
           ws.startCreate(kind, menuCreateParent);
@@ -916,6 +1291,28 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
           onConfirm={() => void ws.confirmCreate()}
         />
       ) : null}
+
+      {/* Upload pickers (opened by the header buttons / context menu).
+          webkitdirectory is non-standard, hence the spread bypass. */}
+      <input
+        aria-hidden="true"
+        className="hidden"
+        multiple
+        ref={fileInputRef}
+        tabIndex={-1}
+        type="file"
+        onChange={onFilesPicked}
+      />
+      <input
+        aria-hidden="true"
+        className="hidden"
+        multiple
+        ref={folderInputRef}
+        tabIndex={-1}
+        type="file"
+        {...{webkitdirectory: ""}}
+        onChange={onFilesPicked}
+      />
     </div>
   );
 }
@@ -927,6 +1324,8 @@ interface TreeContextMenuProps {
   menu: {key: string | null; x: number; y: number} | null;
   menuNode: WsNode | null;
   onClose: () => void;
+  onUploadFiles: () => void;
+  onUploadFolder: () => void;
   onCreate: (kind: "file" | "dir") => void;
   onPreview: () => void;
   onDownload: () => void;
@@ -949,6 +1348,8 @@ function TreeContextMenu({
   menu,
   menuNode,
   onClose,
+  onUploadFiles,
+  onUploadFolder,
   onCreate,
   onPreview,
   onDownload,
@@ -968,6 +1369,15 @@ function TreeContextMenu({
       </ContextMenu.Trigger>
       <ContextMenu.Popover>
         <ContextMenu.Menu>
+          <ContextMenu.Item textValue="上传文件" onAction={onUploadFiles}>
+            <ArrowUpFromLine className="text-muted size-4" />
+            <Label>上传文件</Label>
+          </ContextMenu.Item>
+          <ContextMenu.Item textValue="上传文件夹" onAction={onUploadFolder}>
+            <FolderArrowUp className="text-muted size-4" />
+            <Label>上传文件夹</Label>
+          </ContextMenu.Item>
+          <ContextMenu.Separator />
           <ContextMenu.Item
             textValue="新建文件"
             onAction={() => onCreate("file")}
@@ -1328,10 +1738,156 @@ function ImagePreview({name, nonce, url}: {name: string; nonce: number; url: str
   );
 }
 
+/** Render cap per sheet — more rows would strain the DOM. */
+const SHEET_MAX_ROWS = 2000;
+
+/** Excel-style column letters from a 0-based index (0→A, 25→Z, 26→AA). */
+function columnLabel(index: number): string {
+  let s = "";
+  let n = index;
+  do {
+    s = String.fromCharCode(65 + (n % 26)) + s;
+    n = Math.floor(n / 26) - 1;
+  } while (n >= 0);
+  return s;
+}
+
 /**
- * Office preview: the server converts to PDF on first request (a few
- * seconds), so warm the conversion with a HEAD request and show progress;
- * the iframe then loads the cached PDF instantly.
+ * Spreadsheet preview (xlsx/xls/csv): fetches the ORIGINAL file and parses
+ * it in the browser (SheetJS) — the user sees the actual workbook (sheets,
+ * cells, formatted values) with no server-side conversion.
+ */
+function SheetPreview({name, nonce, path}: {name: string; nonce: number; path: string}) {
+  const [state, setState] = useState<"loading" | "ready" | "error">("loading");
+  const [message, setMessage] = useState("");
+  const [sheets, setSheets] = useState<{name: string; rows: string[][]; total: number}[]>([]);
+  const [active, setActive] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    setState("loading");
+    setMessage("");
+    (async () => {
+      try {
+        const res = await fetch(workspaceApi.previewUrl(path, {raw: true}), {cache: "no-store"});
+        if (!res.ok) {
+          if (cancelled) return;
+          const data = (await res.json().catch(() => null)) as {error?: string} | null;
+          setMessage(data?.error ?? `加载失败 (${res.status})`);
+          setState("error");
+          return;
+        }
+        const wb = XLSX.read(await res.arrayBuffer(), {type: "array"});
+        if (cancelled) return;
+        // raw:false → Excel-formatted cell text (numbers/dates as displayed).
+        const parsed = wb.SheetNames.map((sn) => {
+          const rows = XLSX.utils.sheet_to_json<string[]>(wb.Sheets[sn], {header: 1, defval: ""});
+          return {name: sn, rows: rows.slice(0, SHEET_MAX_ROWS), total: rows.length};
+        });
+        setSheets(parsed);
+        setActive(0);
+        setState("ready");
+      } catch (e) {
+        if (cancelled) return;
+        setMessage(e instanceof Error ? e.message : "解析失败");
+        setState("error");
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [path, nonce]);
+
+  if (state === "error") {
+    return (
+      <div className="text-danger-soft-foreground bg-danger-soft flex min-h-80 flex-col items-center justify-center gap-1 rounded-md px-4 text-center text-sm">
+        <span>{message}</span>
+        <span className="text-xs">可点击头部「下载」按钮查看原文件</span>
+      </div>
+    );
+  }
+  if (state === "loading") {
+    return (
+      <div className="text-muted flex min-h-80 items-center justify-center text-sm">正在解析表格…</div>
+    );
+  }
+  if (sheets.length === 0) {
+    return (
+      <div className="text-muted flex min-h-80 items-center justify-center text-sm">（空工作簿）</div>
+    );
+  }
+  const sheet = sheets[active];
+  const colCount = Math.max(1, ...sheet.rows.map((r) => r.length));
+  const truncated = sheet.total > SHEET_MAX_ROWS;
+  return (
+    <div className="border-border bg-background flex h-full min-h-80 flex-col overflow-hidden rounded-md border">
+      {sheets.length > 1 ? (
+        <div className="border-border flex shrink-0 items-end gap-1 overflow-x-auto border-b px-2 pt-1">
+          {sheets.map((s, i) => (
+            <button
+              key={s.name}
+              type="button"
+              title={s.name}
+              onClick={() => setActive(i)}
+              className={
+                // nowrap + shrink-0 + truncate: long (Chinese) names must not
+                // wrap into vertical strips or compress in the narrow panel —
+                // the bar scrolls horizontally instead; the tooltip carries
+                // the full name.
+                i === active
+                  ? "border-foreground text-foreground max-w-48 shrink-0 truncate border-b-2 rounded-t-md border px-3 py-1.5 text-xs font-medium"
+                  : "text-muted hover:text-foreground max-w-48 shrink-0 truncate border-b-2 border-transparent rounded-t-md px-3 py-1.5 text-xs"
+              }
+            >
+              {s.name}
+            </button>
+          ))}
+        </div>
+      ) : null}
+      <div className="min-h-0 flex-1 overflow-auto">
+        <table className="w-full border-collapse text-xs">
+          <thead className="text-muted sticky top-0 z-10 bg-muted">
+            <tr>
+              <th className="border-border w-12 select-none border px-2 py-1 text-right font-normal">#</th>
+              {Array.from({length: colCount}, (_, ci) => (
+                <th key={ci} className="border-border min-w-24 select-none border px-2 py-1 text-left font-normal">
+                  {columnLabel(ci)}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {sheet.rows.map((row, ri) => (
+              <tr key={ri} className="hover:bg-muted/40">
+                <td className="text-muted border-border select-none border px-2 py-1 text-right">{ri + 1}</td>
+                {Array.from({length: colCount}, (_, ci) => (
+                  <td
+                    key={ci}
+                    title={row[ci] ?? ""}
+                    className="border-border max-w-96 truncate whitespace-nowrap border px-2 py-1"
+                  >
+                    {row[ci] ?? ""}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {truncated ? (
+        <div className="text-muted border-border shrink-0 border-t px-3 py-1 text-xs">
+          仅显示前 {SHEET_MAX_ROWS} 行（共 {sheet.total} 行），完整内容请下载查看
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * Office preview (docx/pptx/…): the server converts to PDF on first request
+ * (a few seconds), so warm the conversion with a HEAD request and show
+ * progress; the iframe then loads the cached PDF instantly. Spreadsheets
+ * (xlsx/xls/csv) use SheetPreview instead — no conversion.
  */
 function OfficePreview({name, nonce, path}: {name: string; nonce: number; path: string}) {
   const [state, setState] = useState<"converting" | "ready" | "error">("converting");
@@ -1419,13 +1975,14 @@ function PreviewPanel({nonce, path, result}: PreviewPanelProps) {
   const fileName = path?.split("/").pop() ?? "";
   const isImage = isImageFile(fileName);
   const isPdf = isPdfFile(fileName);
-  const isOffice = isOfficeFile(fileName);
+  const isSheet = isSheetFile(fileName); // xlsx/xls/csv — in-browser, no conversion
+  const isOffice = isOfficeFile(fileName) && !isSheet;
   // JSON fetch is still used for the size; unknown (0) counts as "small enough".
   const binaryTooLarge = isImage
     ? (current?.size ?? 0) > IMAGE_PREVIEW_MAX
     : isPdf
       ? (current?.size ?? 0) > PDF_PREVIEW_MAX
-      : isOffice
+      : isOffice || isSheet
         ? (current?.size ?? 0) > OFFICE_PREVIEW_MAX
         : false;
 
@@ -1479,17 +2036,19 @@ function PreviewPanel({nonce, path, result}: PreviewPanelProps) {
             </Tooltip>
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto p-3">
-            {isImage || isPdf || isOffice ? (
+            {isImage || isPdf || isOffice || isSheet ? (
               binaryTooLarge ? (
                 <div className="text-muted flex h-32 items-center justify-center px-4 text-center text-sm">
                   {isImage
                     ? "图片过大（超过 20MB），暂不在线预览，可下载后查看"
-                    : isOffice
-                      ? "Office 文件过大（超过 50MB），暂不在线预览，可下载后查看"
+                    : isOffice || isSheet
+                      ? "文件过大（超过 50MB），暂不在线预览，可下载后查看"
                       : "PDF 过大（超过 100MB），暂不在线预览，可下载后查看"}
                 </div>
               ) : isImage ? (
                 <ImagePreview name={fileName} nonce={nonce} url={workspaceApi.previewUrl(path)} />
+              ) : isSheet ? (
+                <SheetPreview name={fileName} nonce={nonce} path={path} />
               ) : isOffice ? (
                 <OfficePreview name={fileName} nonce={nonce} path={path} />
               ) : (

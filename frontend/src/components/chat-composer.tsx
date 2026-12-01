@@ -255,7 +255,7 @@ export function ChatComposer({
         <PromptInput.Footer>{chatStrings.disclaimer}</PromptInput.Footer>
       </PromptInput>
       {isFileDragging && (
-        <div className="border-primary/60 bg-background/80 pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-2xl border-2 border-dashed backdrop-blur-[1px]">
+        <div className="border-primary/60 bg-background/80 pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-3xl border-2 border-dashed backdrop-blur-[1px]">
           <span className="text-primary text-sm font-medium">{chatStrings.composer.dropFiles}</span>
         </div>
       )}

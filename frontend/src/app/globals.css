@@ -3,6 +3,17 @@
 
 @source "../**/*.{ts,tsx}";
 
+/*
+ * Typography: the design system default --text-sm (14px) reads a touch
+ * small for the main surfaces; bump it to 15px app-wide. The token only
+ * feeds font-size (80 lib usages, all font-size), and
+ * --text-sm--line-height is a unitless ratio, so spacing scales with it.
+ * Unlayered here so it overrides the value from Tailwind's @theme layer.
+ */
+:root {
+  --text-sm: 15px;
+}
+
 body {
   background-color: var(--background);
 }
@@ -28,7 +39,24 @@ body {
 /* Default sidebar (menu) width a bit wider than the library's 240px. */
 .sidebar__offcanvas-wrapper,
 [data-slot="sidebar"] {
-  --sidebar-width: 256px;
+  --sidebar-width: 276px;
+}
+
+/*
+ * Faint tint on the menu sidebar so it reads as a distinct surface from the
+ * conversation column. 2% foreground into the background — one step lighter
+ * than the --background-secondary token (4%); still theme-adaptive.
+ */
+.sidebar {
+  background-color: color-mix(in oklab, var(--background) 98%, var(--foreground) 2%);
+}
+
+/*
+ * Composer: round the prompt shell more than the library default (2x radius,
+ * 16px) — 3x (24px) matches the system's own large-radius input variant.
+ */
+.prompt-input__shell {
+  border-radius: calc(var(--radius) * 3);
 }
 
 /* Workspace file preview in browser fullscreen (Esc exits natively). */

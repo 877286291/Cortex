@@ -231,10 +231,17 @@ async function authJson<T>(path: string, init?: RequestInit): Promise<T> {
 export const authApi = {
   me(): Promise<{user: CortexUser | null}> {
     // 401 -> {user:null} is a valid "not logged in" answer, not an error.
-    return fetch("/auth/me").then(async (res) => {
-      const data = (await res.json().catch(() => null)) as {user: CortexUser | null} | null;
-      return {user: data?.user ?? null};
-    });
+    // Bounded by a timeout: a stale pooled socket (server restarts) can hang
+    // the fetch forever, which would pin the app on the "checking login"
+    // overlay with no way out — failing fast lets AuthGate redirect to /login.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    return fetch("/auth/me", {signal: controller.signal})
+      .then(async (res) => {
+        const data = (await res.json().catch(() => null)) as {user: CortexUser | null} | null;
+        return {user: data?.user ?? null};
+      })
+      .finally(() => clearTimeout(timer));
   },
   login(username: string, password: string): Promise<CortexUser> {
     return authJson<AuthResponse>("/auth/login", {
@@ -348,8 +355,11 @@ export const workspaceApi = {
     return `/workspace/me/file?path=${encodeURIComponent(path)}&download=1`;
   },
   /** Same-origin inline URL: browser renders the file in place (images / PDF). */
-  previewUrl(path: string): string {
-    return `/workspace/me/file?path=${encodeURIComponent(path)}&inline=1`;
+  previewUrl(path: string, opts?: {raw?: boolean}): string {
+    // raw=1 → the original file bytes (client-side sheet parsing);
+    // default → Office files come back as a converted PDF.
+    const raw = opts?.raw ? "&raw=1" : "";
+    return `/workspace/me/file?path=${encodeURIComponent(path)}&inline=1${raw}`;
   },
   /** Run a one-shot shell command inside the user's isolated workspace. */
   async exec(command: string, timeoutMs?: number): Promise<WorkspaceExecResult> {
@@ -379,6 +389,29 @@ export const workspaceApi = {
       throw new Error(data?.error ?? `上传失败 (${res.status})`);
     }
     return {path: data.path};
+  },
+  /**
+   * Upload files (optionally a whole folder) into a workspace directory.
+   * `relPath` carries the folder-relative structure (from webkitRelativePath);
+   * `destDir` is the target directory ("" = workspace root).
+   */
+  async uploadFiles(
+    files: {file: File; relPath: string}[],
+    destDir = "",
+  ): Promise<{count: number; bytes: number; paths: string[]}> {
+    const form = new FormData();
+    for (const {file, relPath} of files) {
+      form.append("files", file, relPath);
+    }
+    const qs = destDir ? `?path=${encodeURIComponent(destDir)}` : "";
+    const res = await fetch(`/workspace/me/files/upload${qs}`, {method: "POST", body: form});
+    const data = (await res.json().catch(() => null)) as
+      | {ok?: boolean; count?: number; bytes?: number; paths?: string[]; error?: string}
+      | null;
+    if (!res.ok || !data?.ok) {
+      throw new Error(data?.error ?? `上传失败 (${res.status})`);
+    }
+    return {count: data.count ?? 0, bytes: data.bytes ?? 0, paths: data.paths ?? []};
   },
   /** Create an empty file in the user's workspace: { path: "rel/path.txt" }. */
   async createFile(path: string): Promise<{path: string}> {

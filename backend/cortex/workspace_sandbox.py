@@ -404,6 +404,71 @@ async def upload_file(user_id: str, filename: str, data: bytes) -> dict:
     return {"path": f"uploads/{safe}"}
 
 
+def clean_rel_path(rel: str) -> str:
+    """Normalize a workspace-relative path ('/'-separated) and validate it.
+
+    Accepts the relative paths browsers send for folder uploads (e.g.
+    ``myproject/src/app.py``). Rejects absolute paths, ``..`` escapes and
+    unsafe segments; dotfiles (``.env``) are allowed, matching what the
+    agent's file tools may already have in the workspace.
+    """
+    s = (rel or "").replace("\\", "/").strip().lstrip("/")
+    parts: list[str] = []
+    for p in s.split("/"):
+        if p in ("", "."):
+            continue
+        if p == ".." or len(p) > 255 or any(ord(c) < 32 or c == ":" for c in p):
+            raise WorkspaceError("invalid path")
+        parts.append(p)
+    return "/".join(parts)
+
+
+async def upload_files(user_id: str, entries: list[tuple[str, bytes]], dest_dir: str = "") -> dict:
+    """Upload multiple files into the workspace, preserving folder structure.
+
+    ``entries`` is a list of ``(relative_path, data)`` pairs where each path is
+    '/'-separated and relative (folder uploads keep their subfolders).
+    ``dest_dir`` is the workspace-relative target directory ("" = root).
+    Existing files are overwritten, like a file-manager copy.
+    Returns ``{"paths": [rel, ...], "bytes": n}``.
+    """
+    key = sanitize_user_id(user_id)
+    if not entries:
+        raise WorkspaceError("no files")
+    if len(entries) > 2000:
+        raise WorkspaceError("too many files (max 2000 per upload)")
+    dest = clean_rel_path(dest_dir)
+    await ensure_workspace(key)
+    total = sum(len(data) for _, data in entries)
+    await _enforce_storage_limit(key, total)
+    root = host_dir(key)
+    base = root / dest
+    written: list[str] = []
+    targets: list[Path] = []
+    new_dirs: set[Path] = {base}
+    for rel, data in entries:
+        clean = clean_rel_path(rel)
+        if not clean:
+            continue
+        target = base / clean
+        new_dirs.add(target.parent)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        targets.append(target)
+        written.append(f"{dest}/{clean}" if dest else clean)
+    # Host-side writes are root-owned; hand the written files and any new
+    # directories to the workspace user so the agent (which runs as wsuser
+    # inside the container) can edit them.
+    if targets:
+        chown_args = [str(p) for p in sorted(new_dirs)] + [str(t) for t in targets]
+        try:
+            subprocess.run(["chown", f"{WS_UID}:{WS_UID}", *chown_args],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+        except Exception:
+            pass
+    return {"paths": written, "bytes": total}
+
+
 async def list_files(user_id: str) -> list[dict]:
     key = sanitize_user_id(user_id)
     up = host_dir(key) / "uploads"

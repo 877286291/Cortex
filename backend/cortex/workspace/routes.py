@@ -1,6 +1,8 @@
 """Workspace + admin HTTP routes (port of src/workspace/routes.ts).
 
     POST /workspace/:userId/files           multipart `file`  -> 201 {ok,user,path,bytes}
+    POST /workspace/:userId/files/upload    multipart `files` (repeated) + ?path=destDir
+                                             (folder uploads keep structure) -> 201 {ok,user,count,bytes,paths}
     DELETE /workspace/:userId/files?path=rel                -> {ok,user,path}     (auth)
     POST /workspace/:userId/files/move     {from,to}        -> {ok,user,from,to}   (auth)
     GET  /workspace/:userId/files                       -> {user,files:[{name,size}]}
@@ -28,6 +30,8 @@ import urllib.parse
 
 import asyncio
 
+from typing import List
+
 from fastapi import APIRouter, File, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 
@@ -36,7 +40,7 @@ from .. import config, stores
 from ..office_preview import is_office_file, office_preview_pdf
 from ..suggestions import build_suggestions
 from ..workspace_sandbox import (WorkspaceError, exec_in_workspace, list_files, list_tree,
-                                 read_workspace_file, upload_file,
+                                 read_workspace_file, upload_file, upload_files,
                                  upgrade_all_workspaces)
 
 router = APIRouter()
@@ -106,6 +110,42 @@ async def upload(request: Request, user_id: str, file: UploadFile = File(...)):
         return _json({"ok": True, "user": uid, "path": out["path"], "bytes": len(data)}, 201)
     except WorkspaceError as e:
         return _json({"error": e.args[0] if e.args else "upload failed"}, 400)
+
+
+@router.post("/workspace/{user_id}/files/upload")
+async def upload_batch(
+    request: Request,
+    user_id: str,
+    # typing.List (not the builtin) — the module defines a route function
+    # named `list`, which would shadow the builtin when FastAPI evals the
+    # stringified annotation (`from __future__ import annotations`).
+    files: List[UploadFile] = File(...),
+    path: str = Query(""),
+):
+    """Upload one or more files into a workspace directory.
+
+    Multipart form with repeated ``files`` fields. Each part's filename may
+    carry a relative path (folder uploads preserve the directory structure).
+    ``?path=rel/dir`` picks the destination directory (default: root).
+    """
+    try:
+        uid = _route_user_id(request, user_id)
+        entries: list[tuple[str, bytes]] = []
+        for f in files:
+            data = await f.read()
+            entries.append((f.filename or "upload", data))
+        out = await upload_files(uid, entries, path)
+        return _json(
+            {"ok": True, "user": uid, "count": len(out["paths"]),
+             "bytes": out["bytes"], "paths": out["paths"]},
+            201,
+        )
+    except _Err as e:
+        return _json({"error": e.args[0]}, e.status)
+    except WorkspaceError as e:
+        return _json({"error": e.args[0] if e.args else "upload failed"}, 400)
+    except Exception as e:  # noqa: BLE001
+        return _json({"error": str(e)}, 500)
 
 
 # ── Workspace file/folder creation (the frontend "new file / new folder" buttons) ──
@@ -261,15 +301,20 @@ async def suggestions(request: Request, user_id: str):
         return _json({"error": str(e)}, 500)
 
 
-@router.get("/workspace/{user_id}/file")
-async def file(request: Request, user_id: str, path: str = Query(""), download: int = Query(0), inline: int = Query(0)):
+# HEAD is declared explicitly: the Office preview warms its LibreOffice
+# conversion with a HEAD request, and starlette >= 1.0 no longer adds HEAD
+# to GET routes automatically (it used to — 405 broke the preview).
+@router.api_route("/workspace/{user_id}/file", methods=["GET", "HEAD"])
+async def file(request: Request, user_id: str, path: str = Query(""), download: int = Query(0), inline: int = Query(0), raw: int = Query(0)):
     try:
         uid = _require_auth_user(request)
         if download or inline:
             target = _resolve_workspace_file(uid, path)
             if not target.is_file():
                 raise _Err("not found", 404)
-            if inline and is_office_file(target.name):
+            # raw=1 serves the original file as-is — the client-side sheet
+            # preview (xlsx/xls/csv) parses it in the browser, no conversion.
+            if inline and not raw and is_office_file(target.name):
                 # Office files have no native browser renderer: preview a
                 # LibreOffice-converted PDF (cached) instead of the original.
                 pdf = await office_preview_pdf(uid, path)

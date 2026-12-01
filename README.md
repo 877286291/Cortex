@@ -1,186 +1,174 @@
-# Cortex — a CopilotKit + FastAPI/LangGraph agent platform
+# Cortex — 基于 CopilotKit + FastAPI/LangGraph 的智能体平台
 
-A small, fully self-contained multi-agent platform. The backend is built with
-**FastAPI** + **LangGraph** (the agent + tools + the CopilotKit runtime exposed
-over the **AG-UI** protocol) and the frontend is a **React** app using
-**CopilotKit v2** components. The model runs on any **OpenAI-compatible**
-endpoint (Ollama, a local vLLM, or a hosted one — see `.env`).
-
-```
- frontend/ (Next.js + React)  -- AG-UI over /copilotkit -->   FastAPI backend :4111
-    CopilotKit provider      <--- streaming events ---      coordinator (LangGraph)
-    CopilotChat                                                       +-- planTask --> planner
-    agent selector                                                    +-- researchTask --> analyst
-                                                                      +-- subtasks (parallel workers)
-```
-
-## The agent
-
-A single **Coordinator** (`coordinatorAgent`) is the entry point the user talks
-to. It is a LangGraph `create_react_agent` that is self-sufficient: it answers
-conversationally, runs shell commands in the user's workspace (`exec`), searches
-the live web (`webSearch` / `fetchWeb`), does date/unit/math, manages a TODO
-checklist, spawns parallel sub-agents for independent sub-tasks (`subtasks`),
-delegates planning / research to specialist agents (`planTask`, `researchTask`),
-edits the user's files directly (`read`/`write`/`edit`/`glob`/`grep`), runs
-multi-source research (`domain_search`), recalls past conversations
-(`conversation_search`), and renders rich cards (`show_widget`, `present_files`,
-`askUserQuestion`).
-
-Delegation is a clean, inspectable pattern: the coordinator owns delegation
-tools that run a focused specialist sub-agent (also a LangGraph agent) and return
-its answer over the same AG-UI stream.
-
-## Per-user isolation
-
-Every user gets an isolated Docker workspace container (`cortex-ws-<userId>`)
-whose `/home/workspace` is a bind mount to a host dir
-(`~/.cortex/workspaces/<userId>`) that survives container rebuilds. The
-`exec` tool and all file tools run *inside* that container as a non-root user,
-so a prompt-injected instruction can't reach another user's files. Long-lived
-state (`TODO.md`, `USER.md`, `conversations.jsonl`) lives in the bind-mounted
-home.
-
-## Tools
-
-- **exec** — run a bash command in the user's workspace container (~20s timeout)
-- **read / write / edit / glob / grep** — workspace file access (path-safe, paged)
-- **webSearch / fetchWeb** — live web search + page fetch
-- **date / unit / calculator** — time, unit conversion, arithmetic
-- **userMemory** — save/recall/delete the user's long-term profile (`USER.md`)
-- **todo** — structured checklist for complex tasks (`TODO.md`)
-- **planTask / researchTask** — delegate to the Planner / Analyst specialists
-- **subtasks** — spawn 2–5 parallel worker sub-agents on independent sub-tasks
-- **domain_search** — systematic multi-source external research with citations
-- **conversation_search** — search the user's own past conversations
-- **show_widget / present_files / askUserQuestion** — in-chat rich cards
-
-## Project layout
+一个小型、完全自包含的多智能体平台。后端基于 **FastAPI** + **LangGraph**
+（智能体 + 工具 + 通过 **AG-UI** 协议暴露的 CopilotKit 运行时），前端是使用
+**CopilotKit v2** 组件的 **React** 应用。模型可接入任意 **OpenAI 兼容**端点
+（Ollama、本地 vLLM 或托管服务 — 见 `.env`）。
 
 ```
-backend/                    # FastAPI + LangGraph backend (port 4111)
-├── app.py                  # FastAPI app (CORS + routers)
-├── run.sh                  # dev run script (host process)
+ frontend/ (Next.js + React)  -- AG-UI over /copilotkit -->   FastAPI 后端 :4111
+    CopilotKit provider      <--- 流式事件 ---              协调器 (LangGraph)
+    CopilotChat                                                       +-- planTask --> 规划器
+    智能体选择器                                                    +-- researchTask --> 分析师
+                                                                      +-- 子任务（并行工作者）
+```
+
+## 智能体
+
+用户对话的入口是一个单一的 **协调器**（`coordinatorAgent`）。它是一个自给自足
+的 LangGraph `create_react_agent`：以对话方式回答、在用户工作区中执行 shell
+命令（`exec`）、实时联网搜索（`webSearch` / `fetchWeb`）、日期/单位/数学计算、
+管理 TODO 清单、为独立的子任务派生并行子智能体（`subtasks`）、把规划/调研委派
+给专职智能体（`planTask`、`researchTask`）、直接编辑用户文件
+（`read`/`write`/`edit`/`glob`/`grep`）、执行多源调研（`domain_search`）、
+召回历史会话（`conversation_search`），以及渲染富文本卡片（`show_widget`、
+`present_files`、`askUserQuestion`）。
+
+委派是一个干净、可检查的模式：协调器拥有委派工具，它运行一个聚焦的专职子智能体
+（同样是 LangGraph 智能体），并通过同一条 AG-UI 流返回其结果。
+
+## 按用户隔离
+
+每个用户拥有一个隔离的 Docker 工作区容器（`cortex-ws-<userId>`），其
+`/home/workspace` 绑定挂载到宿主目录（`~/.cortex/workspaces/<userId>`），容器
+重建后数据依然保留。`exec` 工具和所有文件工具都以非 root 用户身份*在该容器内*
+运行，因此提示词注入的指令无法触及其他用户的文件。长生命周期状态（`TODO.md`、
+`USER.md`、`conversations.jsonl`）保存在绑定挂载的主目录中。
+
+## 工具
+
+- **exec** — 在用户工作区容器中执行 bash 命令（约 20 秒超时）
+- **read / write / edit / glob / grep** — 工作区文件访问（路径安全、分页）
+- **webSearch / fetchWeb** — 实时联网搜索 + 网页抓取
+- **date / unit / calculator** — 时间、单位换算、算术
+- **userMemory** — 保存/召回/删除用户长期画像（`USER.md`）
+- **todo** — 复杂任务的结构化清单（`TODO.md`）
+- **planTask / researchTask** — 委派给规划器 / 分析师专职智能体
+- **subtasks** — 为独立子任务派生 2–5 个并行工作者子智能体
+- **domain_search** — 带引用的系统化多源外部调研
+- **conversation_search** — 搜索用户自己的历史会话
+- **show_widget / present_files / askUserQuestion** — 聊天内富文本卡片
+
+## 项目结构
+
+```
+backend/                    # FastAPI + LangGraph 后端（端口 4111）
+├── app.py                  # FastAPI 应用（CORS + 路由）
+├── run.sh                  # 开发运行脚本（宿主机进程）
 ├── requirements.txt
-├── Dockerfile              # backend container image
-├── docker-compose.yml      # backend deployment (docker-out-of-docker)
+├── Dockerfile              # 后端容器镜像
+├── docker-compose.yml      # 后端部署（docker-out-of-docker）
 └── cortex/
-    ├── config.py           # .env config
-    ├── identity.py         # per-request acting-user contextvar
-    ├── llm.py              # ChatOpenAI factory (OpenAI-compatible)
-    ├── acting.py           # acting-user resolution (session cookie, login required)
-    ├── files.py            # path-safe workspace file helpers
-    ├── workspace_sandbox.py# per-user Docker container management
+    ├── config.py           # .env 配置
+    ├── identity.py         # 每请求的当前用户 contextvar
+    ├── llm.py              # ChatOpenAI 工厂（OpenAI 兼容）
+    ├── acting.py           # 当前用户解析（会话 cookie，需登录）
+    ├── files.py            # 路径安全的工作区文件工具
+    ├── workspace_sandbox.py# 每用户 Docker 容器管理
     ├── stores.py           # TODO.md / USER.md / conversations.jsonl
-    ├── agui_bridge.py      # POST /copilotkit single-route (run/connect/info)
+    ├── agui_bridge.py      # POST /copilotkit 单路由（run/connect/info）
     ├── agents/
-    │   ├── prompts.py      # coordinator system prompt (+ dynamic context)
-    │   ├── context_compression.py  # history compaction + conversation record
-    │   └── coordinator.py  # LangGraph runner -> AG-UI events
-    ├── tools/              # exec, files, web, calc, delegate, bridge, ...
-    ├── auth/               # scrypt SQLite users/sessions + /auth/* routes
-    └── workspace/          # /workspace/* + /admin/* routes
-frontend/                   # React frontend (Next.js, port 3004)
-└── src/                    # app views / components / data
-.env                        # model / workspace / auth config
-workspace.Dockerfile        # image for per-user workspace containers
+    │   ├── prompts.py      # 协调器系统提示词（+ 动态上下文）
+    │   ├── context_compression.py  # 历史压缩 + 会话记录
+    │   └── coordinator.py  # LangGraph 运行器 -> AG-UI 事件
+    ├── tools/              # exec、files、web、calc、delegate、bridge 等
+    ├── auth/               # scrypt SQLite 用户/会话 + /auth/* 路由
+    └── workspace/          # /workspace/* + /admin/* 路由
+frontend/                   # React 前端（Next.js，端口 3004）
+└── src/                    # 应用视图 / 组件 / 数据
+.env                        # 模型 / 工作区 / 认证配置
+workspace.Dockerfile        # 每用户工作区容器镜像
 ```
 
-## Run it
+## 运行
 
-Prereqs: **Docker** (for the backend container *and* per-user workspaces) and an
-OpenAI-compatible model server.
+前置条件：**Docker**（后端容器 *和* 每用户工作区都需要）以及一个 OpenAI 兼容的
+模型服务。
 
-### Backend (FastAPI, port 4111) — Docker (recommended)
+### 后端（FastAPI，端口 4111）— Docker（推荐）
 
-The backend runs in a container (`backend/Dockerfile`) using *docker-out-of-docker*:
-the host `docker` binary and `/var/run/docker.sock` are bind-mounted so the backend
-can still create/manage the per-user `cortex-ws-<userId>` containers. All state
-(`~/.cortex`, the auth DB, workspaces) is bind-mounted from the host, and the repo
-`.env` is mounted read-only, so rebuilds never touch user data.
+后端运行在容器中（`backend/Dockerfile`），采用 *docker-out-of-docker*：宿主
+`docker` 二进制和 `/var/run/docker.sock` 被绑定挂载，使后端仍能创建/管理每用户的
+`cortex-ws-<userId>` 容器。所有状态（`~/.cortex`、认证数据库、工作区）都从宿主机
+绑定挂载，仓库 `.env` 以只读方式挂载，因此重建镜像不会触碰用户数据。
 
 ```bash
 cd /opt/Cortex/backend
-docker compose up -d --build      # build + run, restart: unless-stopped
+docker compose up -d --build      # 构建并运行，restart: unless-stopped
 docker compose logs -f cortex-backend
 ```
 
-> Note: the image installs the Python deps with `pip` (fast). The docker CLI is
-> *not* apt-installed inside the image — it is the host binary mounted in — which
-> avoids a slow `apt-get` step on restricted egress.
+> 注意：镜像内的 Python 依赖通过 `pip` 安装（较快）。镜像内*不*通过 apt 安装
+> docker CLI —— 它使用挂载进来的宿主二进制 —— 避免在出站受限环境中的慢速
+> `apt-get` 步骤。
 
-### Backend — alternative: host process
+### 后端 — 备选：宿主机进程
 
-Run it directly on the host (no container) instead:
+直接在宿主机上运行（不用容器）：
 
 ```bash
 cd /opt/Cortex/backend
 pip install -r requirements.txt
-./run.sh                      # or: python3 -m uvicorn app:app --host 0.0.0.0 --port 4111
+./run.sh                      # 或：python3 -m uvicorn app:app --host 0.0.0.0 --port 4111
 ```
 
-### Frontend (Next.js, port 3004) — in a second terminal
+### 前端（Next.js，端口 3004）— 在另一个终端
 
 ```bash
 cd /opt/Cortex/frontend && npm run dev
 ```
 
-Open **http://localhost:3004**. Chat with Cortex.
+打开 **http://localhost:3004**，与 Cortex 对话。
 
-The Vite dev server proxies `/copilotkit`, `/auth`, and `/workspace` to
-`http://localhost:4111`, so the frontend uses relative paths and avoids CORS.
+Next.js 开发服务器把 `/copilotkit`、`/auth`、`/workspace` 代理到
+`http://localhost:4111`，因此前端使用相对路径，规避 CORS。
 
-## Configuration
+## 配置
 
-Set these in `/opt/Cortex/.env`:
+在 `/opt/Cortex/.env` 中设置：
 
 ```
-MODEL_BASE_URL=http://192.168.0.6:8000   # OpenAI-compatible base (no /v1)
-MODEL_NAME=qwen3.8-27b                   # model id
-MODEL_API_KEY=cortex                     # any value; most local servers ignore it
-PLANNER_MODEL=qwen3.8-27b                # planner model (defaults to MODEL_NAME)
+MODEL_BASE_URL=http://192.168.0.6:8000   # OpenAI 兼容 base 地址（不带 /v1）
+MODEL_NAME=qwen3.8-27b                   # 模型 id
+MODEL_API_KEY=cortex                     # 任意值；多数本地服务会忽略它
+PLANNER_MODEL=qwen3.8-27b                # 规划器模型（默认同 MODEL_NAME）
 
-# optional
+# 可选
 PORT=4111
-CORTEX_WS_IMAGE_VERSION=v3               # workspace container image version
-CORTEX_ADMIN_TOKEN=...                   # required for /admin/* routes
-CORTEX_COMPACT_AT=0                      # 0 -> auto (80% of detected context window)
+CORTEX_WS_IMAGE_VERSION=v3               # 工作区容器镜像版本
+CORTEX_ADMIN_TOKEN=...                   # /admin/* 路由必需
+CORTEX_COMPACT_AT=0                      # 0 -> 自动（检测到的上下文窗口的 80%）
 ```
 
-## How the pieces connect
+## 各部分如何衔接
 
-- **`POST /copilotkit`** is a CopilotKit v2 **single-route** endpoint. Every
-  request is a JSON envelope `{ method, params, body }`:
-  - `agent/run` — stream one turn as AG-UI SSE (`RUN_STARTED` → text/tool
-    events → `RUN_FINISHED`)
-  - `agent/connect` — replay a thread's stored history (so a fresh thread can
-    be resumed verbatim)
-  - `info` — runtime info (version + agent capabilities)
-- The client negotiates the transport with `GET /copilotkit/info` first; a
-  non-2xx (this backend returns 404, as the old single-route runtime did)
-  makes it fall back to the single-route envelope against `POST /copilotkit`.
-- **LangGraph** (`create_react_agent`) drives the model; `astream_events`
-  output is mapped to AG-UI events (`TEXT_MESSAGE_*`, `TOOL_CALL_*`,
-  `TOOL_CALL_RESULT`) and the `data: {json}\n\n` SSE frames CopilotKit v2
-  expects (its `EventEncoder.encodeSSE` without protobuf negotiation).
-- The **acting user** is resolved per request from the `cortex_token` session
-  cookie via a `contextvars` value, so the agent's tools and the conversation
-  record scope to the right workspace. Login is mandatory — requests without
-  a valid session get 401.
+- **`POST /copilotkit`** 是 CopilotKit v2 的**单路由**端点。每个请求都是一个
+  JSON 信封 `{ method, params, body }`：
+  - `agent/run` — 以 AG-UI SSE 流式输出一轮对话（`RUN_STARTED` → 文本/工具
+    事件 → `RUN_FINISHED`）
+  - `agent/connect` — 回放线程的存储历史（使新线程可以逐字恢复）
+  - `info` — 运行时信息（版本 + 智能体能力）
+- 客户端先通过 `GET /copilotkit/info` 协商传输方式；非 2xx（本后端返回 404，
+  与旧版单路由运行时一致）会使其回退到针对 `POST /copilotkit` 的单路由信封。
+- **LangGraph**（`create_react_agent`）驱动模型；`astream_events` 输出被映射
+  为 AG-UI 事件（`TEXT_MESSAGE_*`、`TOOL_CALL_*`、`TOOL_CALL_RESULT`）和
+  CopilotKit v2 期望的 `data: {json}\n\n` SSE 帧（其 `EventEncoder.encodeSSE`，
+  不做 protobuf 协商）。
+- **当前用户**通过 `cortex_token` 会话 cookie 按请求解析为一个 `contextvars`
+  值，使智能体工具和会话记录作用到正确的工作区。登录是必须的——没有有效会话
+  的请求会得到 401。
 
-## Endpoints
+## 接口
 
-- `GET /health` — liveness
-- `POST /copilotkit` — CopilotKit / AG-UI single-route runtime
+- `GET /health` — 存活检查
+- `POST /copilotkit` — CopilotKit / AG-UI 单路由运行时
 - `POST /auth/register` · `POST /auth/login` · `POST /auth/logout` · `GET /auth/me`
 - `POST /workspace/{userId}/files` · `GET /workspace/{userId}/files`
 - `GET /workspace/{userId}/tree` · `GET /workspace/{userId}/file?path=` · `POST /workspace/{userId}/exec`
-- `POST /admin/workspace/upgrade` (requires `x-admin-token`)
+- `POST /admin/workspace/upgrade`（需要 `x-admin-token`）
 
-## Notes
+## 备注
 
-- **AG-UI history** (for `agent/connect` replay) is held **in-memory** and
-  resets on restart. Per-user *conversation* text is persisted to
-  `conversations.jsonl` in each workspace.
-- The old Node/Mastra backend has been removed; the frontend is unchanged and
-  remains fully compatible with the AG-UI single-route contract.
+- **AG-UI 历史**（供 `agent/connect` 回放）保存在**内存**中，重启后重置。
+  每用户的*会话*文本持久化到各工作区的 `conversations.jsonl`。
+- 旧的 Node/Mastra 后端已移除；前端未改动，与 AG-UI 单路由契约保持完全兼容。

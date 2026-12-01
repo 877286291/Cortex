@@ -24,8 +24,16 @@ import {useWorkspace, WorkspaceTreePanel} from "./workspace-tree";
 
 /** localStorage key for the user-adjusted workspace panel width. */
 const ASIDE_WIDTH_KEY = "cortex:aside-width";
-const ASIDE_WIDTH_DEFAULT = "320px";
+const ASIDE_WIDTH_DEFAULT = "440px";
 const ASIDE_WIDTH_MIN = 220;
+/**
+ * The width observer auto-saves the panel width on every load, so sessions
+ * from before the default was widened carry "320px" in localStorage and
+ * would keep the old size forever. Treat the legacy default as "never
+ * resized" so those sessions get the new default, while a deliberately
+ * dragged width is preserved.
+ */
+const ASIDE_WIDTH_LEGACY_DEFAULT = "320px";
 /**
  * Drag bounds: the min stays a fixed px, the max is a percentage of the
  * layout row so the workspace panel can grow large on wide screens
@@ -41,6 +49,8 @@ function readSavedAsideWidth(): string {
   if (typeof window === "undefined") return ASIDE_WIDTH_DEFAULT;
   try {
     const raw = window.localStorage.getItem(ASIDE_WIDTH_KEY);
+    // Never-resized sessions from before the widening — apply the new default.
+    if (raw === ASIDE_WIDTH_LEGACY_DEFAULT) return ASIDE_WIDTH_DEFAULT;
     const match = raw?.match(/^(\d+)px$/);
     if (match) {
       const px = Number(match[1]);
