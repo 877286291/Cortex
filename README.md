@@ -1,10 +1,10 @@
 # Cortex
 
-> 一个小型、完全自包含的多智能体平台 —— **FastAPI + LangGraph** 后端 × **CopilotKit v2** 前端，通过 **AG-UI** 协议流式对话，每位用户拥有隔离的 Docker 工作区。
+> 一个小型、完全自包含的多智能体平台 —— **FastAPI + LangGraph** 后端，**Next.js + React** 前端（聊天 UI 与 AG-UI 客户端均为自研，无 CopilotKit 运行时依赖），通过 **AG-UI** 协议流式对话，每位用户拥有隔离的 Docker 工作区。
 
 ![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=flat-square&logo=fastapi&logoColor=white)
 ![LangGraph](https://img.shields.io/badge/LangGraph-1E88E5?style=flat-square)
-![CopilotKit](https://img.shields.io/badge/CopilotKit-v2-FF6B35?style=flat-square)
+![AG-UI](https://img.shields.io/badge/AG--UI-FF6B35?style=flat-square)
 ![Next.js](https://img.shields.io/badge/Next.js-000000?style=flat-square&logo=nextdotjs&logoColor=white)
 ![React](https://img.shields.io/badge/React-61DAFB?style=flat-square&logo=react&logoColor=000000)
 ![Docker](https://img.shields.io/badge/Docker-2496ED?style=flat-square&logo=docker&logoColor=white)
@@ -36,8 +36,9 @@
 ## 架构
 
 ```
-frontend/ (Next.js + React + CopilotKit v2, 端口 3004)
-  CopilotChat · 智能体选择器 · 工作区面板（文件树 / 预览 / 终端）
+frontend/ (Next.js + React, 端口 3004)
+  自研聊天 UI（会话侧栏 · TipTap 富文本输入 · Markdown 渲染）
+  工作区面板（目录 / 终端 / 预览）
         │
         │   POST /copilotkit ──────── AG-UI 协议（SSE 流式）─────────▶
         │   ◀──────────────── 流式事件（文本 / 工具调用 / 结果）────────
@@ -109,7 +110,7 @@ backend/                    # FastAPI + LangGraph 后端（端口 4111）
     ├── files.py            # 路径安全的工作区文件工具
     ├── workspace_sandbox.py# 每用户 Docker 容器管理
     ├── stores.py           # TODO.md / USER.md / conversations.jsonl
-    ├── agui_bridge.py      # POST /copilotkit 单路由（run/connect/info）
+    ├── agui_bridge.py      # POST /copilotkit 单路由（run/connect/stop/suggest/info）
     ├── agents/
     │   ├── prompts.py      # 协调器系统提示词（+ 动态上下文）
     │   ├── context_compression.py  # 历史压缩 + 会话记录
@@ -184,18 +185,21 @@ Next.js 开发服务器把 `/copilotkit`、`/auth`、`/workspace` 代理到
 
 ## 各部分如何衔接
 
-- **`POST /copilotkit`** 是 CopilotKit v2 的**单路由**端点。每个请求都是一个
-  JSON 信封 `{ method, params, body }`：
+- **`POST /copilotkit`** 是 AG-UI **单路由**端点（路径名沿用 CopilotKit v2 单路由
+  契约）。每个请求都是一个 JSON 信封 `{method, body}`：
   - `agent/run` — 以 AG-UI SSE 流式输出一轮对话（`RUN_STARTED` → 文本 / 工具
     事件 → `RUN_FINISHED`）
   - `agent/connect` — 回放线程的存储历史（使新线程可以逐字恢复）
+  - `agent/stop` — 中止该线程当前正在运行的对话
+  - `agent/suggest` — 生成建议（备用）
   - `info` — 运行时信息（版本 + 智能体能力）
-- 客户端先通过 `GET /copilotkit/info` 协商传输方式；非 2xx（本后端返回 404，
-  与旧版单路由运行时一致）会使其回退到针对 `POST /copilotkit` 的单路由信封。
+- 前端是**自研的 AG-UI 客户端**（`src/lib/api.ts`）：直接对接单路由端点、
+  用 `fetch` + `ReadableStream` 手动解析 SSE，不依赖 CopilotKit 运行时，也没有
+  传输协商步骤（旧 CopilotKit 客户端的 `GET /copilotkit/info` 协商已不存在，
+  后端对该路径仍返回 404，与旧版单路由运行时一致）。
 - **LangGraph**（`create_react_agent`）驱动模型；`astream_events` 输出被映射
-  为 AG-UI 事件（`TEXT_MESSAGE_*`、`TOOL_CALL_*`、`TOOL_CALL_RESULT`）和
-  CopilotKit v2 期望的 `data: {json}\n\n` SSE 帧（其 `EventEncoder.encodeSSE`，
-  不做 protobuf 协商）。
+  为 AG-UI 事件（`TEXT_MESSAGE_*`、`TOOL_CALL_*`、`TOOL_CALL_RESULT`），以
+  `data: {json}\n\n` SSE 帧输出（不做 protobuf 协商，前端直接逐帧解析）。
 - **当前用户**通过 `cortex_token` 会话 cookie 按请求解析为一个 `contextvars`
   值，使智能体工具和会话记录作用到正确的工作区。登录是必须的——没有有效会话
   的请求会得到 401。
@@ -205,7 +209,7 @@ Next.js 开发服务器把 `/copilotkit`、`/auth`、`/workspace` 代理到
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | `GET` | `/health` | 存活检查 |
-| `POST` | `/copilotkit` | CopilotKit / AG-UI 单路由运行时（`agent/run` · `agent/connect` · `info`） |
+| `POST` | `/copilotkit` | AG-UI 单路由运行时（`agent/run` · `agent/connect` · `agent/stop` · `agent/suggest` · `info`） |
 | `POST` | `/auth/register` · `/auth/login` · `/auth/logout` | 注册 / 登录（发 `cortex_token` cookie）/ 登出 |
 | `GET` | `/auth/me` | 当前用户信息 |
 | `POST` | `/workspace/{userId}/files/upload` | 批量上传（重复 `files` + `?path=` 指定目标目录，保留文件夹结构） |
