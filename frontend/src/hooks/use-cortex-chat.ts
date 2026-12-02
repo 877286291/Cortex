@@ -10,6 +10,7 @@ import {
   clearStaleApprovals,
   deriveThreadMeta,
   finalizeAll,
+  resetRunState,
   setToolState,
   toAguiHistory,
 } from "../lib/agui-chat";
@@ -97,7 +98,10 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
     runAbortRef.current?.abort();
     runAbortRef.current = null;
 
-    // Reset the conversation state for the newly opened thread.
+    // Reset the conversation state for the newly opened thread — including
+    // the reducer's run-scoped state (a stale runId/index from the previous
+    // thread must not bleed into this thread's replay).
+    resetRunState();
     // eslint-disable-next-line react-hooks/set-state-in-effect -- state reset tied to the external thread-id input
     update([]);
     setStatus("ready");

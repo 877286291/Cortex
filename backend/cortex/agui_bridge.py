@@ -115,16 +115,22 @@ def _text_message_frames(message_id: str, role: str, text: str) -> list[dict]:
     ]
 
 
-def _assistant_turn_frames(message_id: str, turn: dict) -> list[dict]:
-    """Frames for one durable assistant turn: its reasoning block first, then text.
+def _assistant_turn_frames(message_id: str, turn: dict, thread_id: str = "") -> list[dict]:
+    """Frames for one durable assistant turn: a bounded replay of its run.
 
     Reconstructed from the JSONL record once the in-memory frame buffer is
-    gone (backend restart). The REASONING_* frames carry the run's original
-    wall-clock bounds so the client restores the real "思考了 N 秒" instead of
-    timing the instant replay. Mirrors the live ordering (reasoning -> text,
-    distinct message ids) so the render matches a live run.
+    gone (backend restart). Each turn is wrapped in RUN_STARTED/RUN_FINISHED
+    boundaries: the frontend reducer opens a fresh "activity" block per run,
+    so a boundary-less replay folds every turn's reasoning into the FIRST
+    block and its "思考了 N 秒" timer spans the whole history (observed as
+    "思考了 7 万秒" on a thread whose turns were hours apart). The REASONING_*
+    frames carry the run's original wall-clock bounds so the client restores
+    the real duration instead of timing the instant of replay. Mirrors the
+    live ordering (reasoning -> text, distinct message ids) so the render
+    matches a live run.
     """
-    frames: list[dict] = []
+    run_id = f"{message_id}-run"
+    frames: list[dict] = [{"type": "RUN_STARTED", "threadId": thread_id, "runId": run_id}]
     reasoning = (turn.get("reasoning") or "").strip()
     if reasoning:
         md: dict = {}
@@ -147,6 +153,13 @@ def _assistant_turn_frames(message_id: str, turn: dict) -> list[dict]:
         ])
     if (turn.get("text") or "").strip():
         frames.extend(_text_message_frames(message_id, "assistant", turn["text"]))
+    fin: dict = {"type": "RUN_FINISHED", "threadId": thread_id, "runId": run_id}
+    ended = turn.get("reasoningEndedAt") or 0
+    if ended:
+        # Closes the block's timer with the real wall-clock end (narration-
+        # only turns without REASONING_END still get a correct duration).
+        fin["metadata"] = {"reasoningEndedAt": int(ended)}
+    frames.append(fin)
     return frames
 
 
@@ -187,7 +200,7 @@ async def _seed_history_from_store(thread_id: str) -> None:
             if (turn.get("text") or "").strip():
                 frames.extend(_text_message_frames(f"hist-{i}", "user", turn["text"]))
         else:
-            frames.extend(_assistant_turn_frames(f"hist-{i}", turn))
+            frames.extend(_assistant_turn_frames(f"hist-{i}", turn, thread_id))
     if frames:
         HISTORY.append(thread_id, frames)
 
@@ -235,7 +248,7 @@ async def _connect_stream(thread_id: str, _run_id: str) -> AsyncIterator[str]:
             yield frame({"type": "TEXT_MESSAGE_CONTENT", "messageId": mid, "delta": turn["text"]})
             yield frame({"type": "TEXT_MESSAGE_END", "messageId": mid})
         else:
-            for ev in _assistant_turn_frames(mid, turn):
+            for ev in _assistant_turn_frames(mid, turn, thread_id):
                 yield frame(ev)
 
 

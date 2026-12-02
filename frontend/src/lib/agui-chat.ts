@@ -62,6 +62,8 @@ export interface LiveMessage {
   /** Live-run timing for the "Thought for Ns" trigger (absent on replay). */
   reasoningStartAt?: number;
   reasoningEndAt?: number;
+  /** Id of the run this activity block was established for (see `ensureActivity`). */
+  runId?: string;
   status: "streaming" | "complete" | "error";
   error?: string;
 }
@@ -95,13 +97,22 @@ function ensureActivity(
   // Always hand back a fresh array: callers mutate `next[idx]`, and mutating
   // the previous state array in place would break React's change detection.
   //
-  // 1. An activity already established this run ALWAYS wins. This matters
+  // 1. An activity already established THIS RUN ALWAYS wins. This matters
   //    because the model often emits a whitespace-only text token between
   //    reasoning phases, which opens a brand-new (trim-empty) assistant
   //    message; without this, that message would steal activity status and
   //    orphan the reasoning/tools that arrived before it.
-  if (runActivityIndex >= 0 && runActivityIndex < msgs.length &&
-      msgs[runActivityIndex].role === "assistant") {
+  //    The run-identity check is the guard against a boundary-less replay
+  //    (history rebuilt without RUN_STARTED frames): without it, every later
+  //    turn's reasoning would fold into the first run's block and its
+  //    "思考了 Ns" timer would span hours across runs.
+  if (
+    currentRunId !== null &&
+    runActivityIndex >= 0 &&
+    runActivityIndex < msgs.length &&
+    msgs[runActivityIndex].role === "assistant" &&
+    msgs[runActivityIndex].runId === currentRunId
+  ) {
     return {next: msgs.slice(), idx: runActivityIndex};
   }
   // 2. No activity yet: reuse the trailing empty placeholder, else create one.
@@ -110,9 +121,13 @@ function ensureActivity(
     last && last.role === "assistant" && last.status === "streaming" &&
     !last.text.trim() && last.tools.length === 0 && !last.reasoning.trim()
   ) {
-    return {next: msgs.slice(), idx: msgs.length - 1};
+    const next = msgs.slice();
+    next[msgs.length - 1] = {...last, runId: currentRunId ?? undefined};
+    return {next, idx: msgs.length - 1};
   }
-  const next = [...msgs, blankAssistant(id)];
+  const created = blankAssistant(id);
+  created.runId = currentRunId ?? undefined;
+  const next = [...msgs, created];
   return {next, idx: next.length - 1};
 }
 
@@ -125,16 +140,30 @@ function findLastMessageIndex(msgs: readonly LiveMessage[], id: string): number 
 
 /** Index of the current run's activity message (see `ensureActivity`). */
 let runActivityIndex = -1;
+/**
+ * Id of the run the current activity belongs to (set by RUN_STARTED). Null
+ * while no RUN_STARTED has been seen — e.g. a boundary-less history replay,
+ * where each turn must establish its OWN block instead of folding into the
+ * previous one (that bug rendered "思考了 N 天" spanning multiple runs).
+ */
+let currentRunId: string | null = null;
+
+/** Drop the run-scoped reducer state (call when the conversation buffer resets). */
+export function resetRunState(): void {
+  runActivityIndex = -1;
+  currentRunId = null;
+}
 
 /**
  * Pure(ish) reducer: apply one AG-UI event, return the next message list.
- * `runActivityIndex` is module-level but is reset by RUN_STARTED before each
- * stream, and `connect` replay streams contain RUN_STARTED boundaries.
+ * `runActivityIndex`/`currentRunId` are module-level; RUN_STARTED resets
+ * them before each run, and `resetRunState()` covers conversation resets.
  */
 export function applyAguiEvent(msgs: LiveMessage[], ev: AguiEvent): LiveMessage[] {
   switch (ev.type) {
     case "RUN_STARTED": {
       runActivityIndex = -1;
+      currentRunId = ev.runId || null;
       return msgs;
     }
 
