@@ -89,6 +89,43 @@ def _page(rel_path, text, size, offset, limit, is_head):
             "content": numbered, "truncated": truncated, "notice": notice}
 
 
+def list_workspace_dir(user_id: str, rel_path: str, max_entries: int = 200) -> list[dict]:
+    """Recursively list a workspace directory (SKIP_DIRS pruned, capped).
+
+    Returns [{"rel": <posix path relative to the workspace root>, "size": int|None,
+    "is_dir": bool}] in depth-first order. Raises FileNotFoundError when the
+    path is not a directory.
+    """
+    root = workspace_root(user_id)
+    abs_dir = resolve_in_workspace(user_id, rel_path)
+    if not abs_dir.is_dir():
+        raise FileNotFoundError("not found (not a directory)")
+    out: list[dict] = []
+
+    def walk(d: Path) -> None:
+        try:
+            entries = sorted(d.iterdir(), key=lambda e: e.name)
+        except OSError:
+            return
+        for e in entries:
+            if len(out) >= max_entries:
+                return
+            if e.is_dir():
+                if e.name in SKIP_DIRS:
+                    continue
+                out.append({"rel": to_rel_path(root, e), "size": None, "is_dir": True})
+                walk(e)
+            elif e.is_file():
+                try:
+                    size = e.stat().st_size
+                except OSError:
+                    size = 0
+                out.append({"rel": to_rel_path(root, e), "size": size, "is_dir": False})
+
+    walk(abs_dir)
+    return out
+
+
 def write_text_file(user_id: str, rel_path: str, content: str):
     abs_path = resolve_in_workspace(user_id, rel_path)
     nbytes = len(content.encode("utf8"))

@@ -52,7 +52,7 @@ import {
 } from "react";
 import type {Key} from "react";
 
-import {workspaceApi} from "../lib/api";
+import {WORKSPACE_REF_MIME, WORKSPACE_TREE_CHANGED_EVENT, workspaceApi} from "../lib/api";
 import type {WorkspaceFilePreview, WorkspaceTreeNode} from "../lib/api";
 
 /** Auto-refresh cadence while the panel is open (agent writes files mid-run). */
@@ -291,6 +291,9 @@ export function useWorkspace() {
   const termHistory = useRef<string[]>([]);
   const termHistIdx = useRef(-1);
   const termSeq = useRef(0);
+  /** Serialized tree of the last successful load — change detection for the
+   *  WORKSPACE_TREE_CHANGED_EVENT broadcast (listeners: the composer's @ menu). */
+  const lastTreeJson = useRef("");
 
   const load = useCallback(async (silent = false) => {
     const id = ++requestId.current;
@@ -299,6 +302,13 @@ export function useWorkspace() {
       if (id !== requestId.current) return;
       setTree(nodes);
       setError(null);
+      // Tell other views (the composer's @ menu) when the content actually
+      // changed — polls that see no change stay silent.
+      const json = JSON.stringify(nodes);
+      if (json !== lastTreeJson.current) {
+        lastTreeJson.current = json;
+        window.dispatchEvent(new Event(WORKSPACE_TREE_CHANGED_EVENT));
+      }
       // First successful load of a workspace: seed expansion from the server
       // hint. Polls and manual refreshes keep the user's current expansion.
       if (seededWs.current !== pathname) {
@@ -983,7 +993,13 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
   );
 
   const {dragAndDropHooks} = useDragAndDrop({
-    getItems: (keys) => [...keys].map((k) => ({"text/plain": String(k)})),
+    // The custom MIME marks this as a workspace-path drag so the chat composer
+    // can accept it (drop = @-reference) without colliding with plain-text drags.
+    getItems: (keys) =>
+      [...keys].map((k) => ({
+        "text/plain": String(k),
+        [WORKSPACE_REF_MIME]: String(k),
+      })),
     onMove: (state) => {
       void handleDrop(state.keys, String(state.target.key), state.target.dropPosition);
     },

@@ -1,0 +1,88 @@
+"""Unit tests for @file-reference injection (coordinator._file_reference_note)."""
+from __future__ import annotations
+
+from langchain_core.messages import HumanMessage
+
+from cortex import files, identity
+from cortex.agents import coordinator
+
+
+def _note(msg_text: str) -> str:
+    identity.set_identity("refuser", "Ref", True)
+    return coordinator._file_reference_note([HumanMessage(content=msg_text)])
+
+
+def test_ref_inlines_existing_file(tmp_path, monkeypatch):
+    (tmp_path / "notes").mkdir(parents=True)
+    (tmp_path / "notes" / "plan.md").write_text("hello content", encoding="utf-8")
+    monkeypatch.setattr(
+        files, "read_text_file",
+        lambda uid, ref, *a, **k: {"content": "hello content", "path": ref})
+    note = _note("帮我看看 @notes/plan.md 这个文件")
+    assert "### notes/plan.md" in note
+    assert "hello content" in note
+
+
+def test_ref_supports_unicode_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        files, "read_text_file",
+        lambda uid, ref, *a, **k: {"content": "中文内容", "path": ref})
+    note = _note("参考 @笔记/方案.md 写个总结")
+    assert "### 笔记/方案.md" in note
+    assert "中文内容" in note
+
+
+def test_ref_stops_at_punctuation(monkeypatch):
+    seen: list[str] = []
+
+    def fake(uid, ref, *a, **k):
+        seen.append(ref)
+        return {"content": "x", "path": ref}
+
+    monkeypatch.setattr(files, "read_text_file", fake)
+    _note("see @notes/a.md, then @notes/b.md now")
+    assert seen == ["notes/a.md", "notes/b.md"]
+
+
+def test_ref_missing_file_flagged(tmp_path, monkeypatch):
+    def fake(uid, ref, *a, **k):
+        raise FileNotFoundError("not found")
+
+    monkeypatch.setattr(files, "read_text_file", fake)
+    note = _note("看看 @nope/missing.txt")
+    assert "### nope/missing.txt" in note
+    assert "文件不存在或不可读" in note
+
+
+def test_no_refs_returns_empty():
+    assert _note("just a plain message, no refs") == ""
+
+
+def test_ref_dir_lists_files_recursively(tmp_path, monkeypatch):
+    (tmp_path / "docs" / "sub").mkdir(parents=True)
+    (tmp_path / "docs" / "node_modules").mkdir(parents=True)
+    (tmp_path / "docs" / "node_modules" / "junk.txt").write_text("x", encoding="utf-8")
+    (tmp_path / "docs" / "a.md").write_text("hello", encoding="utf-8")
+    (tmp_path / "docs" / "sub" / "b.md").write_text("world", encoding="utf-8")
+    monkeypatch.setattr(files, "workspace_root", lambda uid: tmp_path)
+    note = _note("看看 @docs/ 文件夹里有什么")
+    assert "文件夹引用" in note
+    assert "docs/a.md" in note
+    assert "docs/sub/b.md" in note
+    assert "node_modules" not in note
+
+
+def test_ref_dir_without_trailing_slash(tmp_path, monkeypatch):
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "a.md").write_text("hello", encoding="utf-8")
+    monkeypatch.setattr(files, "workspace_root", lambda uid: tmp_path)
+    note = _note("参考 @docs 回答")
+    assert "### docs/" in note
+    assert "docs/a.md" in note
+
+
+def test_ref_empty_dir_flagged(tmp_path, monkeypatch):
+    (tmp_path / "empty").mkdir()
+    monkeypatch.setattr(files, "workspace_root", lambda uid: tmp_path)
+    note = _note("看看 @empty/")
+    assert "（空文件夹）" in note

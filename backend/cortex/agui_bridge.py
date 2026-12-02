@@ -17,7 +17,7 @@ from typing import AsyncIterator, Optional
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from . import approval, identity, stores
+from . import approval, identity, skills, stores
 from .acting import resolve_identity
 from .agents.coordinator import frame, request_stop, run as run_agent
 
@@ -356,3 +356,27 @@ async def tool_question(request: Request):
         payload,
     )
     return JSONResponse({"ok": ok})
+
+
+# ── Skills (the composer's `/` menu) ──────────────────────────────────────
+@router.get("/agent/skills")
+async def skills_list(request: Request):
+    """List the acting user's invocable skills: builtin (backend) + custom (workspace).
+
+    The frontend refreshes it on mount and after each finished run (the agent
+    may have created a new skill during the run).
+    """
+    ident = resolve_identity(request)
+    if ident is None:
+        return JSONResponse({"error": "authentication_required",
+                             "message": "登录已过期或未登录，请先登录"}, status_code=401)
+    uid, uname, authed = ident
+    identity.set_identity(uid, uname, authed)
+    try:
+        items = await asyncio.to_thread(skills.list_skills, uid)
+    except Exception:  # noqa: BLE001 - fall back to builtins only
+        items = list(skills.builtin_skills().values())
+    return JSONResponse({"skills": [
+        {"name": s.name, "description": s.description, "source": s.source}
+        for s in items[:50]
+    ]})

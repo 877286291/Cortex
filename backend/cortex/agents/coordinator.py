@@ -186,19 +186,22 @@ def request_stop(thread_id: str) -> None:
 
 
 def _file_reference_note(lc_msgs: list[BaseMessage]) -> str:
-    """Resolve @path references in user messages into inlined file content.
+    """Resolve @path references in user messages into inlined content.
 
     The frontend appends the referenced paths as plain text (the composer marks
     them with a trailing note); the agent used to have to read them via exec.
-    Now each referenced file's content is folded into the system prompt so the
-    model sees it without an extra tool round-trip. Returns '' when no refs.
+    Now each referenced file's content — or, for a folder ref, a recursive
+    file listing — is folded into the system prompt so the model sees it
+    without an extra tool round-trip. Returns '' when no refs.
     """
+    from ..files import list_workspace_dir, read_text_file, resolve_in_workspace
     from ..identity import user_id
-    from ..files import read_text_file
     uid = user_id()
     if not uid or not lc_msgs:
         return ""
-    ref_re = re.compile(r"@([A-Za-z0-9._\-][A-Za-z0-9._\-/]{0,127})")
+    # \w is unicode in py3 str patterns, so CJK file names work; paths end at
+    # the first whitespace/punctuation (refs are embedded in free text).
+    ref_re = re.compile(r"@([\w.\-/]{1,128})")
     refs: list[str] = []
     seen: set[str] = set()
     for m in lc_msgs:
@@ -210,7 +213,24 @@ def _file_reference_note(lc_msgs: list[BaseMessage]) -> str:
     if not refs:
         return ""
     blocks = []
-    for ref in refs[:5]:  # cap the injection at 5 files
+    for ref in refs[:5]:  # cap the injection at 5 refs
+        try:
+            abs_path = resolve_in_workspace(uid, ref)
+        except Exception:
+            blocks.append(f"### {ref}\n（路径无效或不存在）")
+            continue
+        if abs_path.is_dir():
+            # Folder ref -> inject a recursive listing so the model knows what
+            # is inside and can read/exec the specific files it needs.
+            entries = list_workspace_dir(uid, ref, max_entries=200)
+            lines = [
+                f"{e['rel']}/" if e["is_dir"] else f"{e['rel']}  ({e['size']} bytes)"
+                for e in entries
+            ]
+            listing = "\n".join(lines) or "（空文件夹）"
+            label = ref.rstrip("/") or "/"
+            blocks.append(f"### {label}/（文件夹引用，内容清单如下；需要具体文件请用 read/exec 打开）：\n{listing}")
+            continue
         try:
             out = read_text_file(uid, ref, 1, 10**6)
             content = out.get("content") or ""
@@ -227,15 +247,32 @@ def _file_reference_note(lc_msgs: list[BaseMessage]) -> str:
         "内容若被截断或仍不够，可再用 read/exec 补全）：\n\n" + "\n\n".join(blocks))
 
 
+def _skill_note(lc_msgs: list[BaseMessage]) -> str:
+    """System-prompt section when the latest user message invokes a skill (/name …).
+
+    Known skill -> its instructions get injected (the model follows them this
+    turn); unknown /name -> the model is told the skill is missing and what
+    exists. No command -> '' (nothing to inject).
+    """
+    from .. import skills
+
+    uid = identity.user_id()
+    if not uid or not lc_msgs:
+        return ""
+    return skills.skill_prompt_section(uid, last_user_text(lc_msgs) or "")
+
+
 async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str]:
     """Yield AG-UI SSE frames for one run, streaming live from the LangGraph agent."""
     # System prompt reads the acting user via the contextvar set by the route.
     identity.set_thread_id(thread_id)  # tools (approval gate) read it the same way
     lc_msgs = to_langchain_messages(run_input.get("messages") or [])
-    # Fold any @-referenced workspace files into the system prompt (the model
-    # requires the system message at the very front — so we append here, not after).
+    # Fold any @-referenced workspace files and an active skill command into the
+    # system prompt (the model requires the system message at the very front —
+    # so we append here, not after).
     ref_note = await asyncio.to_thread(_file_reference_note, lc_msgs)
-    system = SystemMessage(content=build_prompt() + ref_note)
+    skill_note = await asyncio.to_thread(_skill_note, lc_msgs)
+    system = SystemMessage(content=build_prompt() + ref_note + skill_note)
     full = [system, *lc_msgs]
     compacted = await compact_messages(full, thread_id)
 

@@ -205,6 +205,26 @@ export const agui = {
   },
 };
 
+// ── Skills ─────────────────────────────────────────────────────────────────
+/** One invocable skill (GET /agent/skills): builtin (backend) or custom (workspace). */
+export interface SkillInfo {
+  name: string;
+  description: string;
+  source: "builtin" | "custom";
+}
+
+export const skillsApi = {
+  /** Builtin + the user's workspace skills — feeds the composer's `/` menu. */
+  async list(): Promise<SkillInfo[]> {
+    const res = await fetch("/agent/skills");
+    const data = (await res.json().catch(() => null)) as
+      | {skills?: SkillInfo[]; error?: string}
+      | null;
+    if (!res.ok) throw new Error(data?.error ?? `获取技能列表失败 (${res.status})`);
+    return data?.skills ?? [];
+  },
+};
+
 // ── Auth ───────────────────────────────────────────────────────────────────
 
 interface AuthResponse {
@@ -263,6 +283,12 @@ export const authApi = {
 };
 
 // ── Workspace ──────────────────────────────────────────────────────────────
+
+/** Fired (on `window`) whenever the workspace tree panel reloads with new content. */
+export const WORKSPACE_TREE_CHANGED_EVENT = "cortex:workspace-tree-changed";
+
+/** dataTransfer type on tree-row drags; the value is a workspace-relative path. */
+export const WORKSPACE_REF_MIME = "application/x-cortex-ws-ref";
 
 /** One step of the user's TODO checklist (wire format, mirrors backend stores.py). */
 export interface TodoItem {
