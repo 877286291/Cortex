@@ -172,6 +172,7 @@ def build_prompt() -> str:
         f"tool if you need to compute a specific date."
         f"{facts_line}"
         f"{skills_line}"
+        f"{auto_approve_line()}"
     )
     blocks = [
         "# Role\nYou are the Coordinator, the front door of the Cortex multi-agent platform.",
@@ -183,6 +184,16 @@ def build_prompt() -> str:
         "# Examples\n" + EXAMPLES,
     ]
     return "\n\n".join(blocks)
+
+
+def auto_approve_line() -> str:
+    """One extra context line while the user's 自动授权 toggle is on for this run."""
+    if not identity.auto_approve():
+        return ""
+    return ("\n- 自动授权 is ON for this run: the user allowed ALL workspace commands to run "
+            "without approval. Proceed with side-effect commands (installing packages, running "
+            "scripts, creating/renaming files) directly — do not ask first; stay careful with "
+            "destructive operations (rm, overwriting existing files).")
 
 
 def _now_for_prompt() -> str:

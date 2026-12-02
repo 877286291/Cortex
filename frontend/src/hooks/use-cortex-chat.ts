@@ -14,6 +14,7 @@ import {
   setToolState,
   toAguiHistory,
 } from "../lib/agui-chat";
+import {getAutoApprove} from "../lib/auto-approve";
 import {useCortex} from "../lib/cortex-context";
 import {takePendingChat} from "../lib/pending-chat";
 import {useCallback, useEffect, useRef, useState} from "react";
@@ -197,7 +198,7 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
 
       try {
         await agui.run(
-          {threadId, runId: newId("run"), messages: history},
+          {threadId, runId: newId("run"), messages: history, autoApprove: getAutoApprove()},
           (ev) => {
             // A stale stream (user navigated away) must not write into the
             // new thread's buffer — TODO_UPDATE included, since the card is

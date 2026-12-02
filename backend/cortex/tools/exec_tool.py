@@ -3,7 +3,8 @@
 Gated by human-in-the-loop approval (config.APPROVAL_TOOLS) — but only for
 DANGEROUS commands: read-only ones (ls, cat, git status, ...) run straight
 through, while state-changing commands wait for the user's approval in chat.
-Risk classification lives in cortex/command_safety (fail-closed).
+The composer's "自动授权" toggle (identity.auto_approve) skips the wait for
+the whole run. Risk classification lives in cortex/command_safety.
 """
 from __future__ import annotations
 
@@ -20,9 +21,12 @@ async def exec(command: str, timeoutMs: int = 20000) -> dict:
     run scripts. Working directory is the workspace root. Returns exit code, stdout, stderr.
     Read-only commands (ls, cat, head, grep, find, git status, python3 --version, ...) run
     immediately; commands with side effects (writing/deleting files, installing packages,
-    running scripts) require the user's approval in the chat before they run. Commands are
-    terminated after a timeout (default 20s, max 60s). If the user rejects a command, the
-    result has "rejected": true — do NOT retry it, explain and continue.
+    running scripts) require the user's approval in the chat before they run — UNLESS the
+    user turned on 自动授权 in the chat input, in which case every command runs immediately.
+    Never ask the user in plain text whether you may run a command; just run it and let the
+    approval gate decide. Commands are terminated after a timeout (default 20s, max 60s).
+    If the user rejects a command, the result has "rejected": true — do NOT retry it,
+    explain and continue.
 
     Args:
         command: The shell command to execute, e.g. "ls -la" or "python3 script.py".
@@ -31,7 +35,9 @@ async def exec(command: str, timeoutMs: int = 20000) -> dict:
     uid = identity.user_id()
     if not uid:
         raise WorkspaceError("no user identified for this request")
-    if "exec" in config.APPROVAL_TOOLS and command_safety.is_gated("exec", {"command": command}):
+    if ("exec" in config.APPROVAL_TOOLS
+            and not identity.auto_approve()
+            and command_safety.is_gated("exec", {"command": command})):
         approved = await approval.wait_decision(uid, identity.thread_id(), "exec",
                                                 {"command": command})
         if not approved:

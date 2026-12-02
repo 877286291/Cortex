@@ -266,6 +266,9 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
     """Yield AG-UI SSE frames for one run, streaming live from the LangGraph agent."""
     # System prompt reads the acting user via the contextvar set by the route.
     identity.set_thread_id(thread_id)  # tools (approval gate) read it the same way
+    # "自动授权" toggle from the composer: when on, gated tools (exec) run
+    # without the in-chat approval card for this run.
+    identity.set_auto_approve(bool(run_input.get("autoApprove")))
     lc_msgs = to_langchain_messages(run_input.get("messages") or [])
     # Fold any @-referenced workspace files and an active skill command into the
     # system prompt (the model requires the system message at the very front —
@@ -416,8 +419,11 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
                     # the blocked tool only resumes once the user decides.
                     # Only DANGEROUS exec commands gate: read-only ones (ls, cat,
                     # git status, ...) run straight through — the tool enforces
-                    # the same check (command_safety.is_gated).
-                    if name in config.APPROVAL_TOOLS and command_safety.is_gated(name, tc.get("args") or {}):
+                    # the same check (command_safety.is_gated). The composer's
+                    # "自动授权" toggle skips the gate for the whole run.
+                    if (name in config.APPROVAL_TOOLS
+                            and not identity.auto_approve()
+                            and command_safety.is_gated(name, tc.get("args") or {})):
                         tc_args = tc.get("args") or {}
                         approval.register(identity.user_id(), thread_id, tcid, name, tc_args)
                         yield frame({"type": "TOOL_APPROVAL_REQUEST", "toolCallId": tcid,

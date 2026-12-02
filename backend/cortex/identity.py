@@ -45,6 +45,21 @@ def thread_id() -> str:
     return _thread_id.get()
 
 
+_auto_approve: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "cortex_auto_approve", default=False
+)
+
+
+def set_auto_approve(enabled: bool) -> None:
+    """Whether the user turned on "自动授权" for this run (composer toggle)."""
+    _auto_approve.set(bool(enabled))
+
+
+def auto_approve() -> bool:
+    """True when gated tools (exec) may run without the in-chat approval card."""
+    return _auto_approve.get()
+
+
 def user_id() -> str:
     """The acting user's id (used by tools that act on the user's workspace)."""
     return _current.get().user_id

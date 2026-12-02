@@ -86,6 +86,9 @@ export interface RunInput {
   threadId: string;
   runId: string;
   messages: AguiMessage[];
+  /** Composer "自动授权" toggle: when true the backend runs gated tools
+   *  (exec) without the in-chat approval card for this run. */
+  autoApprove?: boolean;
 }
 
 // ── Low-level envelope + SSE ───────────────────────────────────────────────

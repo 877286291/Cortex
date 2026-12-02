@@ -4,13 +4,22 @@ import type {ChatAttachmentListItem} from "./chat-attachment-list";
 import type {ChatStatus} from "@heroui-pro/react";
 import type {ChangeEvent} from "react";
 
-import {File as FileIcon, Folder as FolderIcon, Globe, MagicWand, Paperclip} from "@gravity-ui/icons";
+import {
+  File as FileIcon,
+  Folder as FolderIcon,
+  Globe,
+  MagicWand,
+  Paperclip,
+  Shield,
+  ShieldCheck,
+} from "@gravity-ui/icons";
 import {ListBox, Select} from "@heroui/react";
 import {PromptInput, TokenFieldValue, usePromptInputTokens} from "@heroui-pro/react";
 import {useCallback, useEffect, useRef, useState, type DragEvent} from "react";
 
 import {CHAT_MODELS} from "../data/chat";
 import {chatStrings} from "../i18n/strings";
+import {getAutoApprove, setAutoApprove} from "../lib/auto-approve";
 import {
   WORKSPACE_REF_MIME,
   WORKSPACE_TREE_CHANGED_EVENT,
@@ -127,6 +136,18 @@ export function ChatComposer({
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [value, setValue] = useState("");
   const [isFileDragging, setIsFileDragging] = useState(false);
+  // "自动授权" toggle: persisted per browser (localStorage), hydrated after
+  // mount (SSR-safe) and shared with the chat hook via the same store.
+  const [autoApprove, setAutoApproveState] = useState(false);
+  useEffect(() => {
+    setAutoApproveState(getAutoApprove());
+  }, []);
+  const toggleAutoApprove = useCallback(() => {
+    setAutoApproveState((prev) => {
+      setAutoApprove(!prev);
+      return !prev;
+    });
+  }, []);
   // Slash menus: `/` = skills, `@` = workspace files. Fetched lists + the
   // token-field state that tracks the active trigger, query, and inserts chips.
   const [skills, setSkills] = useState<SkillInfo[]>([]);
@@ -530,6 +551,16 @@ export function ChatComposer({
                   </ListBox>
                 </Select.Popover>
               </Select>
+              <PromptInput.Action
+                aria-label={autoApprove ? chatStrings.composer.autoApproveOn : chatStrings.composer.autoApprove}
+                // Red while ON: auto-approve lets side-effect commands run
+                // unattended — the color is the standing warning to the user.
+                className={autoApprove ? "text-danger" : undefined}
+                tooltip={autoApprove ? chatStrings.composer.autoApproveOn : chatStrings.composer.autoApprove}
+                onPress={toggleAutoApprove}
+              >
+                {autoApprove ? <ShieldCheck className="size-4" /> : <Shield className="size-4" />}
+              </PromptInput.Action>
             </PromptInput.ToolbarStart>
             <PromptInput.ToolbarEnd>
               <PromptInput.Send aria-label={sendLabel} isDisabled={!canSend} />

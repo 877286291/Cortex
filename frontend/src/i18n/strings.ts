@@ -13,6 +13,8 @@ export const chatStrings = {
   },
   composer: {
     attach: "添加文件",
+    autoApprove: "自动授权命令",
+    autoApproveOn: "已开启自动授权",
     dropFiles: "松开以添加文件",
     model: "模型",
     placeholder: "描述你想解决的问题，/ 调用技能，@ 引用文件",
