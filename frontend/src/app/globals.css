@@ -87,6 +87,18 @@ button[data-slot="chat-tool-reject"] {
   --button-fg: var(--danger-foreground);
 }
 
+/*
+ * Upload-skill dialog: the primary action uses the monochrome (inverted)
+ * treatment instead of the accent blue, matching the explore page's active
+ * filter chip — the dialog stays in the same neutral visual language.
+ */
+button[data-monochrome="true"] {
+  --button-bg: var(--foreground);
+  --button-bg-hover: color-mix(in oklab, var(--foreground) 90%, var(--background));
+  --button-bg-pressed: color-mix(in oklab, var(--foreground) 82%, var(--background));
+  --button-fg: var(--background);
+}
+
 /* ── Login page micro-animations ──────────────────────────────────────── */
 @keyframes rise-in {
   from {

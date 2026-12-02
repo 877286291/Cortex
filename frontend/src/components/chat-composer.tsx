@@ -24,6 +24,9 @@ import {ChatAttachmentList} from "./chat-attachment-list";
 
 const MAX_SKILL_MENU_ITEMS = 8;
 
+/** A prefill that is exactly a skill command (market card: `/name `). */
+const SKILL_PREFILL_RE = /^\/([a-z0-9][a-z0-9-]{0,63})\s*$/i;
+
 function filterSkills(all: SkillInfo[], query: string): SkillInfo[] {
   const q = query.toLowerCase();
   if (!q) return all.slice(0, MAX_SKILL_MENU_ITEMS);
@@ -131,6 +134,10 @@ export function ChatComposer({
   const tokens = usePromptInputTokens<ComposerToken>({triggers: ["/", "@"]});
   const tokensRef = useRef(tokens);
   tokensRef.current = tokens;
+  const skillsRef = useRef<SkillInfo[]>([]);
+  useEffect(() => {
+    skillsRef.current = skills;
+  }, [skills]);
   const attachmentsRef = useRef<PendingAttachment[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const lastPrefillText = useRef<string>("");
@@ -201,13 +208,40 @@ export function ChatComposer({
   }, [attachments]);
 
   // Suggestion / shared-link prefill (re-applies when the text changes).
+  // A skill command (market card click → `/name `) is rendered as the same
+  // chip the `/` menu inserts — not as plain text.
+  const applyPrefill = useCallback((text: string, skillList: SkillInfo[]) => {
+    const m = SKILL_PREFILL_RE.exec(text);
+    const skill = m ? skillList.find((s) => s.name === m[1].toLowerCase()) : undefined;
+    if (skill) {
+      tokensRef.current.setValue(
+        new TokenFieldValue<ComposerToken>([
+          {type: "token", text: `/${skill.name}`, value: skill},
+          {type: "text", text: " "},
+        ]),
+      );
+      setValue(`/${skill.name} `);
+      return;
+    }
+    setValue(text);
+    // The field is a token field — external text has to be synced into it.
+    tokensRef.current.setValue(new TokenFieldValue<ComposerToken>([{type: "text", text: text}]));
+  }, []);
+
   useEffect(() => {
     if (prefill == null || prefill === lastPrefillText.current) return;
     lastPrefillText.current = prefill;
-    setValue(prefill);
-    // The field is a token field — external text has to be synced into it.
-    tokensRef.current.setValue(new TokenFieldValue<ComposerToken>([{type: "text", text: prefill}]));
-  }, [prefill]);
+    applyPrefill(prefill, skillsRef.current);
+  }, [prefill, applyPrefill]);
+
+  // The skill list loads async: when a skill-command prefill was applied as
+  // plain text before the list arrived, upgrade it to a chip once skills are
+  // known — only while the field still holds exactly the prefill text.
+  useEffect(() => {
+    const pending = lastPrefillText.current;
+    if (!pending || pending !== value || !SKILL_PREFILL_RE.test(pending) || !skills.length) return;
+    applyPrefill(pending, skills);
+  }, [skills, value, applyPrefill]);
 
   useEffect(() => {
     return () => {
