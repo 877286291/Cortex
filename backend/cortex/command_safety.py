@@ -33,6 +33,10 @@ _READ_ONLY_ALWAYS = frozenset({
     "sha256sum", "cksum", "cut", "tr", "column", "tac", "comm", "join",
     "paste", "seq", "expr", "bc", "true", "false", "test", "[", "pr",
     "clear", "find", "sed", "env",
+    # cd only changes the shell's working directory — no file/network/process
+    # side effects. Agent commands very often start with `cd <dir> && ...`, so
+    # an unknown-binary gate here would ask the user for EVERYTHING.
+    "cd",
 })
 
 # git subcommands that never write (argument rules below restrict the ones
@@ -251,6 +255,48 @@ def _classify_segment(segment: str) -> str | None:
     return f"unrecognized/non-readonly binary: {binary}"
 
 
+def _split_segments(clean: str) -> list[str]:
+    """Split a command line into segments on &&, ||, ;, |, & and newlines.
+
+    Separators INSIDE quoted strings are literal text (`echo "a && b"`), so the
+    scan tracks quote state. A naive re.split shatters such segments into
+    unparseable fragments and fails closed on perfectly harmless commands.
+    """
+    segments: list[str] = []
+    buf: list[str] = []
+    quote = ""
+    i, n = 0, len(clean)
+    while i < n:
+        c = clean[i]
+        if quote:
+            buf.append(c)
+            if quote == '"' and c == "\\" and i + 1 < n:
+                buf.append(clean[i + 1])
+                i += 2
+                continue
+            if c == quote:
+                quote = ""
+            i += 1
+            continue
+        if c in ("'", '"'):
+            quote = c
+            buf.append(c)
+            i += 1
+            continue
+        if c == "\\" and i + 1 < n:
+            buf.append(clean[i:i + 2])
+            i += 2
+            continue
+        if c in "&|;\n\r":
+            segments.append("".join(buf))
+            buf = []
+        else:
+            buf.append(c)
+        i += 1
+    segments.append("".join(buf))
+    return segments
+
+
 def _full_classify(command: str) -> tuple[bool, str]:
     """Classify a full command line. Return (dangerous, reason)."""
     stripped = command.strip()
@@ -275,11 +321,8 @@ def _full_classify(command: str) -> tuple[bool, str]:
     # otherwise "2>&1" gets chopped into "2>" and looks like a file redirect.
     clean = re.sub(r"\d*>&\d+", " ", clean)
     clean = re.sub(r"(?<!\S)>&\d+", " ", clean)
-    # Split into segments. && / || first, then ; | & and newlines.
-    parts = re.split(r"&&|\|\|", clean)
-    segments: list[str] = []
-    for part in parts:
-        segments.extend(re.split(r";|\||&|\n", part))
+    # Split into segments on && / || / ; / | / & / newlines.
+    segments = _split_segments(clean)
     for seg in segments:
         reason = _classify_segment(seg)
         if reason:
