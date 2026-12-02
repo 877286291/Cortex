@@ -53,6 +53,11 @@ export const chatStrings = {
   source: {
     sources: (count: number) => `${count} 个来源`,
   },
+  taskPanel: {
+    allDone: "全部任务已完成",
+    progress: (done: number, total: number) => `已完成 ${done}/${total}`,
+    title: "任务列表",
+  },
   threads: {
     clearAll: "清空",
     clearAllBody: (count: number) => `将删除全部 ${count} 个历史会话，此操作无法撤销。`,

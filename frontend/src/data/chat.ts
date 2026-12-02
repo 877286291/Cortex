@@ -3,8 +3,6 @@ import type {ComponentType} from "react";
 
 import {Compass, CopyPicture, SquarePlus} from "@gravity-ui/icons";
 
-import type {TodoItem} from "../lib/api";
-
 /** Default avatar used wherever no per-user photo exists (sidebar, assistant messages). */
 export const DEFAULT_AVATAR = "https://heroui-assets.nyc3.cdn.digitaloceanspaces.com/avatars/blue-light.jpg";
 
@@ -122,11 +120,6 @@ export type ChatMessage = {
   sourceGroup?: ChatMessageSourceGroup;
   sources?: readonly ChatMessageSource[];
   status?: ChatAssistantStatus;
-  /**
-   * The agent's live TODO checklist (set by TODO_UPDATE frames, attached to
-   * the run's activity message). Rendered as a TodoCard in the conversation.
-   */
-  todos?: readonly TodoItem[];
   text?: string;
   toolGroup?: ChatMessageToolGroup;
   tools?: readonly ChatMessageTool[];

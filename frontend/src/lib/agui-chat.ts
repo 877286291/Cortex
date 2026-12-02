@@ -54,9 +54,9 @@ export interface LiveMessage {
    */
   narration: string[];
   /**
-   * The agent's TODO checklist (latest TODO_UPDATE of this run), rendered as
-   * a card inside this activity message. The raw `todo` tool call is hidden
-   * in favor of the card (see toUiTools).
+   * The agent's TODO checklist (latest TODO_UPDATE of this run). NOT rendered
+   * inside the thread — it feeds the TaskPanel docked above the composer
+   * (latestTodosInfo picks the newest run's list).
    */
   todos?: TodoItem[];
   /** Live-run timing for the "Thought for Ns" trigger (absent on replay). */
@@ -168,11 +168,12 @@ export function applyAguiEvent(msgs: LiveMessage[], ev: AguiEvent): LiveMessage[
     }
 
     case "TODO_UPDATE": {
-      // Attach the checklist to this run's activity message so the
-      // conversation renders it as a live card; frame-history replay
-      // rebuilds the same card per run. The todo tool's TOOL_CALL_START
-      // creates the activity before its result, so the index is normally
-      // already set — the defensive branch only guards truncated replays.
+      // Attach the checklist to this run's activity message; the TaskPanel
+      // above the composer reads the newest list (latestTodosInfo). Frame
+      // history replay rebuilds the same state per run. The todo tool's
+      // TOOL_CALL_START creates the activity before its result, so the index
+      // is normally already set — the defensive branch only guards truncated
+      // replays.
       const todos = Array.isArray(ev.todos) ? ev.todos : [];
       if (runActivityIndex >= 0 && runActivityIndex < msgs.length) {
         const next = msgs.slice();
@@ -444,7 +445,7 @@ export function finalizeAll(msgs: LiveMessage[]): LiveMessage[] {
       const ghost =
         m.role === "assistant" && m.status === "complete" &&
         !m.text.trim() && m.tools.length === 0 && !m.reasoning.trim() &&
-        !m.narration.length && !m.todos?.length;
+        !m.narration.length;
       if (ghost) changed = true;
       return !ghost;
     });
@@ -661,11 +662,7 @@ function avatarMessageIds(msgs: readonly LiveMessage[]): Set<string> {
       pending = true;
       continue;
     }
-    if (
-      pending &&
-      (m.text.trim() || m.reasoning.trim() || m.narration.length > 0 ||
-        Boolean(m.todos?.length))
-    ) {
+    if (pending && (m.text.trim() || m.reasoning.trim() || m.narration.length > 0)) {
       ids.add(m.id);
       pending = false;
     }
@@ -703,7 +700,6 @@ export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
       };
     }
     if (m.status === "streaming") {
-      const hasTodos = Boolean(m.todos?.length);
       return {
         avatar: {src: DEFAULT_AVATAR},
         id: m.id,
@@ -713,7 +709,6 @@ export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
         // template demo. While reasoning/narration is shown by the
         // ChainOfThought, skip the shimmer so it doesn't duplicate content.
         text: m.text || (m.reasoning.trim() || m.narration.length ? undefined : chatStrings.loading.thinking),
-        todos: hasTodos ? m.todos : undefined,
         sourceGroup: sourceGroups.get(m.id),
         reasoning: toUiReasoning(m),
         status: "streaming" as const,
@@ -722,19 +717,41 @@ export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
     // The substantive answer carries the action row; the avatar follows
     // avatarMessageIds (one per reply, on the opening block).
     const hasText = Boolean(m.text.trim());
-    const hasTodos = Boolean(m.todos?.length);
     return {
       avatar: {src: DEFAULT_AVATAR},
       id: m.id,
       role: "assistant",
       markdown: m.text || undefined,
-      todos: hasTodos ? m.todos : undefined,
       sourceGroup: sourceGroups.get(m.id),
       reasoning: toUiReasoning(m),
       showAvatar: avatarIds.has(m.id),
       actions: hasText ? ("full" as const) : undefined,
     };
   });
+}
+
+export interface ThreadTodos {
+  /** Id of the activity message carrying this list (panel reset key). */
+  key: string;
+  todos: TodoItem[];
+  /** True while the run that produced the list is still streaming. */
+  streaming: boolean;
+}
+
+/**
+ * The thread's current task list: the NEWEST message carrying TODO_UPDATE
+ * todos (each run's frames update that run's activity message in place, so a
+ * follow-up run without a todo tool keeps the previous list visible).
+ * Feeds the TaskPanel docked above the composer.
+ */
+export function latestTodosInfo(msgs: readonly LiveMessage[]): ThreadTodos | null {
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i];
+    if (m.todos?.length) {
+      return {key: m.id, todos: m.todos, streaming: m.status === "streaming"};
+    }
+  }
+  return null;
 }
 
 /** Thread title/preview derived from the conversation. */

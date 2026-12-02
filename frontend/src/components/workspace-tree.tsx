@@ -636,8 +636,8 @@ export type WorkspaceState = ReturnType<typeof useWorkspace>;
 /**
  * Right-hand workspace panel, split into tabs:
  * 目录 (directory tree) · 终端 (one-shot shell) · 预览 (file preview,
- * fullscreen-able). The agent's TODO checklist is no longer a tab here —
- * it renders as a card inside the conversation (see TodoCard).
+ * fullscreen-able). The agent's TODO checklist lives in the TaskPanel
+ * docked above the composer (see task-panel.tsx), not here.
  */
 export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
   const pathname = usePathname();

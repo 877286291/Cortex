@@ -18,7 +18,6 @@ import {chatStrings} from "../i18n/strings";
 
 import {ChatAttachmentList} from "./chat-attachment-list";
 import {MessageActions} from "./message-actions";
-import {TodoCard} from "./todo-card";
 
 export interface ThreadMessageProps {
   message: ChatMessage;
@@ -77,7 +76,7 @@ export function ThreadMessage({message}: ThreadMessageProps) {
   // it can't stack a duplicate dots row or an extra gap between real blocks.
   if (
     message.status === "streaming" && !message.live &&
-    !message.text?.trim() && !message.reasoning && !message.todos?.length
+    !message.text?.trim() && !message.reasoning
   ) {
     return null;
   }
@@ -86,7 +85,7 @@ export function ThreadMessage({message}: ThreadMessageProps) {
   if (
     message.role === "assistant" && message.status === "complete" &&
     !message.text?.trim() && !message.markdown?.trim() &&
-    !message.reasoning && !message.todos?.length &&
+    !message.reasoning &&
     !message.listItems?.length && !message.image &&
     !message.sourceGroup && !message.sources?.length
   ) {
@@ -132,8 +131,6 @@ export function ThreadMessage({message}: ThreadMessageProps) {
             </ChainOfThought.Content>
           </ChainOfThought>
         ) : null}
-
-        {message.todos?.length ? <TodoCard todos={message.todos} /> : null}
 
         {message.status === "streaming" ? (
           <>

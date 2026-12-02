@@ -6,9 +6,10 @@ import {useMemo} from "react";
 import {ChatComposer} from "../components/chat-composer";
 import {ActionCard} from "../components/action-card";
 import {QuestionCard} from "../components/question-card";
+import {TaskPanel} from "../components/task-panel";
 import {ThreadMessage} from "../components/thread-message";
 import {useCortexChat} from "../hooks/use-cortex-chat";
-import {toUiMessages, type ToolCallState} from "../lib/agui-chat";
+import {latestTodosInfo, toUiMessages, type ToolCallState} from "../lib/agui-chat";
 import {chatStrings} from "../i18n/strings";
 
 export interface ChatPageProps {
@@ -19,6 +20,9 @@ export function ChatPage({threadId}: ChatPageProps) {
   const {messages, status, error, replaying, send, stop, decideApproval, decideQuestion} =
     useCortexChat(threadId);
   const uiMessages = toUiMessages(messages);
+  // The thread's current task list (newest run's TODO_UPDATE), docked above
+  // the composer — no longer rendered inside the conversation.
+  const taskInfo = latestTodosInfo(messages);
   // Tool calls currently blocked on a user decision: the exec approval card
   // (`requires-action`) and the askUserQuestion card (`requires-question`).
   // Both render above the composer so the decision sits at the user's input.
@@ -98,6 +102,11 @@ export function ChatPage({threadId}: ChatPageProps) {
                   />
                 ),
               )}
+            </div>
+          ) : null}
+          {taskInfo ? (
+            <div className="mb-3">
+              <TaskPanel info={taskInfo} />
             </div>
           ) : null}
           <ChatComposer
