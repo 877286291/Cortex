@@ -301,6 +301,17 @@ async def suggestions(request: Request, user_id: str):
         return _json({"error": str(e)}, 500)
 
 
+# Preview PDFs (real .pdf files and LibreOffice conversions) are declared
+# application/octet-stream, not application/pdf. The on-page preview parses
+# the bytes itself (pdf.js — content-type agnostic), while several browsers
+# (CN Chromium forks' PDF-download helpers) hijack responses labeled
+# application/pdf at the network layer: they hand the body to their download
+# manager and leave the page's fetch() with an empty body, which read as
+# "the preview is empty + a download popup". octet-stream is not hijacked.
+# The explicit download button (download=1) keeps the real content type.
+_PREVIEW_PDF_MEDIA = "application/octet-stream"
+
+
 # HEAD is declared explicitly: the Office preview warms its LibreOffice
 # conversion with a HEAD request, and starlette >= 1.0 no longer adds HEAD
 # to GET routes automatically (it used to — 405 broke the preview).
@@ -314,17 +325,20 @@ async def file(request: Request, user_id: str, path: str = Query(""), download: 
                 raise _Err("not found", 404)
             # raw=1 serves the original file as-is — the client-side sheet
             # preview (xlsx/xls/csv) parses it in the browser, no conversion.
-            if inline and not raw and is_office_file(target.name):
+            if not download and not raw and is_office_file(target.name):
                 # Office files have no native browser renderer: preview a
                 # LibreOffice-converted PDF (cached) instead of the original.
+                # Served as octet-stream without a filename — see
+                # _PREVIEW_PDF_MEDIA above.
                 pdf = await office_preview_pdf(uid, path)
-                return FileResponse(
-                    pdf,
-                    filename=f"{target.name}.pdf",
-                    content_disposition_type="inline",
-                )
-            # inline=1 → browser renders in place (image/PDF preview);
-            # download=1 → Content-Disposition: attachment (original file).
+                return FileResponse(pdf, media_type=_PREVIEW_PDF_MEDIA)
+            if not download and not raw and target.suffix.lower() == ".pdf":
+                # Real PDFs render via pdf.js in the page — same octet-stream
+                # treatment as the converted PDFs above.
+                return FileResponse(target, media_type=_PREVIEW_PDF_MEDIA)
+            # Everything else: raw inline (sheet/docx bytes for the
+            # in-browser parsers) keeps its natural content type;
+            # download=1 is an explicit attachment with the original name.
             return FileResponse(
                 target,
                 filename=target.name,

@@ -66,12 +66,97 @@ body {
 }
 
 /*
+ * In-browser .docx preview (mammoth output). Mammoth emits structural HTML
+ * only (no fonts/colors from the original), so give it a clean document
+ * look on the white page.
+ */
+.docx-preview {
+  color: var(--foreground);
+  font-size: 0.875rem;
+  line-height: 1.75;
+  word-break: break-word;
+}
+.docx-preview > :first-child {
+  margin-top: 0;
+}
+.docx-preview p {
+  margin: 0.4em 0;
+}
+.docx-preview h1,
+.docx-preview h2,
+.docx-preview h3,
+.docx-preview h4,
+.docx-preview h5,
+.docx-preview h6 {
+  font-weight: 600;
+  margin: 1em 0 0.4em;
+}
+.docx-preview h1 {
+  font-size: 1.5rem;
+}
+.docx-preview h2 {
+  font-size: 1.25rem;
+}
+.docx-preview h3 {
+  font-size: 1.1rem;
+}
+.docx-preview h4,
+.docx-preview h5,
+.docx-preview h6 {
+  font-size: 0.95rem;
+}
+.docx-preview ul,
+.docx-preview ol {
+  margin: 0.4em 0;
+  padding-left: 1.6em;
+}
+.docx-preview li {
+  margin: 0.15em 0;
+}
+.docx-preview table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.8em 0;
+  font-size: 0.8rem;
+}
+.docx-preview th,
+.docx-preview td {
+  border: 1px solid var(--border);
+  padding: 4px 8px;
+  text-align: left;
+  vertical-align: top;
+}
+.docx-preview img {
+  max-width: 100%;
+  height: auto;
+}
+.docx-preview a {
+  color: var(--color-accent);
+}
+.docx-preview strong {
+  font-weight: 600;
+}
+.docx-preview em {
+  font-style: italic;
+}
+
+/*
  * Workspace tree selection highlight. The library's selected style uses
  * --default, which is barely visible — the selected row must stand out so
  * the context menu's target is obvious.
  */
 .file-tree__item[data-selected="true"] {
   background-color: var(--color-accent-soft);
+}
+
+/*
+ * The 家目录 row is the synthetic workspace root (data-key="/home") — it
+ * wraps every entry and the JS keeps it permanently expanded. Its chevron
+ * slot hosts the 全部展开/折叠 control (see workspace-tree.tsx renderItem),
+ * whose icon must not inherit the expanded row's 90deg chevron rotation.
+ */
+.file-tree__item[data-key="/home"] .file-tree__indicator {
+  rotate: 0deg;
 }
 
 /*

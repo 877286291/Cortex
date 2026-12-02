@@ -36,6 +36,7 @@ import {AlertDialog, Button, Input, Label, Modal, Tabs, Tooltip} from "@heroui/r
 import {ContextMenu, FileTree, useAppLayout} from "@heroui-pro/react";
 import {Markdown} from "@heroui-pro/react/markdown";
 import {usePathname} from "next/navigation";
+import * as pdfjsLib from "pdfjs-dist";
 import * as XLSX from "xlsx";
 import {Collection} from "react-aria-components/Collection";
 import {DropIndicator, useDragAndDrop} from "react-aria-components";
@@ -54,6 +55,16 @@ import type {Key} from "react";
 
 import {WORKSPACE_REF_MIME, WORKSPACE_TREE_CHANGED_EVENT, workspaceApi} from "../lib/api";
 import type {WorkspaceFilePreview, WorkspaceTreeNode} from "../lib/api";
+import {docxToHtml} from "../lib/docx-preview";
+
+// pdf.js renders PDFs in the browser (no reliance on the browser's built-in
+// PDF plugin, which some browsers refuse to run inside iframes). Its heavy
+// page rasterization runs in a worker; Next bundles the worker referenced
+// this way as a static asset.
+pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
+  "pdfjs-dist/build/pdf.worker.min.mjs",
+  import.meta.url,
+).toString();
 
 /** Auto-refresh cadence while the panel is open (agent writes files mid-run). */
 const POLL_INTERVAL_MS = 15_000;
@@ -215,6 +226,13 @@ function isOfficeFile(name: string): boolean {
  *  server-side conversion, so the preview shows the original file. */
 function isSheetFile(name: string): boolean {
   return /\.(xlsx?|csv|tsv)$/i.test(name);
+}
+
+/** .docx renders natively in the browser (mammoth → HTML) — no conversion.
+ *  Other Office formats (.doc/.pptx/…) still go through the LibreOffice PDF
+ *  path, then render via pdf.js. */
+function isDocxFile(name: string): boolean {
+  return /\.docx$/i.test(name);
 }
 
 /** Binary previews above these sizes would strain the browser tab. */
@@ -531,8 +549,11 @@ export function useWorkspace() {
   // ── Upload (files / whole folder) into a workspace directory ──
   /** True while an upload request is in flight. */
   const [uploading, setUploading] = useState(false);
-  /** Transient upload result banner (null = hidden). */
-  const [uploadNotice, setUploadNotice] = useState<{text: string; error: boolean} | null>(null);
+  /**
+   * Transient upload-FAILURE banner (null = hidden). The in-flight state is
+   * not a banner — it shows as spinners on the header upload buttons.
+   */
+  const [uploadNotice, setUploadNotice] = useState<{text: string} | null>(null);
   const uploadNoticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(
     () => () => {
@@ -552,7 +573,7 @@ export function useWorkspace() {
       setUploading(true);
       setUploadNotice(null);
       const flashError = (text: string) => {
-        setUploadNotice({text, error: true});
+        setUploadNotice({text});
         if (uploadNoticeTimer.current) clearTimeout(uploadNoticeTimer.current);
         uploadNoticeTimer.current = setTimeout(() => setUploadNotice(null), 5000);
       };
@@ -729,6 +750,29 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
       ? "家目录"
       : byId.get(selectedDir)?.name ?? selectedDir;
 
+  // 全部展开/折叠: every real directory that owns children (the synthetic
+  // home root is always expanded and stays out of this set).
+  const allDirKeys = useMemo(() => {
+    const out: string[] = [];
+    const walk = (list: WsNode[]) => {
+      for (const node of list) {
+        if (node.type === "dir" && node.children?.length) out.push(node.id);
+        if (node.children) walk(node.children);
+      }
+    };
+    if (ws.tree) walk(ws.tree);
+    return out;
+  }, [ws.tree]);
+  const allExpanded = useMemo(() => {
+    if (!allDirKeys.length) return false;
+    const expanded = new Set(ws.expandedKeys);
+    return allDirKeys.every((k) => expanded.has(k));
+  }, [allDirKeys, ws.expandedKeys]);
+  const toggleAllExpanded = useCallback(() => {
+    // 折叠收起到根（家目录保持展开，其下顶层条目仍可见）；展开则铺开所有目录。
+    setExpandedKeys(allExpanded ? [HOME_DIR_ID] : [HOME_DIR_ID, ...allDirKeys]);
+  }, [allExpanded, allDirKeys, setExpandedKeys]);
+
   useEffect(() => {
     const el = dirsPanelRef.current;
     if (!el) return;
@@ -851,7 +895,10 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
   );
 
   // Clicking a directory row (anywhere except the chevron, which toggles on
-  // its own) expands/collapses it, like an OS file explorer. Right-clicking
+  // its own) expands/collapses it, like an OS file explorer — except the
+  // synthetic 家目录 root, which selects but never toggles: everything in
+  // the workspace is nested under it, so collapsing it would empty the
+  // whole tree (it read as "the workspace got hidden"). Right-clicking
   // opens our own context menu (TreeContextMenu). Both are bound as native
   // listeners (not React onClick) so they work even when React's delegated
   // event dispatch is unavailable for this subtree.
@@ -863,21 +910,33 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
     if (!el) return;
     const onClick = (e: MouseEvent) => {
       const target = e.target as HTMLElement;
-      if (target.closest(".file-tree__chevron")) return;
+      const chevron = target.closest(".file-tree__chevron");
+      if (chevron) {
+        // The home row's chevron slot hosts the 全部展开/折叠 control
+        // (see renderItem) — the root itself can never collapse.
+        // react-aria's own toggleKey on it is a no-op (onExpandedChange
+        // re-adds the root), so routing the click here is safe.
+        const chevronKey = chevron.closest<HTMLElement>(".file-tree__item")?.dataset.key;
+        if (chevronKey === HOME_DIR_ID) toggleAllExpanded();
+        return;
+      }
       const key = target.closest<HTMLElement>(".file-tree__item")?.dataset.key;
       if (!key) return;
       if (key !== HOME_DIR_ID && byId.get(key)?.type !== "dir") return;
       // Selecting the dir row makes it the destination of the header
-      // upload buttons (uploadDestName); single-click also toggles
-      // expand, like an OS file explorer. (The row body is a <button> —
-      // it has no handler of its own, so it must be handled here.)
-      // Deferred by one tick: react-aria may answer the same click with
-      // onSelectionChange("none") (row body is a <button>), which would
-      // wipe a synchronously-set selection.
+      // upload buttons (uploadDestName); single-click on a regular dir
+      // also toggles expand, like an OS file explorer. The home root only
+      // selects (see the note above this effect). (The row body is a
+      // <button> — it has no handler of its own, so it must be handled
+      // here.) Deferred by one tick: react-aria may answer the same click
+      // with onSelectionChange("none"), which would wipe a
+      // synchronously-set selection.
       setTimeout(() => setSelectedKeys([key]), 0);
-      setExpandedKeys((prev) =>
-        prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key],
-      );
+      if (key !== HOME_DIR_ID) {
+        setExpandedKeys((prev) =>
+          prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key],
+        );
+      }
     };
     const onContextMenu = (e: MouseEvent) => {
       e.preventDefault();
@@ -894,7 +953,7 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
       el.removeEventListener("click", onClick);
       el.removeEventListener("contextmenu", onContextMenu);
     };
-  }, [byId, setExpandedKeys, setSelectedKeys]);
+  }, [byId, setExpandedKeys, setSelectedKeys, toggleAllExpanded]);
 
   // Context-menu targets: the right-clicked node (or the home root for blank
   // space) and the folder that would receive a new file/folder.
@@ -1023,7 +1082,11 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
             variant="ghost"
             onPress={() => openPicker("files", selectedDir ?? "")}
           >
-            <ArrowUpFromLine className="size-4" />
+            {ws.uploading ? (
+              <ArrowRotateRight className="size-4 animate-spin" />
+            ) : (
+              <ArrowUpFromLine className="size-4" />
+            )}
           </Button>
           <Tooltip.Content placement="bottom">
             <span className="text-xs">
@@ -1040,7 +1103,11 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
             variant="ghost"
             onPress={() => openPicker("folder", selectedDir ?? "")}
           >
-            <FolderArrowUp className="size-4" />
+            {ws.uploading ? (
+              <ArrowRotateRight className="size-4 animate-spin" />
+            ) : (
+              <FolderArrowUp className="size-4" />
+            )}
           </Button>
           <Tooltip.Content placement="bottom">
             <span className="text-xs">
@@ -1077,8 +1144,12 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
           {ws.previewPath != null && <Tabs.Tab id="preview">预览</Tabs.Tab>}
         </Tabs.List>
 
-        <Tabs.Panel className="min-h-0 flex-1 overflow-y-auto" id="dirs">
-          <div ref={dirsPanelRef} className="relative h-full">
+        {/* Flex column so the inner wrapper can GROW with a long tree:
+            overflow-y-auto alone never scrolls while its child is pinned to
+            h-full — the scrollbar only appears once the content exceeds the
+            panel. (Terminal/preview panels keep their own internal scrollers.) */}
+        <Tabs.Panel className="flex min-h-0 flex-1 flex-col overflow-y-auto" id="dirs">
+          <div ref={dirsPanelRef} className="relative flex flex-1 flex-col">
           {dndNotice ? (
             <div
               role="status"
@@ -1087,16 +1158,14 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
               {dndNotice}
             </div>
           ) : null}
-          {ws.uploading || ws.uploadNotice ? (
+          {/* The in-flight upload shows as spinners on the header upload
+              buttons; only failures still surface here as a red notice. */}
+          {ws.uploadNotice ? (
             <div
               role="status"
-              className={
-                ws.uploadNotice?.error
-                  ? "text-danger border-danger/40 bg-danger/10 mx-2 mt-2 rounded-md border px-3 py-1.5 text-xs"
-                  : "text-success border-success/40 bg-success/10 mx-2 mt-2 rounded-md border px-3 py-1.5 text-xs"
-              }
+              className="text-danger border-danger/40 bg-danger/10 mx-2 mt-2 rounded-md border px-3 py-1.5 text-xs"
             >
-              {ws.uploading ? "正在上传…" : ws.uploadNotice!.text}
+              {ws.uploadNotice.text}
             </div>
           ) : null}
           {ws.error ? (
@@ -1121,17 +1190,24 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
               工作区还是空的，和 Cortex 聊天或上传文件后会出现在这里。
             </div>
           ) : (
-            // h-full so right-clicks on the blank area below the rows land on
-            // the wrapper and get the root-level menu (new file/folder/refresh).
-            <div ref={treeWrapRef} className="h-full">
+            // flex-1 so the wrapper fills the panel when the tree is short
+            // (right-clicks on the blank area below the rows land on the
+            // wrapper and get the root-level menu) yet grows with a long tree
+            // so the panel's overflow-y-auto kicks in with a scrollbar.
+            <div ref={treeWrapRef} className="flex-1">
               <FileTree
                 aria-label="工作区目录"
                 dragAndDropHooks={dragAndDropHooks}
               expandedKeys={ws.expandedKeys}
               items={treeItems}
-              onExpandedChange={(keys) =>
-                ws.setExpandedKeys(Array.from(keys, String))
-              }
+              onExpandedChange={(keys) => {
+                const next = Array.from(keys, String);
+                // The synthetic home root can never collapse: the chevron
+                // and ArrowLeft/Right keyboard both funnel through this
+                // callback. Dropping it would empty the entire tree, since
+                // it is the workspace root.
+                ws.setExpandedKeys(next.includes(HOME_DIR_ID) ? next : [HOME_DIR_ID, ...next]);
+              }}
               onSelectionChange={handleSelectionChange}
               selectedKeys={ws.selectedKeys}
               selectionBehavior="replace"
@@ -1161,6 +1237,21 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
                     textValue={item.name}
                     title={item.name}
                   >
+                    {item.id === HOME_DIR_ID ? (
+                      // The root's chevron slot doubles as the 全部展开/折叠
+                      // button (its clicks are routed in the native onClick
+                      // above; the rotate:90deg of the always-expanded row
+                      // is pinned off in globals.css).
+                      <FileTree.Indicator>
+                        <span title={allExpanded ? "全部折叠" : "全部展开"}>
+                          {allExpanded ? (
+                            <ChevronsCollapseUpRight className="size-3.5" />
+                          ) : (
+                            <ChevronsExpandUpRight className="size-3.5" />
+                          )}
+                        </span>
+                      </FileTree.Indicator>
+                    ) : null}
                     {item.children?.length ? (
                       <Collection items={item.children}>{renderItem}</Collection>
                     ) : null}
@@ -1899,11 +1990,217 @@ function SheetPreview({name, nonce, path}: {name: string; nonce: number; path: s
   );
 }
 
+/** Render cap per PDF — more pages would strain the tab while rasterizing. */
+const PDF_MAX_PAGES = 100;
+
+/** One PDF page rasterized to a canvas at the container's width. */
+function PdfPage({
+  pdf,
+  pageNum,
+  width,
+}: {
+  pdf: pdfjsLib.PDFDocumentProxy;
+  pageNum: number;
+  width: number;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [dims, setDims] = useState<{w: number; h: number} | null>(null);
+  const [status, setStatus] = useState<"rendering" | "done" | "error">("rendering");
+
+  useEffect(() => {
+    let cancelled = false;
+    let renderTask: pdfjsLib.RenderTask | null = null;
+    setStatus("rendering");
+    (async () => {
+      try {
+        const page = await pdf.getPage(pageNum);
+        const canvas = canvasRef.current;
+        if (!canvas || cancelled) return;
+        const base = page.getViewport({scale: 1});
+        const viewport = page.getViewport({scale: width / base.width});
+        canvas.width = Math.floor(viewport.width);
+        canvas.height = Math.floor(viewport.height);
+        setDims({w: canvas.width, h: canvas.height});
+        const ctx = canvas.getContext("2d");
+        if (!ctx || cancelled) return;
+        renderTask = page.render({canvas, canvasContext: ctx, viewport});
+        await renderTask.promise;
+        if (!cancelled) setStatus("done");
+      } catch {
+        if (!cancelled) setStatus("error");
+      }
+    })();
+    return () => {
+      cancelled = true;
+      renderTask?.cancel();
+    };
+  }, [pdf, pageNum, width]);
+
+  // The canvas must stay mounted for the whole lifetime of the effect —
+  // unmounting it on "rendering" would leave the ref null and the effect
+  // could never start (deadlock on the placeholder). The status badge is
+  // an overlay instead.
+  return (
+    <div className="bg-muted/60 relative mb-3 flex items-start justify-center rounded-md">
+      <canvas
+        ref={canvasRef}
+        style={dims ? {width: dims.w, height: dims.h} : {width: "100%", height: 256}}
+        className="block rounded-md bg-white shadow-sm"
+      />
+      {status !== "done" ? (
+        <div className="bg-white/80 text-muted absolute inset-0 flex items-center justify-center rounded-md text-xs">
+          {status === "error" ? "该页渲染失败" : "渲染中…"}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 /**
- * Office preview (docx/pptx/…): the server converts to PDF on first request
+ * PDF preview rendered by pdf.js (pages rasterized to canvases). Browsers
+ * without an inline PDF plugin (or with "always download PDFs" enabled)
+ * would just pop a download dialog for a plain <iframe>, so we render
+ * client-side. `url` may be a real .pdf or a LibreOffice-converted PDF.
+ */
+function PdfPreview({name, nonce, url}: {name: string; nonce: number; url: string}) {
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(0);
+  const [pdf, setPdf] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
+  const [numPages, setNumPages] = useState(0);
+  const [error, setError] = useState("");
+
+  // Track the container width so pages scale to fit the (resizable) panel.
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => setWidth(el.clientWidth));
+    ro.observe(el);
+    setWidth(el.clientWidth);
+    return () => ro.disconnect();
+  }, [nonce]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let doc: pdfjsLib.PDFDocumentProxy | null = null;
+    setPdf(null);
+    setNumPages(0);
+    setError("");
+    fetch(url, {cache: "no-store"})
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`PDF 加载失败 (${res.status})`);
+        const data = await res.arrayBuffer();
+        if (data.byteLength === 0)
+          throw new Error("未获取到 PDF 内容（响应为空），请点击「下载」查看");
+        return data;
+      })
+      .then((data) => pdfjsLib.getDocument({data}).promise)
+      .then((loaded) => {
+        if (cancelled) {
+          loaded.cleanup();
+          return;
+        }
+        doc = loaded;
+        setPdf(loaded);
+        setNumPages(loaded.numPages);
+      })
+      .catch((e: unknown) => {
+        if (cancelled) return;
+        setError(e instanceof Error ? e.message : "PDF 解析失败");
+      });
+    return () => {
+      cancelled = true;
+      doc?.cleanup();
+    };
+  }, [url, nonce]);
+
+  if (error) {
+    return (
+      <div className="text-danger-soft-foreground bg-danger-soft flex min-h-80 flex-col items-center justify-center gap-1 rounded-md px-4 text-center text-sm">
+        <span>{error}</span>
+        <span className="text-xs">可点击头部「下载」按钮查看原文件</span>
+      </div>
+    );
+  }
+  return (
+    <div ref={wrapRef} className="h-full min-h-80 w-full overflow-hidden">
+      {!pdf && !error && (
+        <div className="text-muted flex h-full items-center justify-center text-sm">PDF 加载中…</div>
+      )}
+      {pdf && width > 0 && (
+        <div className="h-full overflow-y-auto px-1 py-1">
+          {Array.from({length: Math.min(numPages, PDF_MAX_PAGES)}, (_, i) => (
+            <PdfPage key={i} pdf={pdf} pageNum={i + 1} width={width - 12} />
+          ))}
+          {numPages > PDF_MAX_PAGES ? (
+            <div className="text-muted py-2 text-center text-xs">
+              仅渲染前 {PDF_MAX_PAGES} 页（共 {numPages} 页），完整内容请下载查看
+            </div>
+          ) : null}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * .docx preview: the ORIGINAL file is parsed in the browser (mammoth →
+ * HTML) — no server-side conversion, no PDF. Text, headings, lists, tables
+ * and images render directly (rich formatting like fonts/margins is
+ * simplified by design).
+ */
+function DocxPreview({name, nonce, path}: {name: string; nonce: number; path: string}) {
+  const [state, setState] = useState<"loading" | "ok" | "error">("loading");
+  const [html, setHtml] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    setState("loading");
+    setHtml("");
+    fetch(workspaceApi.previewUrl(path, {raw: true}), {cache: "no-store"})
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`文件加载失败 (${res.status})`);
+        const buf = await res.arrayBuffer();
+        const result = await docxToHtml(buf);
+        if (cancelled) return;
+        setHtml(result.value);
+        setState("ok");
+      })
+      .catch(() => {
+        if (!cancelled) setState("error");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [path, nonce]);
+
+  if (state === "error") {
+    return (
+      <div className="text-danger-soft-foreground bg-danger-soft flex min-h-80 flex-col items-center justify-center gap-1 rounded-md px-4 text-center text-sm">
+        <span>Word 文档解析失败，文件可能已损坏</span>
+        <span className="text-xs">可点击头部「下载」按钮查看原文件</span>
+      </div>
+    );
+  }
+  if (state === "loading") {
+    return (
+      <div className="text-muted flex min-h-80 items-center justify-center text-sm">正在解析文档…</div>
+    );
+  }
+  return (
+    <div
+      key={`${path}#${nonce}`}
+      className="docx-preview bg-white min-h-80 rounded-md px-6 py-5 shadow-sm"
+      dangerouslySetInnerHTML={{__html: html}}
+    />
+  );
+}
+
+/**
+ * Office preview for the formats the browser can't parse natively
+ * (.doc/.ppt/.pptx/.odt/.odp): the server converts to PDF on first request
  * (a few seconds), so warm the conversion with a HEAD request and show
- * progress; the iframe then loads the cached PDF instantly. Spreadsheets
- * (xlsx/xls/csv) use SheetPreview instead — no conversion.
+ * progress; the PDF then renders via pdf.js. Spreadsheets use SheetPreview,
+ * .docx uses DocxPreview — neither is converted.
  */
 function OfficePreview({name, nonce, path}: {name: string; nonce: number; path: string}) {
   const [state, setState] = useState<"converting" | "ready" | "error">("converting");
@@ -1950,14 +2247,7 @@ function OfficePreview({name, nonce, path}: {name: string; nonce: number; path: 
           <span>正在转换为 PDF，首次预览约需几秒…</span>
         </div>
       )}
-      {state === "ready" && (
-        <iframe
-          key={`${url}#${nonce}`}
-          src={url}
-          title={name}
-          className="border-border bg-background h-full w-full rounded-md border"
-        />
-      )}
+      {state === "ready" && <PdfPreview name={name} nonce={nonce} url={url} />}
     </div>
   );
 }
@@ -1992,13 +2282,14 @@ function PreviewPanel({nonce, path, result}: PreviewPanelProps) {
   const isImage = isImageFile(fileName);
   const isPdf = isPdfFile(fileName);
   const isSheet = isSheetFile(fileName); // xlsx/xls/csv — in-browser, no conversion
-  const isOffice = isOfficeFile(fileName) && !isSheet;
+  const isDocx = isDocxFile(fileName); // docx — parsed in-browser, no conversion
+  const isOffice = isOfficeFile(fileName) && !isSheet && !isDocx; // .doc/.pptx/… → LibreOffice PDF
   // JSON fetch is still used for the size; unknown (0) counts as "small enough".
   const binaryTooLarge = isImage
     ? (current?.size ?? 0) > IMAGE_PREVIEW_MAX
     : isPdf
       ? (current?.size ?? 0) > PDF_PREVIEW_MAX
-      : isOffice || isSheet
+      : isOffice || isSheet || isDocx
         ? (current?.size ?? 0) > OFFICE_PREVIEW_MAX
         : false;
 
@@ -2052,27 +2343,25 @@ function PreviewPanel({nonce, path, result}: PreviewPanelProps) {
             </Tooltip>
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto p-3">
-            {isImage || isPdf || isOffice || isSheet ? (
+            {isImage || isPdf || isOffice || isSheet || isDocx ? (
               binaryTooLarge ? (
                 <div className="text-muted flex h-32 items-center justify-center px-4 text-center text-sm">
                   {isImage
                     ? "图片过大（超过 20MB），暂不在线预览，可下载后查看"
-                    : isOffice || isSheet
-                      ? "文件过大（超过 50MB），暂不在线预览，可下载后查看"
-                      : "PDF 过大（超过 100MB），暂不在线预览，可下载后查看"}
+                    : isPdf
+                      ? "PDF 过大（超过 100MB），暂不在线预览，可下载后查看"
+                      : "文件过大（超过 50MB），暂不在线预览，可下载后查看"}
                 </div>
               ) : isImage ? (
                 <ImagePreview name={fileName} nonce={nonce} url={workspaceApi.previewUrl(path)} />
               ) : isSheet ? (
                 <SheetPreview name={fileName} nonce={nonce} path={path} />
+              ) : isDocx ? (
+                <DocxPreview name={fileName} nonce={nonce} path={path} />
               ) : isOffice ? (
                 <OfficePreview name={fileName} nonce={nonce} path={path} />
               ) : (
-                <iframe
-                  src={workspaceApi.previewUrl(path)}
-                  title={fileName}
-                  className="border-border bg-background h-full min-h-80 w-full rounded-md border"
-                />
+                <PdfPreview name={fileName} nonce={nonce} url={workspaceApi.previewUrl(path)} />
               )
             ) : loading ? (
               <div className="text-muted flex h-32 items-center justify-center text-sm">加载中…</div>
