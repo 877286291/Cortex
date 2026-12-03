@@ -1,6 +1,8 @@
 """Unit tests for the skill registry (cortex/skills.py)."""
 from __future__ import annotations
 
+import json
+import shutil
 import textwrap
 
 import pytest
@@ -48,9 +50,23 @@ def test_parse_rejects_invalid_names(name):
     assert S.parse_skill_md(md) is None
 
 
-def test_parse_normalizes_uppercase_name():
+def test_parse_preserves_name_case():
     s = S.parse_skill_md("---\nname: Upper-CASE\ndescription: x\n---\nbody\n")
-    assert s is not None and s.name == "upper-case"
+    assert s is not None and s.name == "Upper-CASE"
+
+
+def test_parse_category_frontmatter():
+    s = S.parse_skill_md("---\nname: cat-skill\ndescription: x\ncategory: Research\n---\nbody\n")
+    assert s is not None and s.category == "research"
+
+    # invalid category values are dropped (frontend falls back to 其他)
+    for bad in ("中文!", "a" * 33, "a b"):
+        s = S.parse_skill_md(f"---\nname: cat-skill\ndescription: x\ncategory: {bad}\n---\nbody\n")
+        assert s is not None and s.category is None
+
+    # no category key at all
+    s = S.parse_skill_md("---\nname: cat-skill\ndescription: x\n---\nbody\n")
+    assert s is not None and s.category is None
 
 
 def test_parse_accepts_leading_digit():
@@ -84,8 +100,8 @@ def test_command_with_multi_line_argument():
     assert S.parse_skill_command("/write-report 写周报\n@notes.md") == ("write-report", "写周报\n@notes.md")
 
 
-def test_command_is_case_insensitive():
-    assert S.parse_skill_command("/Deep-Research x") == ("deep-research", "x")
+def test_command_preserves_case():
+    assert S.parse_skill_command("/Deep-Research x") == ("Deep-Research", "x")
 
 
 def test_command_requires_leading_slash_token():
@@ -100,17 +116,23 @@ def test_command_rejects_bad_names():
     assert S.parse_skill_command("/under_score x") is None
 
 
+def test_command_chinese_name():
+    assert S.parse_skill_command("/周报助手 生成本周") == ("周报助手", "生成本周")
+    assert S.parse_skill_command("/周报助手") == ("周报助手", "")
+    assert S.parse_skill_command("/周报-helper-2 参数") == ("周报-helper-2", "参数")
+
+
 # ── user_skills / list_skills / resolve_skill ──────────────────────────────
 
-def test_user_skills_scans_workspace(tmp_path):
-    _write(tmp_path, "skills/my-skill/SKILL.md", """\
+def test_user_skills_scans_my_skills_root(tmp_path):
+    _write(tmp_path, "my-skill/SKILL.md", """\
         ---
         name: my-skill
         description: 我的技能
         ---
         步骤 A
         """)
-    _write(tmp_path, "skills/another/SKILL.md", """\
+    _write(tmp_path, "another/SKILL.md", """\
         ---
         name: another
         description: 另一个
@@ -118,11 +140,34 @@ def test_user_skills_scans_workspace(tmp_path):
         步骤 B
         """)
     # broken files must be skipped, never fatal
-    _write(tmp_path, "skills/broken/SKILL.md", "no frontmatter here\n")
-    (tmp_path / "skills" / "empty").mkdir(parents=True)
+    _write(tmp_path, "broken/SKILL.md", "no frontmatter here\n")
+    (tmp_path / "empty").mkdir(parents=True)
     skills_out = S.user_skills("u1", root=tmp_path)
     assert set(skills_out) == {"my-skill", "another"}
     assert skills_out["my-skill"].source == "custom"
+
+
+def test_user_skills_chinese_dir_name(tmp_path):
+    _write(tmp_path, "周报助手/SKILL.md", """\
+        ---
+        name: 周报助手
+        description: 自动写周报
+        ---
+        步骤 A
+        """)
+    skills_out = S.user_skills("u1", root=tmp_path)
+    assert set(skills_out) == {"周报助手"}
+    assert skills_out["周报助手"].source == "custom"
+
+
+def test_parse_chinese_name():
+    s = S.parse_skill_md("---\nname: 周报助手\ndescription: 自动写周报\n---\n步骤\n")
+    assert s is not None and s.name == "周报助手"
+    s2 = S.parse_skill_md("---\nname: 周报-helper-2\ndescription: x\n---\nbody\n")
+    assert s2 is not None and s2.name == "周报-helper-2"
+    # still rejected: leading hyphen, underscore
+    assert S.parse_skill_md("---\nname: -中文\ndescription: x\n---\nbody\n") is None
+    assert S.parse_skill_md("---\nname: 下_划线\ndescription: x\n---\nbody\n") is None
 
 
 def test_user_skills_ignores_missing_dir(tmp_path):
@@ -131,14 +176,15 @@ def test_user_skills_ignores_missing_dir(tmp_path):
 
 def test_list_skills_merges_builtin_first_and_dedups(tmp_path, monkeypatch):
     monkeypatch.setattr(S.files, "workspace_root", lambda uid: tmp_path)
-    _write(tmp_path, "skills/deep-research/SKILL.md", """\
+    monkeypatch.setattr(S.config, "MY_SKILLS_DIR", tmp_path / "myskills")
+    _write(tmp_path, "myskills/u1/deep-research/SKILL.md", """\
         ---
         name: deep-research
         description: 用户覆盖内置
         ---
         覆盖内容
         """)
-    _write(tmp_path, "skills/custom-only/SKILL.md", """\
+    _write(tmp_path, "myskills/u1/custom-only/SKILL.md", """\
         ---
         name: custom-only
         description: 仅自定义
@@ -157,7 +203,7 @@ def test_list_skills_merges_builtin_first_and_dedups(tmp_path, monkeypatch):
 
 
 def test_resolve_skill_prefers_builtin(tmp_path, monkeypatch):
-    _write(tmp_path, "skills/deep-research/SKILL.md", """\
+    _write(tmp_path, "myskills/u1/deep-research/SKILL.md", """\
         ---
         name: deep-research
         description: 覆盖
@@ -165,6 +211,7 @@ def test_resolve_skill_prefers_builtin(tmp_path, monkeypatch):
         覆盖内容
         """)
     monkeypatch.setattr(S.files, "workspace_root", lambda uid: tmp_path)
+    monkeypatch.setattr(S.config, "MY_SKILLS_DIR", tmp_path / "myskills")
     got = S.resolve_skill("u1", "deep-research")
     assert got is not None and got.source == "builtin"
     assert S.resolve_skill("u1", "nope") is None
@@ -181,7 +228,7 @@ def test_builtin_skills_shipped_set():
 # ── skill_prompt_section (system prompt injection) ─────────────────────────
 
 def test_section_injects_active_skill(tmp_path, monkeypatch):
-    _write(tmp_path, "skills/my-skill/SKILL.md", """\
+    _write(tmp_path, "myskills/u1/my-skill/SKILL.md", """\
         ---
         name: my-skill
         description: 我的技能
@@ -189,6 +236,7 @@ def test_section_injects_active_skill(tmp_path, monkeypatch):
         步骤 A
         """)
     monkeypatch.setattr(S.files, "workspace_root", lambda uid: tmp_path)
+    monkeypatch.setattr(S.config, "MY_SKILLS_DIR", tmp_path / "myskills")
     note = S.skill_prompt_section("u1", "/my-skill 帮我做X")
     assert "激活的技能" in note
     assert "/my-skill" in note
@@ -198,6 +246,7 @@ def test_section_injects_active_skill(tmp_path, monkeypatch):
 
 def test_section_known_builtin_without_args(tmp_path, monkeypatch):
     monkeypatch.setattr(S.files, "workspace_root", lambda uid: tmp_path)
+    monkeypatch.setattr(S.config, "MY_SKILLS_DIR", tmp_path / "myskills")
     note = S.skill_prompt_section("u1", "/brainstorm")
     assert "激活的技能" in note
     assert "用户参数：无" in note
@@ -206,6 +255,7 @@ def test_section_known_builtin_without_args(tmp_path, monkeypatch):
 
 def test_section_unknown_command_lists_available(tmp_path, monkeypatch):
     monkeypatch.setattr(S.files, "workspace_root", lambda uid: tmp_path)
+    monkeypatch.setattr(S.config, "MY_SKILLS_DIR", tmp_path / "myskills")
     note = S.skill_prompt_section("u1", "/no-such-skill 随便")
     assert "未识别" in note
     assert "/no-such-skill" in note
@@ -214,3 +264,398 @@ def test_section_unknown_command_lists_available(tmp_path, monkeypatch):
 
 def test_section_empty_for_plain_message():
     assert S.skill_prompt_section("u1", "你好，帮我看看文件") == ""
+
+
+# ── shared skills (publish / install / uninstall / restore) ───────────────
+
+def _skill_md(name, desc="描述", body="步骤"):
+    return f"---\nname: {name}\ndescription: {desc}\n---\n{body}\n"
+
+
+@pytest.fixture
+def shared_env(tmp_path, monkeypatch):
+    """Isolated shared library + hidden install/my-skills dirs + one workspace per test user."""
+    shared = tmp_path / "shared"
+    installed = tmp_path / "installed"
+    myskills = tmp_path / "myskills"
+    workspaces = {uid: tmp_path / f"ws-{uid}" for uid in ("u1", "u2", "u3")}
+    ms = {uid: myskills / uid for uid in ("u1", "u2", "u3")}
+    monkeypatch.setattr(S.config, "SHARED_SKILLS_DIR", shared)
+    monkeypatch.setattr(S.config, "INSTALLED_SKILLS_DIR", installed)
+    monkeypatch.setattr(S.config, "MY_SKILLS_DIR", myskills)
+    monkeypatch.setattr(S.files, "workspace_root", lambda uid, _ws=workspaces: _ws[uid])
+    return shared, workspaces, installed, ms
+
+
+def _seed(my_root, name, body="步骤", helper=None):
+    """Write <my_root>/<name>/SKILL.md (plus an optional helper file) into a my-skills root."""
+    d = my_root / name
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "SKILL.md").write_text(_skill_md(name, body=body), encoding="utf-8")
+    if helper:
+        (d / helper[0]).parent.mkdir(parents=True, exist_ok=True)
+        (d / helper[0]).write_text(helper[1], encoding="utf-8")
+    return d
+
+
+def test_shared_skills_scans_with_meta(shared_env):
+    shared, _, _, _ = shared_env
+    d = shared / "team-skill"
+    d.mkdir(parents=True)
+    (d / "SKILL.md").write_text(_skill_md("team-skill", "团队技能", "团队步骤"), encoding="utf-8")
+    (d / S.SHARED_META_FILE).write_text(
+        json.dumps({"owner_uid": "u1", "owner_name": "张三", "published_at": "2026-12-02T00:00:00+00:00"}),
+        encoding="utf-8",
+    )
+    # broken entries are skipped, never fatal
+    (shared / "broken").mkdir()
+    (shared / "broken" / "SKILL.md").write_text("no frontmatter\n", encoding="utf-8")
+
+    out = S.shared_skills()
+    assert set(out) == {"team-skill"}
+    s = out["team-skill"]
+    assert s.source == "shared"
+    assert s.publisher == "张三"
+    assert s.owner_uid == "u1"
+    assert s.published_at == "2026-12-02T00:00:00+00:00"
+
+
+def test_publish_copies_helper_files_and_meta(shared_env):
+    shared, ws, _, ms = shared_env
+    _seed(ms["u1"], "my-skill", helper=("refs/note.md", "辅助说明"))
+    S.publish_skill("u1", "my-skill", "张三")
+
+    dst = shared / "my-skill"
+    assert (dst / "SKILL.md").is_file()
+    assert (dst / "refs" / "note.md").is_file()
+    assert (dst / S.SHARED_META_FILE).is_file()
+    meta = json.loads((dst / S.SHARED_META_FILE).read_text(encoding="utf-8"))
+    assert meta["owner_uid"] == "u1"
+    assert meta["owner_name"] == "张三"
+    assert "published_at" in meta
+    assert S.shared_skills()["my-skill"].publisher == "张三"
+
+
+def test_publish_requires_valid_skill_md(shared_env):
+    _, ws, _, ms = shared_env
+    _seed(ms["u1"], "bad-name", body="")  # empty body -> unparseable
+    with pytest.raises(ValueError):
+        S.publish_skill("u1", "bad-name", "张三")
+
+    with pytest.raises(FileNotFoundError):
+        S.publish_skill("u1", "missing", "张三")
+
+
+def test_publish_rejects_builtin_name(shared_env):
+    _, ws, _, ms = shared_env
+    _seed(ms["u1"], "deep-research")
+    with pytest.raises(ValueError):
+        S.publish_skill("u1", "deep-research", "张三")
+
+
+def test_publish_rejects_frontmatter_name_mismatch(shared_env):
+    _, ws, _, ms = shared_env
+    d = ms["u1"] / "alpha"
+    d.mkdir(parents=True)
+    (d / "SKILL.md").write_text(_skill_md("beta"), encoding="utf-8")
+    with pytest.raises(ValueError):
+        S.publish_skill("u1", "alpha", "张三")
+
+
+def test_publish_rejects_foreign_ownership_allows_owner_update(shared_env):
+    _, ws, _, ms = shared_env
+    _seed(ms["u1"], "team-skill", body="v1")
+    S.publish_skill("u1", "team-skill", "张三")
+
+    # another user cannot take over the name
+    _seed(ms["u2"], "team-skill", body="v2")
+    with pytest.raises(ValueError):
+        S.publish_skill("u2", "team-skill", "李四")
+
+    # the owner re-publishes (update)
+    (ms["u1"] / "team-skill" / "SKILL.md").write_text(
+        _skill_md("team-skill", body="v2"), encoding="utf-8"
+    )
+    S.publish_skill("u1", "team-skill", "张三")
+    assert "v2" in S.shared_skills()["team-skill"].body
+
+
+def test_unpublish_owner_only(shared_env):
+    shared, ws, _, ms = shared_env
+    _seed(ms["u1"], "team-skill")
+    S.publish_skill("u1", "team-skill", "张三")
+
+    with pytest.raises(PermissionError):
+        S.unpublish_skill("u2", "team-skill")
+    assert (shared / "team-skill").is_dir()
+
+    S.unpublish_skill("u1", "team-skill")
+    assert not (shared / "team-skill").exists()
+    with pytest.raises(FileNotFoundError):
+        S.unpublish_skill("u1", "team-skill")
+
+
+def test_install_goes_to_hidden_dir_not_workspace(shared_env):
+    _, ws, installed, ms = shared_env
+    _seed(ms["u1"], "team-skill")
+    S.publish_skill("u1", "team-skill", "张三")
+
+    S.install_skill("u2", "team-skill")
+    # lives under the hidden per-user install dir — NOT in the workspace
+    assert (installed / "u2" / "team-skill" / "SKILL.md").is_file()
+    assert not (ws["u2"] / "skills" / "team-skill").exists()
+    assert not (installed / "u2" / "team-skill" / S.SHARED_META_FILE).exists()
+
+    # invocable for the installer; the installed entry hides the shared one
+    assert S.resolve_skill("u2", "team-skill").source == "installed"
+    names = [s.name for s in S.list_skills("u2")]
+    assert names.count("team-skill") == 1
+    me = next(s for s in S.list_skills("u2") if s.name == "team-skill")
+    assert me.source == "installed"
+
+    with pytest.raises(FileNotFoundError):
+        S.install_skill("u2", "missing")
+
+
+def test_shared_not_invocable_without_install(shared_env):
+    _, ws, _, ms = shared_env
+    _seed(ms["u1"], "team-skill")
+    S.publish_skill("u1", "team-skill", "张三")
+
+    # u3 never installed it: the marketplace lists it, but it cannot resolve
+    assert S.resolve_skill("u3", "team-skill") is None
+    assert all(s.name != "team-skill" for s in S.available_skills("u3"))
+    assert any(s.name == "team-skill" and s.source == "shared" for s in S.list_skills("u3"))
+
+    # after installing, it becomes invocable and leaves the shared tier
+    S.install_skill("u3", "team-skill")
+    assert S.resolve_skill("u3", "team-skill").source == "installed"
+    assert any(s.name == "team-skill" and s.source == "installed" for s in S.available_skills("u3"))
+
+
+def test_uninstall_removes_availability(shared_env):
+    _, ws, installed, ms = shared_env
+    _seed(ms["u1"], "team-skill")
+    S.publish_skill("u1", "team-skill", "张三")
+    S.install_skill("u2", "team-skill")
+
+    S.uninstall_skill("u2", "team-skill")
+    assert not (installed / "u2" / "team-skill").exists()
+    # the shared library is NOT a fallback — gone until re-installed
+    assert S.resolve_skill("u2", "team-skill") is None
+    with pytest.raises(FileNotFoundError):
+        S.uninstall_skill("u2", "team-skill")
+
+
+def test_restore_owner_only_into_workspace(shared_env):
+    _, ws, _, ms = shared_env
+    _seed(ms["u1"], "team-skill", body="v1")
+    S.publish_skill("u1", "team-skill", "张三")
+
+    # a non-publisher cannot restore
+    with pytest.raises(PermissionError):
+        S.restore_skill("u2", "team-skill")
+
+    # the publisher (local copy lost) restores the published version to edit
+    shutil.rmtree(ms["u1"] / "team-skill")
+    S.restore_skill("u1", "team-skill")
+    assert (ms["u1"] / "team-skill" / "SKILL.md").is_file()
+    restored = S.resolve_skill("u1", "team-skill")
+    assert restored.source == "custom"
+    assert "v1" in restored.body
+
+
+def test_resolve_preserves_case_with_ci_fallback(shared_env):
+    _, ws, _, ms = shared_env
+    _seed(ms["u1"], "My-Skill")
+    # exact case resolves
+    assert S.resolve_skill("u1", "My-Skill").source == "custom"
+    # different case resolves via the case-insensitive fallback
+    assert S.resolve_skill("u1", "my-skill").source == "custom"
+    # other users have no such skill at all
+    assert S.resolve_skill("u2", "My-Skill") is None
+    # two different cases are two different skills
+    _seed(ms["u1"], "my-skill", body="另一个")
+    assert S.resolve_skill("u1", "my-skill").description is not None
+    assert S.resolve_skill("u1", "My-Skill").name == "My-Skill"
+    assert S.resolve_skill("u1", "my-skill").name == "my-skill"
+
+
+def test_delete_workspace_copy(shared_env):
+    _, ws, _, ms = shared_env
+    _seed(ms["u1"], "team-skill", body="v1")
+    S.publish_skill("u1", "team-skill", "张三")
+
+    # deleting the local copy leaves the PUBLISHED version in the library
+    S.delete_skill("u1", "team-skill")
+    assert not (ms["u1"] / "team-skill").exists()
+    assert "team-skill" in S.shared_skills()
+    # no local copy + shared is not directly invocable
+    assert S.resolve_skill("u1", "team-skill") is None
+
+    with pytest.raises(FileNotFoundError):
+        S.delete_skill("u1", "team-skill")
+    # u2 has no workspace copy either
+    with pytest.raises(FileNotFoundError):
+        S.delete_skill("u2", "team-skill")
+
+
+def test_update_installed_when_owner_republished(shared_env):
+    _, ws, installed, ms = shared_env
+    _seed(ms["u1"], "team-skill", body="v1")
+    S.publish_skill("u1", "team-skill", "张三")
+    S.install_skill("u2", "team-skill")
+
+    # published version unchanged → nothing to update
+    assert not S.has_skill_update("u2", "team-skill")
+
+    # owner edits the local copy and re-publishes → the install is stale
+    d = ms["u1"] / "team-skill"
+    (d / "SKILL.md").write_text(_skill_md("team-skill", body="v2"), encoding="utf-8")
+    S.publish_skill("u1", "team-skill", "张三")
+    assert S.has_skill_update("u2", "team-skill")
+
+    # one-click update replaces the snapshot in place
+    S.update_skill("u2", "team-skill")
+    body = (installed / "u2" / "team-skill" / "SKILL.md").read_text(encoding="utf-8")
+    assert "v2" in body
+    assert not S.has_skill_update("u2", "team-skill")
+
+    # updating a not-installed skill raises
+    with pytest.raises(FileNotFoundError):
+        S.update_skill("u3", "team-skill")
+
+
+def test_list_skills_order_builtin_custom_installed_shared(shared_env):
+    _, ws, _, ms = shared_env
+    _seed(ms["u1"], "team-skill")
+    S.publish_skill("u1", "team-skill", "张三")
+    _seed(ms["u1"], "aaa-mine")
+    S.install_skill("u2", "team-skill")
+
+    builtins = sorted(S.builtin_skills())
+
+    # u3 (installed nothing): builtins, then the shared marketplace entry
+    names3 = [s.name for s in S.list_skills("u3")]
+    assert names3[: len(builtins)] == builtins
+    assert names3[len(builtins)] == "team-skill"
+
+    # u2: builtins, then their installed copy (shared entry hidden)
+    names2 = [s.name for s in S.list_skills("u2")]
+    assert names2[: len(builtins)] == builtins
+    assert names2[len(builtins)] == "team-skill"
+    assert names2.count("team-skill") == 1
+
+    # u1 (publisher, local copy kept): builtins, then customs; shared hidden
+    names1 = [s.name for s in S.list_skills("u1")]
+    assert names1[: len(builtins)] == builtins
+    assert "team-skill" in names1[len(builtins):]
+    assert names1.count("team-skill") == 1
+
+
+def test_publish_rejects_oversized_dir(shared_env, monkeypatch):
+    _, ws, _, ms = shared_env
+    _seed(ms["u1"], "big-skill", helper=("refs/blob.md", "x" * 300))
+    monkeypatch.setattr(S, "MAX_SHARED_SKILL_BYTES", 100)
+    with pytest.raises(ValueError):
+        S.publish_skill("u1", "big-skill", "张三")
+
+
+# ── my-skills store: legacy migration + CRUD ───────────────────────────────
+
+def test_migration_moves_workspace_skills(tmp_path, monkeypatch):
+    """Legacy <workspace>/skills/<name>/ dirs move into the hidden store."""
+    ws = tmp_path / "ws"
+    myskills = tmp_path / "myskills"
+    monkeypatch.setattr(S.config, "MY_SKILLS_DIR", myskills)
+    monkeypatch.setattr(S.files, "workspace_root", lambda uid: ws)
+    _write(ws, "skills/legacy-skill/SKILL.md", _skill_md("legacy-skill", body="旧版"))
+    (ws / "skills" / "not-a-skill").mkdir(parents=True)  # no SKILL.md → untouched
+
+    out = S.user_skills("u1")
+    assert set(out) == {"legacy-skill"}
+    assert (myskills / "u1" / "legacy-skill" / "SKILL.md").is_file()
+    assert not (ws / "skills" / "legacy-skill").exists()
+    # non-skill dirs stay, so the skills dir is kept (not empty)
+    assert (ws / "skills" / "not-a-skill").is_dir()
+
+
+def test_migration_hidden_copy_wins(tmp_path, monkeypatch):
+    ws = tmp_path / "ws"
+    myskills = tmp_path / "myskills"
+    monkeypatch.setattr(S.config, "MY_SKILLS_DIR", myskills)
+    monkeypatch.setattr(S.files, "workspace_root", lambda uid: ws)
+    _write(ws, "skills/legacy-skill/SKILL.md", _skill_md("legacy-skill", body="工作区副本"))
+    _write(myskills, "u1/legacy-skill/SKILL.md", _skill_md("legacy-skill", body="隐藏副本"))
+
+    S.user_skills("u1")
+    assert "隐藏副本" in S.user_skills("u1")["legacy-skill"].body
+    # the now-empty workspace skills dir is removed
+    assert not (ws / "skills").exists()
+
+
+def test_save_my_skill_create_and_overwrite(shared_env):
+    _, _, _, ms = shared_env
+    s = S.save_my_skill("u1", "周报助手", "自动写周报", "步骤一")
+    assert s.name == "周报助手"
+    assert (ms["u1"] / "周报助手" / "SKILL.md").is_file()
+
+    # overwrite keeps helper files
+    (ms["u1"] / "周报助手" / "refs").mkdir()
+    (ms["u1"] / "周报助手" / "refs" / "x.md").write_text("x", encoding="utf-8")
+    S.save_my_skill("u1", "周报助手", "自动写周报", "步骤二", category="writing")
+    content = (ms["u1"] / "周报助手" / "SKILL.md").read_text(encoding="utf-8")
+    assert "步骤二" in content and "category: writing" in content
+    assert (ms["u1"] / "周报助手" / "refs" / "x.md").is_file()
+
+    # invalid name / empty body rejected
+    with pytest.raises(ValueError):
+        S.save_my_skill("u1", "bad name", "d", "b")
+    with pytest.raises(ValueError):
+        S.save_my_skill("u1", "周报助手", "d", "   ")
+
+    c = S.get_my_skill_content("u1", "周报助手")
+    assert c["body"] == "步骤二" and c["category"] == "writing"
+    with pytest.raises(FileNotFoundError):
+        S.get_my_skill_content("u1", "nope")
+
+
+def test_edit_my_skill_rename(shared_env):
+    _, _, _, ms = shared_env
+    _seed(ms["u1"], "old-name")
+    (ms["u1"] / "old-name" / "refs").mkdir()
+    (ms["u1"] / "old-name" / "refs" / "x.md").write_text("x", encoding="utf-8")
+
+    s = S.edit_my_skill("u1", "old-name", "New-Name", "描述", None, "正文")
+    assert s.name == "New-Name"
+    assert (ms["u1"] / "New-Name" / "refs" / "x.md").is_file()
+    assert not (ms["u1"] / "old-name").exists()
+
+    # renaming onto an existing name is rejected
+    _seed(ms["u1"], "taken")
+    with pytest.raises(ValueError):
+        S.edit_my_skill("u1", "New-Name", "taken", "d", None, "b")
+    with pytest.raises(FileNotFoundError):
+        S.edit_my_skill("u2", "New-Name", None, "d", None, "b")
+
+
+def test_upload_my_skill(shared_env):
+    _, _, _, ms = shared_env
+    s = S.upload_my_skill(
+        "u1",
+        "up-skill",
+        [("SKILL.md", _skill_md("up-skill").encode("utf-8")), ("refs/a.md", b"helper")],
+    )
+    assert s.name == "up-skill"
+    assert (ms["u1"] / "up-skill" / "refs" / "a.md").is_file()
+
+    # missing SKILL.md / name mismatch / path escape are rejected,
+    # and failed uploads leave nothing behind
+    with pytest.raises(ValueError):
+        S.upload_my_skill("u1", "up2", [("refs/a.md", b"x")])
+    with pytest.raises(ValueError):
+        S.upload_my_skill("u1", "up3", [("SKILL.md", _skill_md("other").encode("utf-8"))])
+    with pytest.raises(ValueError):
+        S.upload_my_skill("u1", "up4", [("../evil.md", b"x")])
+    for n in ("up2", "up3", "up4"):
+        assert not (ms["u1"] / n).exists()

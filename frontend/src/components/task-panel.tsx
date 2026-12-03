@@ -36,7 +36,7 @@ const TaskRow = memo(function TaskRow({last, todo}: {last: boolean; todo: TodoIt
       <span
         className={
           status === "done"
-            ? "text-foreground text-sm"
+            ? "text-muted line-through text-sm"
             : status === "in_progress"
               ? "text-foreground text-sm font-medium"
               : "text-muted text-sm"

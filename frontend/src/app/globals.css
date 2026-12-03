@@ -59,6 +59,21 @@ body {
   border-radius: calc(var(--radius) * 3);
 }
 
+/*
+ * Composer chips: skill (`/name`) and workspace reference (`@path`) tokens
+ * used to share one accent color, so they read as the same thing. Skills stay
+ * accent-blue (they are the command); file references take the success green
+ * the workspace tree already uses for file icons.
+ */
+.prompt-input__token.composer-token--file {
+  background-color: var(--success-soft);
+  color: var(--success-soft-foreground);
+}
+.prompt-input__token.composer-token--file[data-selected] {
+  background-color: var(--success);
+  color: var(--success-foreground);
+}
+
 /* Workspace file preview in browser fullscreen (Esc exits natively). */
 .ws-preview-box:fullscreen {
   background: var(--background);

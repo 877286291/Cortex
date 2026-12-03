@@ -80,10 +80,17 @@ TOOLS = (
     "- skills: the user can invoke a skill by typing /<name> in the chat (the input box offers a "
     "menu on \"/\"). When a skill is active, its full instructions arrive in the system prompt under "
     "「激活的技能」— follow them for that turn. When the user asks to CREATE/save a skill (e.g. "
-    "\"把这套流程做成技能\"), write workspace file skills/<name>/SKILL.md: frontmatter delimited by "
-    "--- lines with `name:` (lowercase letters/digits/hyphens) and `description:` (one Chinese "
-    "sentence), then the instruction body (concrete steps + output format). The new skill becomes "
-    "invocable as /<name> immediately; tell the user how to call it."
+    "\"把这套流程做成技能\"), call the save_skill tool: `name` (Chinese / letters / digits / "
+    "hyphens, ≤64 chars, no spaces — use EXACTLY the name the user asks for; case is preserved, "
+    "Chinese is fine), `description` (one Chinese sentence), `body` (concrete steps + output "
+    "format, no frontmatter), optional `category`. To MODIFY an existing skill, call get_skill "
+    "first, then save_skill with the FULL updated content. Skills live in the user's private "
+    "skill store (NOT the workspace) and become invocable as /<name> immediately; tell the user "
+    "how to call it. Sharing is a USER action: the "
+    "Explore page (技能市场) has 发布/下架/安装 buttons — publishing puts the skill in the shared "
+    "marketplace, and OTHER users must 安装 it before they can invoke it (installed copies live in "
+    "a hidden dir, not the workspace). You can only create/edit workspace skill files — if the user "
+    "asks you to publish or install, point them to the buttons on the Explore page."
 )
 
 WORKFLOW = (
@@ -113,12 +120,17 @@ WORKFLOW = (
     "approaches) -> askUserQuestion with concrete options; if it comes back unanswered, pick a "
     "sensible default, say which one you assumed, and continue.\n"
     "14. Combined requests -> use tools in the order that makes sense; prefer subtasks for independent steps.\n"
-    "15. The user wants to save/create a skill -> write skills/<name>/SKILL.md (format in the "
-    "skills tool note above); confirm name and purpose first when unclear, then tell the user the "
-    "new /<name> command is ready."
+    "15. The user wants to save/create a skill -> use the save_skill tool (see the skills note "
+    "above); confirm name and purpose first when unclear, then tell the user the new /<name> "
+    "command is ready."
 )
 
 CONSTRAINTS = (
+    "- Your chain of thought belongs in the THINKING channel, never in the reply. Do not write "
+    "reasoning, step-planning, or self-instructions into visible text (no \"let me think through "
+    "the problem…\", \"首先我先梳理一下思路…\", \"继续你的推理与行动…\"). What you emit as text is "
+    "exactly what the user reads — only user-facing content: the answer, or one short progress "
+    "line right before a tool call. Everything longer stays in thinking.\n"
     "- Prefer the fewest tools that answer the question; don't call the same tool twice for the same fact.\n"
     "- subtasks is for INDEPENDENT branches only.\n"
     "- Cite command output, search results, and file contents rather than inventing them; if a tool "
@@ -157,7 +169,7 @@ def build_prompt() -> str:
                       f"do NOT re-ask): {joined}")
     skills_line = ""
     try:
-        all_skills = skills.list_skills(uid)
+        all_skills = skills.available_skills(uid)
     except Exception:  # noqa: BLE001 - a broken skills dir must not break the run
         all_skills = []
     if all_skills:

@@ -38,6 +38,8 @@ export interface UseCortexChatResult {
   replaying: boolean;
   isBusy: boolean;
   send: (text: string, files: File[]) => Promise<void>;
+  /** Re-run the last turn, replacing the trailing assistant reply. */
+  regenerate: () => Promise<void>;
   stop: () => void;
   /** Approve/reject a pending tool call (Approve/Reject card on a tool row). */
   decideApproval: (toolCallId: string, approved: boolean) => void;
@@ -134,6 +136,71 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
     };
   }, [threadId, update]);
 
+  // ── Stream one run into the working buffer (shared by send/regenerate) ───
+  const startRun = useCallback(
+    (history: AguiMessage[], opts: {regenerate?: boolean} = {}) => {
+      const controller = new AbortController();
+      runAbortRef.current = controller;
+      let started = false;
+
+      // If the user navigated to another thread, this stream is stale:
+      // it must not write into the new thread's buffer or meta.
+      const isStale = () => threadRef.current !== threadId;
+
+      return agui.run(
+        {
+          threadId,
+          runId: newId("run"),
+          messages: history,
+          autoApprove: getAutoApprove(),
+          regenerate: opts.regenerate,
+        },
+        (ev) => {
+          // A stale stream (user navigated away) must not write into the
+          // new thread's buffer — TODO_UPDATE included, since the card is
+          // per-thread now.
+          if (isStale()) return;
+          if (!started) {
+            started = true;
+            setStatus("streaming");
+          }
+          update(applyAguiEvent(messagesRef.current, ev));
+        },
+        controller.signal,
+      ).then(
+        () => {
+          if (!isStale()) finalizeRun("ready");
+        },
+        (err: unknown) => {
+          if (isStale()) return;
+          if (isAbortError(err)) {
+            // User pressed stop: keep what we have, mark it complete.
+            finalizeRun("ready");
+            return;
+          }
+          const message = err instanceof Error ? err.message : "运行失败，请重试。";
+          // Keep the composer usable (ready) — the banner shows the failure.
+          setError(message);
+          setStatus("ready");
+          // Surface the error on the streaming bubble.
+          update((() => {
+            const all = messagesRef.current;
+            const idx = all.length - 1;
+            if (idx >= 0 && all[idx].role === "assistant" && all[idx].status === "streaming") {
+              const next = all.slice();
+              next[idx] = {...next[idx], status: "error", error: message, text: next[idx].text || `（运行出错：${message}）`};
+              return next;
+            }
+            return finalizeAll(all);
+          })());
+        },
+      ).finally(() => {
+        if (runAbortRef.current === controller) runAbortRef.current = null;
+      });
+    },
+    [threadId, update, finalizeRun],
+  );
+
   // ── Send a user turn ──────────────────────────────────────────────────────
   const send = useCallback(
     async (text: string, files: File[]) => {
@@ -146,8 +213,7 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
         text: trimmed,
         attachments: files.map((f) => ({name: f.name, mimeType: f.type || undefined})),
         tools: [],
-        reasoning: "",
-        narration: [],
+        reasoningPhases: [],
         status: "complete",
       };
 
@@ -180,67 +246,52 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
         role: "assistant",
         text: "",
         tools: [],
-        reasoning: "",
-        narration: [],
+        reasoningPhases: [],
         status: "streaming",
       };
       update([...messagesRef.current, userMsg, thinking]);
       setStatus("submitted");
       setError(null);
-
-      const controller = new AbortController();
-      runAbortRef.current = controller;
-      let started = false;
-
-      // If the user navigated to another thread, this stream is stale:
-      // it must not write into the new thread's buffer or meta.
-      const isStale = () => threadRef.current !== threadId;
-
-      try {
-        await agui.run(
-          {threadId, runId: newId("run"), messages: history, autoApprove: getAutoApprove()},
-          (ev) => {
-            // A stale stream (user navigated away) must not write into the
-            // new thread's buffer — TODO_UPDATE included, since the card is
-            // per-thread now.
-            if (isStale()) return;
-            if (!started) {
-              started = true;
-              setStatus("streaming");
-            }
-            update(applyAguiEvent(messagesRef.current, ev));
-          },
-          controller.signal,
-        );
-        if (!isStale()) finalizeRun("ready");
-      } catch (err: unknown) {
-        if (isStale()) return;
-        if (isAbortError(err)) {
-          // User pressed stop: keep what we have, mark it complete.
-          finalizeRun("ready");
-          return;
-        }
-        const message = err instanceof Error ? err.message : "运行失败，请重试。";
-        // Keep the composer usable (ready) — the banner shows the failure.
-        setError(message);
-        setStatus("ready");
-        // Surface the error on the streaming bubble.
-        update((() => {
-          const all = messagesRef.current;
-          const idx = all.length - 1;
-          if (idx >= 0 && all[idx].role === "assistant" && all[idx].status === "streaming") {
-            const next = all.slice();
-            next[idx] = {...next[idx], status: "error", error: message, text: next[idx].text || `（运行出错：${message}）`};
-            return next;
-          }
-          return finalizeAll(all);
-        })());
-      } finally {
-        if (runAbortRef.current === controller) runAbortRef.current = null;
-      }
+      void startRun(history);
     },
-    [status, threadId, update, finalizeRun],
+    [status, threadId, update, finalizeRun, startRun],
   );
+
+  // Regenerate: re-run the thread's last turn, replacing the trailing
+  // assistant reply in place. The history sent ends at the user's message
+  // (the reply being replaced is left out, so the model answers it fresh);
+  // `regenerate: true` tells the backend to drop that reply's frames from the
+  // replay history instead of appending a duplicate user turn.
+  const regenerate = useCallback(async () => {
+    if (status !== "ready") return;
+    const all = messagesRef.current;
+    let asstIdx = -1;
+    for (let i = all.length - 1; i >= 0; i--) {
+      if (all[i].role === "assistant") {
+        asstIdx = i;
+        break;
+      }
+    }
+    if (asstIdx === -1) return;
+    const base = all.slice(0, asstIdx);
+    const history = toAguiHistory(base);
+    // The turn's user message must be the history's tail (a run with no
+    // user prompt has nothing to regenerate).
+    const tail = history[history.length - 1];
+    if (!tail || tail.role !== "user") return;
+    const thinking: LiveMessage = {
+      id: newId("assistant"),
+      role: "assistant",
+      text: "",
+      tools: [],
+      reasoningPhases: [],
+      status: "streaming",
+    };
+    update([...base, thinking]);
+    setStatus("submitted");
+    setError(null);
+    await startRun(history, {regenerate: true});
+  }, [status, update, startRun]);
 
   useEffect(() => {
     sendRef.current = send;
@@ -300,5 +351,5 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
 
   const isBusy = status === "submitted" || status === "streaming";
 
-  return {messages, status, error, replaying, isBusy, send, stop, decideApproval, decideQuestion};
+  return {messages, status, error, replaying, isBusy, send, regenerate, stop, decideApproval, decideQuestion};
 }

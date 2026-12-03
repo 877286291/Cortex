@@ -1,13 +1,14 @@
 "use client";
 
 import {ChatConversation, ChatLoader} from "@heroui-pro/react";
-import {useMemo} from "react";
+import {useMemo, useRef, useState} from "react";
 
 import {ChatComposer} from "../components/chat-composer";
 import {ActionCard} from "../components/action-card";
 import {QuestionCard} from "../components/question-card";
 import {TaskPanel} from "../components/task-panel";
 import {ThreadMessage} from "../components/thread-message";
+import type {ChatMessage} from "../data/chat";
 import {useCortexChat} from "../hooks/use-cortex-chat";
 import {latestTodosInfo, toUiMessages, type ToolCallState} from "../lib/agui-chat";
 import {chatStrings} from "../i18n/strings";
@@ -16,10 +17,51 @@ export interface ChatPageProps {
   threadId: string;
 }
 
+// Mirrors ThreadMessage's early returns: does this row actually paint pixels?
+// (Kept in sync with thread-message.tsx — a "hidden" row must not count as the
+// previous visible sibling, or a tight row would be pulled up across a hole.)
+function rendersVisible(message: ChatMessage): boolean {
+  if (message.status === "streaming" && !message.live && !message.text?.trim() && !message.reasoning) {
+    return false;
+  }
+  if (
+    message.role === "assistant" && message.status === "complete" &&
+    !message.text?.trim() && !message.markdown?.trim() &&
+    !message.reasoning && !message.listItems?.length && !message.image &&
+    !message.sourceGroup && !message.sources?.length
+  ) {
+    return false;
+  }
+  return true;
+}
+
+// One reply renders as several adjacent assistant rows (thinking card → merged
+// "意图说明" card → answer). The list container's gap-8 is turn spacing, which
+// would stack 48px between same-reply cards; the template keeps them 8px apart
+// inside one Body. Mark rows whose previous VISIBLE sibling is also an
+// assistant row so ThreadMessage can pull them up (tight). Turn spacing after
+// a user bubble is untouched.
+function isAssistantContinuation(msgs: readonly ChatMessage[], index: number): boolean {
+  for (let i = index - 1; i >= 0; i--) {
+    if (!rendersVisible(msgs[i])) continue;
+    return msgs[i].role === "assistant";
+  }
+  return false;
+}
+
 export function ChatPage({threadId}: ChatPageProps) {
-  const {messages, status, error, replaying, send, stop, decideApproval, decideQuestion} =
+  const {messages, status, error, replaying, send, regenerate, stop, decideApproval, decideQuestion} =
     useCortexChat(threadId);
   const uiMessages = toUiMessages(messages);
+  // Regenerate lives only on the thread's LAST assistant reply — re-running
+  // an earlier one would fork the conversation. The id is stable, so the
+  // button keeps its identity across re-renders while that reply is newest.
+  const lastAssistantId = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role === "assistant") return messages[i].id;
+    }
+    return null;
+  }, [messages]);
   // The thread's current task list (newest run's TODO_UPDATE), docked above
   // the composer — no longer rendered inside the conversation.
   const taskInfo = latestTodosInfo(messages);
@@ -35,6 +77,16 @@ export function ChatPage({threadId}: ChatPageProps) {
     }
     return out;
   }, [messages]);
+
+  // "编辑" on a user bubble: re-fill the composer with that message's text so
+  // the user can tweak it and resend (lands as a fresh turn). `seq` is bumped
+  // per click so the SAME text re-applies after the field was cleared.
+  const [editPrefill, setEditPrefill] = useState<{seq: number; text: string} | null>(null);
+  const editSeqRef = useRef(0);
+  const handleEdit = (text: string) => {
+    editSeqRef.current += 1;
+    setEditPrefill({seq: editSeqRef.current, text});
+  };
 
   return (
     <div className="flex h-[calc(100svh-var(--chat-navbar-height,64px))] flex-col overflow-hidden">
@@ -63,8 +115,22 @@ export function ChatPage({threadId}: ChatPageProps) {
               </div>
             ) : null}
 
-            {uiMessages.map((message) => (
-              <ThreadMessage key={message.id} message={message} />
+            {uiMessages.map((message, index) => (
+              <ThreadMessage
+                key={message.id}
+                message={message}
+                tight={isAssistantContinuation(uiMessages, index)}
+                onRegenerate={
+                  message.id === lastAssistantId && status === "ready"
+                    ? () => void regenerate()
+                    : undefined
+                }
+                onEdit={
+                  message.role === "user" && status === "ready"
+                    ? () => handleEdit(message.text ?? "")
+                    : undefined
+                }
+              />
             ))}
           </div>
           <ChatConversation.ScrollAnchor />
@@ -111,6 +177,8 @@ export function ChatPage({threadId}: ChatPageProps) {
           ) : null}
           <ChatComposer
             disabled={replaying}
+            prefill={editPrefill?.text ?? null}
+            prefillSeq={editPrefill?.seq ?? 0}
             status={status}
             onSubmit={(text, files) => void send(text, files)}
             onStop={stop}

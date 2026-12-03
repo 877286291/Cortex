@@ -49,7 +49,7 @@ import {
   useState,
   useSyncExternalStore,
   type ChangeEvent,
-  type KeyboardEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import type {Key} from "react";
 
@@ -120,6 +120,12 @@ function mapMoveError(message: string): string {
   if (/own subtree/i.test(message)) return "不能移动到自身的子目录";
   if (/not found/i.test(message)) return "文件或文件夹已不存在";
   if (/workspace root/i.test(message)) return "不能移动工作区根目录";
+  return message;
+}
+
+/** Translate the backend's English error strings for the delete endpoint. */
+function mapDeleteError(message: string): string {
+  if (/not found/i.test(message)) return "文件或文件夹已不存在";
   return message;
 }
 
@@ -412,10 +418,30 @@ export function useWorkspace() {
           timedOut: false,
           durationMs: 0,
           pending: true,
+          liveOut: "",
+          liveErr: "",
         },
       ]);
       try {
-        const res = await workspaceApi.exec(cmd);
+        const res = await workspaceApi.exec(cmd, (chunk) => {
+          setTermEntries((prev) =>
+            prev.map((en) =>
+              en.id !== id
+                ? en
+                : {
+                    ...en,
+                    liveOut:
+                      chunk.kind === "out" && en.liveOut.length < LIVE_OUT_CAP
+                        ? en.liveOut + chunk.text
+                        : en.liveOut,
+                    liveErr:
+                      chunk.kind === "err" && en.liveErr.length < LIVE_OUT_CAP
+                        ? en.liveErr + chunk.text
+                        : en.liveErr,
+                  },
+            ),
+          );
+        });
         setTermEntries((prev) =>
           prev.map((e) => (e.id === id ? {...e, ...res, pending: false} : e)),
         );
@@ -503,46 +529,59 @@ export function useWorkspace() {
     }
   }, [createDraft, load, setExpandedKeys]);
 
-  /** Pending delete confirmation (null = closed). */
-  const [pendingDelete, setPendingDelete] = useState<{path: string; isDir: boolean} | null>(null);
+  /** Pending delete confirmation (null = closed); a batch of one is a plain delete. */
+  const [pendingDelete, setPendingDelete] = useState<{path: string; isDir: boolean}[] | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
 
-  const requestDelete = useCallback((path: string, isDir: boolean) => {
+  const requestDelete = useCallback((items: {path: string; isDir: boolean}[]) => {
+    if (!items.length) return;
     setDeleteError(null);
-    setPendingDelete({path, isDir});
+    setPendingDelete(items);
   }, []);
 
   /**
-   * Confirm delete. Closes the dialog on success; keeps it open with an
-   * inline error on failure (so the danger button must not use slot="close").
+   * Confirm delete. Deletes each target in turn (the API is single-path).
+   * Closes the dialog when every target succeeds; when some fail, keeps it
+   * open with the failed subset so a retry redoes exactly those. The danger
+   * button must not use slot="close" (it would dismiss on failure).
    */
   const confirmDelete = useCallback(async () => {
-    const target = pendingDelete;
-    if (!target || deleteBusy) return;
+    const items = pendingDelete;
+    if (!items?.length || deleteBusy) return;
     setDeleteBusy(true);
     setDeleteError(null);
-    try {
-      await workspaceApi.deleteFile(target.path);
-      if (
-        previewPath != null &&
-        (previewPath === target.path || previewPath.startsWith(target.path + "/"))
-      ) {
-        closePreview();
+    const deleted: string[] = [];
+    const errors: string[] = [];
+    for (const {path} of items) {
+      try {
+        await workspaceApi.deleteFile(path);
+        deleted.push(path);
+      } catch (e) {
+        errors.push(mapDeleteError(e instanceof Error ? e.message : "删除失败"));
       }
-      // A selection on the deleted node (or inside it) is now dangling.
-      setSelectedKeys((prev) =>
-        prev.length > 0 && (prev[0] === target.path || prev[0].startsWith(target.path + "/"))
-          ? []
-          : prev,
-      );
+    }
+    setDeleteBusy(false);
+    if (!deleted.length) {
+      setDeleteError([...new Set(errors)].join("；"));
+      return;
+    }
+    if (
+      previewPath != null &&
+      deleted.some((p) => previewPath === p || previewPath.startsWith(p + "/"))
+    ) {
+      closePreview();
+    }
+    // Any selection on a deleted node (or inside it) is now dangling.
+    setSelectedKeys((prev) =>
+      prev.filter((k) => !deleted.some((p) => k === p || k.startsWith(p + "/"))),
+    );
+    await load(true);
+    if (errors.length) {
+      setPendingDelete(items.filter((it) => !deleted.includes(it.path)));
+      setDeleteError([...new Set(errors)].join("；"));
+    } else {
       setPendingDelete(null);
-      await load(true);
-    } catch (e) {
-      const message = e instanceof Error ? e.message : "删除失败";
-      setDeleteError(/not found/i.test(message) ? "文件或文件夹已不存在" : message);
-    } finally {
-      setDeleteBusy(false);
     }
   }, [pendingDelete, deleteBusy, load, previewPath, closePreview]);
 
@@ -653,6 +692,7 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
     setExpandedKeys,
     setSelectedKeys,
     uploadFilesTo,
+    requestDelete,
   } = ws;
 
   // Initial load + reload when the active chat (workspace) changes.
@@ -749,6 +789,26 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
     selectedDir == null || selectedDir === ""
       ? "家目录"
       : byId.get(selectedDir)?.name ?? selectedDir;
+
+  /** Selected keys that really exist in the tree (drops the synthetic home
+   * root and dangling keys) — the targets for batch delete. */
+  const deleteTargetKeys = useMemo(
+    () => ws.selectedKeys.filter((k) => k !== HOME_DIR_ID && byId.has(k)),
+    [ws.selectedKeys, byId],
+  );
+  /** Open the delete confirmation for the given tree keys. */
+  const requestDeleteFor = useCallback(
+    (keys: string[]) => {
+      requestDelete(keys.map((k) => ({path: k, isDir: byId.get(k)?.type === "dir"})));
+    },
+    [byId, requestDelete],
+  );
+  // Mirrors of the selection state for native listeners (kept out of their
+  // deps so the effect doesn't re-register on every selection change).
+  const selectedKeysRef = useRef<string[]>([]);
+  selectedKeysRef.current = ws.selectedKeys;
+  const deleteTargetKeysRef = useRef<string[]>([]);
+  deleteTargetKeysRef.current = deleteTargetKeys;
 
   // 全部展开/折叠: every real directory that owns children (the synthetic
   // home root is always expanded and stays out of this set).
@@ -880,18 +940,20 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
     [ws.tree],
   );
 
-  // Files open in the 预览 tab; folders just expand/collapse in place.
   // Selection is controlled (see FileTree selectedKeys) so it persists and
-  // can be driven by right-clicks as well.
+  // can be driven by right-clicks as well. Multiple mode: plain click
+  // replaces, Ctrl/Cmd+click toggles, Shift+click range-selects from the
+  // last clicked row (all handled by react-aria). Selecting NEVER opens the
+  // preview — a file opens in the 预览 tab on DOUBLE click (native
+  // dblclick listener below), like an OS file explorer.
   const handleSelectionChange = useCallback(
     (keys: Key | Set<Key>) => {
-      const key = keys instanceof Set ? keys.values().next().value : keys;
-      setSelectedKeys(key && key !== "none" ? [String(key)] : []);
-      if (!key || key === "none") return;
-      const node = byId.get(String(key));
-      if (node?.type === "file") openPreview(node.id, pathname ?? "/new");
+      const list = (keys instanceof Set ? [...keys] : [keys])
+        .map(String)
+        .filter((k) => k && k !== "none");
+      setSelectedKeys(list);
     },
-    [byId, openPreview, pathname, setSelectedKeys],
+    [setSelectedKeys],
   );
 
   // Clicking a directory row (anywhere except the chevron, which toggles on
@@ -909,6 +971,11 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
     const el = treeWrapRef.current;
     if (!el) return;
     const onClick = (e: MouseEvent) => {
+      // Ctrl/Cmd/Shift+click is building a multi-selection — react-aria's
+      // selection manager owns those (toggle / range). Collapsing the
+      // selection back to one row or toggling the folder here would fight
+      // it, so plain clicks only.
+      if (e.ctrlKey || e.metaKey || e.shiftKey) return;
       const target = e.target as HTMLElement;
       const chevron = target.closest(".file-tree__chevron");
       if (chevron) {
@@ -942,18 +1009,50 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
       e.preventDefault();
       const key =
         (e.target as Element).closest<HTMLElement>(".file-tree__item")?.dataset.key ?? null;
-      // Highlight the right-clicked row so the menu's target is obvious
-      // (blank area → no selection).
+      // Right-clicking a row that is part of an existing multi-selection
+      // keeps the whole group selected (the menu acts on the group), like
+      // OS file explorers; any other right-click narrows to that row (or
+      // clears the selection on blank space).
+      if (key && selectedKeysRef.current.length > 1 && selectedKeysRef.current.includes(key)) {
+        setMenu({key, x: e.clientX, y: e.clientY});
+        return;
+      }
       setSelectedKeys(key ? [key] : []);
       setMenu({key, x: e.clientX, y: e.clientY});
     };
+    // Double click on a file row opens it in the 预览 tab — single click
+    // only selects (see handleSelectionChange). Folders keep their
+    // single-click expand/collapse; dblclick on them is a no-op here.
+    // Modifier+dblclick is left to the selection toggles (no preview).
+    const onDblClick = (e: MouseEvent) => {
+      if (e.ctrlKey || e.metaKey || e.shiftKey) return;
+      const key = (e.target as Element).closest<HTMLElement>(".file-tree__item")?.dataset.key;
+      if (!key) return;
+      const node = byId.get(key);
+      if (node?.type !== "file") return;
+      openPreview(node.id, pathname ?? "/new");
+    };
+    // Delete key removes the current selection (standard file-manager
+    // affordance; the confirmation dialog still gates the actual delete).
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Delete") return;
+      if ((e.target as HTMLElement).closest("input, textarea, [contenteditable='true']")) return;
+      const keys = deleteTargetKeysRef.current;
+      if (!keys.length) return;
+      e.preventDefault();
+      requestDeleteFor(keys);
+    };
     el.addEventListener("click", onClick);
     el.addEventListener("contextmenu", onContextMenu);
+    el.addEventListener("dblclick", onDblClick);
+    el.addEventListener("keydown", onKeyDown);
     return () => {
       el.removeEventListener("click", onClick);
       el.removeEventListener("contextmenu", onContextMenu);
+      el.removeEventListener("dblclick", onDblClick);
+      el.removeEventListener("keydown", onKeyDown);
     };
-  }, [byId, setExpandedKeys, setSelectedKeys, toggleAllExpanded]);
+  }, [byId, setExpandedKeys, setSelectedKeys, toggleAllExpanded, requestDeleteFor, openPreview, pathname]);
 
   // Context-menu targets: the right-clicked node (or the home root for blank
   // space) and the folder that would receive a new file/folder.
@@ -1051,6 +1150,11 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
     [byId, closePreview, flashDndNotice, load, previewPath],
   );
 
+  // Counts for the delete confirmation (single item keeps the classic text).
+  const deleteItems = ws.pendingDelete;
+  const deleteDirCount = deleteItems ? deleteItems.filter((it) => it.isDir).length : 0;
+  const deleteFileCount = deleteItems ? deleteItems.length - deleteDirCount : 0;
+
   const {dragAndDropHooks} = useDragAndDrop({
     // The custom MIME marks this as a workspace-path drag so the chat composer
     // can accept it (drop = @-reference) without colliding with plain-text drags.
@@ -1073,6 +1177,22 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
         <FolderTree className="text-muted size-4" />
         <span className="text-foreground text-sm font-semibold">工作区</span>
         <span className="flex-1" />
+        {deleteTargetKeys.length > 1 ? (
+          <Tooltip delay={0}>
+            <Button
+              aria-label={`删除选中的 ${deleteTargetKeys.length} 项`}
+              isIconOnly
+              size="sm"
+              variant="ghost"
+              onPress={() => requestDeleteFor(deleteTargetKeys)}
+            >
+              <TrashBin className="text-danger size-4" />
+            </Button>
+            <Tooltip.Content placement="bottom">
+              <span className="text-xs">删除选中的 {deleteTargetKeys.length} 项</span>
+            </Tooltip.Content>
+          </Tooltip>
+        ) : null}
         <Tooltip delay={0}>
           <Button
             aria-label={`上传文件到「${uploadDestName}」`}
@@ -1211,7 +1331,7 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
               onSelectionChange={handleSelectionChange}
               selectedKeys={ws.selectedKeys}
               selectionBehavior="replace"
-              selectionMode="single"
+              selectionMode="multiple"
               size="sm"
             >
               {function renderItem(item: WsNode) {
@@ -1336,7 +1456,14 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
         }}
         onDelete={() => {
           setMenu(null);
-          if (menuNode) ws.requestDelete(menuNode.id, menuNode.type === "dir");
+          if (!menu?.key || menu.key === HOME_DIR_ID || !menuNode) return;
+          // A row right-clicked inside an active multi-selection deletes
+          // the whole group; otherwise just that row.
+          const keys =
+            deleteTargetKeys.length > 1 && deleteTargetKeys.includes(menu.key)
+              ? deleteTargetKeys
+              : [menu.key];
+          requestDeleteFor(keys);
         }}
       />
 
@@ -1354,15 +1481,35 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
                   <TrashBin className="size-5" />
                 </AlertDialog.Icon>
                 <AlertDialog.Heading>
-                  删除「{ws.pendingDelete.path.split("/").pop()}」？
+                  {ws.pendingDelete.length === 1
+                    ? `删除「${ws.pendingDelete[0].path.split("/").pop()}」？`
+                    : `删除 ${ws.pendingDelete.length} 个项目？`}
                 </AlertDialog.Heading>
               </AlertDialog.Header>
               <AlertDialog.Body>
                 <p>
-                  {ws.pendingDelete.isDir
-                    ? "该文件夹及其全部内容将被永久删除，此操作无法撤销。"
-                    : "该文件将被永久删除，此操作无法撤销。"}
+                  {ws.pendingDelete.length === 1
+                    ? ws.pendingDelete[0].isDir
+                      ? "该文件夹及其全部内容将被永久删除，此操作无法撤销。"
+                      : "该文件将被永久删除，此操作无法撤销。"
+                    : `将永久删除${
+                        deleteFileCount ? `${deleteFileCount} 个文件` : ""
+                      }${deleteFileCount && deleteDirCount ? "和 " : ""}${
+                        deleteDirCount ? `${deleteDirCount} 个文件夹` : ""
+                      }，此操作无法撤销。${deleteDirCount ? "文件夹内的全部内容将一并删除。" : ""}`}
                 </p>
+                {ws.pendingDelete.length > 1 ? (
+                  <ul className="text-muted mt-2 max-h-40 list-disc space-y-0.5 overflow-y-auto pl-4 text-xs">
+                    {ws.pendingDelete.slice(0, 8).map((it) => (
+                      <li key={it.path} className="truncate" title={it.path}>
+                        {it.path.split("/").pop()}
+                      </li>
+                    ))}
+                    {ws.pendingDelete.length > 8 ? (
+                      <li className="truncate">等 {ws.pendingDelete.length} 项…</li>
+                    ) : null}
+                  </ul>
+                ) : null}
                 {ws.deleteError ? (
                   <p className="text-danger mt-2 text-xs">{ws.deleteError}</p>
                 ) : null}
@@ -1624,7 +1771,15 @@ interface TermEntry {
   durationMs: number;
   error?: string;
   pending: boolean;
+  /** Live output streamed in while the command runs (replaced by the
+   * final truncated stdout/stderr when it finishes). */
+  liveOut: string;
+  liveErr: string;
 }
+
+/** Stop accumulating live output beyond this — the final result is
+ * truncated anyway, and a 1MB `cat` shouldn't bloat the DOM. */
+const LIVE_OUT_CAP = 8000;
 
 interface WorkspaceTerminalProps {
   entries: TermEntry[];
@@ -1677,7 +1832,17 @@ const TermEntryRow = memo(function TermEntryRow({entry}: {entry: TermEntry}) {
     <div className="mb-3 font-mono text-xs leading-5">
       <div className="text-accent whitespace-pre-wrap break-all">$ {entry.command}</div>
       {entry.pending ? (
-        <div className="text-muted">运行中…</div>
+        <>
+          {entry.liveOut ? (
+            <pre className="text-foreground mt-1 whitespace-pre-wrap break-all">{entry.liveOut}</pre>
+          ) : null}
+          {entry.liveErr ? (
+            <pre className="text-danger mt-1 whitespace-pre-wrap break-all">{entry.liveErr}</pre>
+          ) : null}
+          {!entry.liveOut && !entry.liveErr ? (
+            <div className="text-muted">运行中…</div>
+          ) : null}
+        </>
       ) : (
         <>
           {entry.stdout ? (
@@ -1707,6 +1872,7 @@ function WorkspaceTerminal({
   running,
 }: WorkspaceTerminalProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
 
   // Draft lives in the module store (see termDraftStore): keystrokes only
   // re-render this subtree, and the value survives tab switches + remounts.
@@ -1723,13 +1889,18 @@ function WorkspaceTerminal({
     if (el) el.scrollTop = el.scrollHeight;
   }, [entries]);
 
+  // Land ready to type when the panel opens / remounts.
+  useEffect(() => {
+    inputRef.current?.focus();
+  }, []);
+
   const submit = () => {
     if (running || !draft.trim()) return;
     onRun(draft);
     setDraft("");
   };
 
-  const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+  const handleKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
     if (e.key === "Enter") {
       e.preventDefault();
       submit();
@@ -1748,7 +1919,7 @@ function WorkspaceTerminal({
         {entries.length === 0 ? (
           <div className="text-muted space-y-1 px-2 py-4 text-xs leading-5">
             <p>命令在你的隔离工作区容器内执行（bash）。</p>
-            <p>每条命令独立运行，无持久会话，超时 20 秒。</p>
+            <p>持久 shell 会话，cd / 环境变量跨命令保留，超时 20 秒。</p>
             <p className="pt-1">
               试试：<code className="text-foreground font-mono">ls -la</code>
             </p>
@@ -1769,7 +1940,11 @@ function WorkspaceTerminal({
           <input
             aria-label="终端命令"
             className="text-foreground min-w-0 flex-1 bg-transparent font-mono text-xs outline-none placeholder:text-muted"
-            disabled={running}
+            ref={inputRef}
+            // Note: NOT disabled while running — disabling drops the browser
+            // focus and the user had to re-click for the next command.
+            // Double-submit is guarded in submit()/runCommand instead, so the
+            // user can type the next command while the current one runs.
             onKeyDown={handleKeyDown}
             placeholder="输入命令，如 ls -la"
             value={draft}
@@ -2298,7 +2473,7 @@ function PreviewPanel({nonce, path, result}: PreviewPanelProps) {
       {path == null ? (
         <div className="text-muted flex flex-1 flex-col items-center justify-center gap-1 px-4 text-center text-sm">
           <span>还没有选择文件</span>
-          <span className="text-xs">在「目录」标签中点击文件即可预览</span>
+          <span className="text-xs">在「目录」标签中双击文件即可预览</span>
         </div>
       ) : (
         <>

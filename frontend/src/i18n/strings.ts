@@ -1,6 +1,7 @@
 export const chatStrings = {
   actions: {
     copy: "复制",
+    edit: "编辑",
     menu: "更多操作",
     menuTooltip: "更多",
     regenerate: "重新生成",
@@ -49,6 +50,10 @@ export const chatStrings = {
     streaming: "思考中...",
     stepLabel: "思考",
     thoughtFor: (seconds: number) => `思考了 ${seconds} 秒`,
+  },
+  preamble: {
+    trigger: "意图说明",
+    step: (n: number) => `步骤 ${n}`,
   },
   source: {
     sources: (count: number) => `${count} 个来源`,

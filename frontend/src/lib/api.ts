@@ -47,12 +47,12 @@ export type AguiEvent =
       toolCallId: string;
       toolCallName: string;
       parentMessageId?: string;
-      /** Wall-clock start of the run's thinking block — used only when no
-       *  REASONING_START opened the timer earlier, so narration-only runs
-       *  keep their real "思考了 N 秒" across a page-refresh replay. */
-      metadata?: {reasoningStartedAt?: number};
+      /** Wall-clock stamps of the turn's thinking (kept for compatibility;
+       *  the client now renders each turn's preamble as a regular bubble,
+       *  so no timer/fold logic consumes these). */
+      metadata?: {reasoningStartedAt?: number; reasoningBlockId?: string | null};
     }
-  | {type: "TOOL_CALL_ARGS"; toolCallId: string; delta: string}
+    | {type: "TOOL_CALL_ARGS"; toolCallId: string; delta: string}
   | {type: "TOOL_CALL_END"; toolCallId: string}
   | {type: "TOOL_CALL_RESULT"; messageId: string; toolCallId: string; content: string; role?: "tool"}
   | {type: "TOOL_APPROVAL_REQUEST"; toolCallId: string; toolCallName: string; args?: unknown}
@@ -64,9 +64,8 @@ export type AguiEvent =
       runId?: string;
       outcome?: {type: string};
       /** Wall-clock end of the run's thinking activity — closes the
-       *  "思考了 N 秒" timer with the real time on replay (narration-only
-       *  runs have no REASONING_END carrying it). Ignored when the timer is
-       *  already closed. */
+       *  "思考了 N 秒" timer with the real time on replay. Ignored when the
+       *  timer is already closed. */
       metadata?: {mastra?: {finishReason?: string}; reasoningEndedAt?: number};
     }
   | {type: "RUN_ERROR"; message: string; metadata?: {reasoningEndedAt?: number}};
@@ -89,9 +88,25 @@ export interface RunInput {
   /** Composer "自动授权" toggle: when true the backend runs gated tools
    *  (exec) without the in-chat approval card for this run. */
   autoApprove?: boolean;
+  /**
+   * Re-run of an existing turn (Regenerate button): the backend replaces the
+   * previous reply in the replay history instead of recording a duplicate
+   * user turn.
+   */
+  regenerate?: boolean;
 }
 
 // ── Low-level envelope + SSE ───────────────────────────────────────────────
+
+/**
+ * Dead-transport watchdog. While a run is in progress the backend emits a
+ * `: keepalive` SSE comment every 10s (even across multi-minute approval
+ * waits), so any total silence past this window means the transport itself
+ * is dead — e.g. the proxy chain dropped the SSE connection after a run
+ * crash, which would otherwise leave the composer in "running" forever.
+ * 2min >> 10s keepalive, so a healthy (even slow) stream can't trip it.
+ */
+const STREAM_IDLE_TIMEOUT_MS = 120_000;
 
 /** POST one single-route envelope and stream the SSE events back via onEvent. */
 export async function streamEnvelope(
@@ -100,11 +115,15 @@ export async function streamEnvelope(
   onEvent: (ev: AguiEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
+  const ctrl = new AbortController();
+  const onOuterAbort = () => ctrl.abort();
+  if (signal) signal.addEventListener("abort", onOuterAbort, {once: true});
+
   const res = await fetch("/copilotkit", {
     method: "POST",
     headers: {"Content-Type": "application/json"},
     body: JSON.stringify({method, body}),
-    signal,
+    signal: ctrl.signal,
   });
 
   if (!res.ok || !res.body) {
@@ -121,28 +140,55 @@ export async function streamEnvelope(
   const decoder = new TextDecoder();
   let buffer = "";
 
-  for (;;) {
-    const {done, value} = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, {stream: true});
+  let lastDataAt = Date.now();
+  let idleAborted = false;
+  const checkIdle = () => {
+    if (!idleAborted && Date.now() - lastDataAt > STREAM_IDLE_TIMEOUT_MS) {
+      idleAborted = true;
+      ctrl.abort();
+    }
+  };
+  const idleTimer = window.setInterval(checkIdle, 5_000);
+  // Background tabs get their timers throttled or frozen (Safari freezes
+  // them entirely), so the interval alone can miss the deadline while the
+  // page is hidden. Re-check the moment the tab becomes visible again — the
+  // instant the user comes back to a dead stream.
+  document.addEventListener("visibilitychange", checkIdle);
 
-    // SSE frames are separated by a blank line: "data: {json}\n\n"
-    let sep: number;
-    while ((sep = buffer.indexOf("\n\n")) !== -1) {
-      const frame = buffer.slice(0, sep);
-      buffer = buffer.slice(sep + 2);
-      for (const line of frame.split("\n")) {
-        const t = line.trim();
-        if (!t.startsWith("data:")) continue;
-        const payload = t.slice(5).trim();
-        if (!payload) continue;
-        try {
-          onEvent(JSON.parse(payload) as AguiEvent);
-        } catch {
-          // ignore partial / keepalive frames
+  try {
+    for (;;) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      lastDataAt = Date.now();
+      buffer += decoder.decode(value, {stream: true});
+
+      // SSE frames are separated by a blank line: "data: {json}\n\n"
+      let sep: number;
+      while ((sep = buffer.indexOf("\n\n")) !== -1) {
+        const frame = buffer.slice(0, sep);
+        buffer = buffer.slice(sep + 2);
+        for (const line of frame.split("\n")) {
+          const t = line.trim();
+          if (!t.startsWith("data:")) continue;
+          const payload = t.slice(5).trim();
+          if (!payload) continue;
+          try {
+            onEvent(JSON.parse(payload) as AguiEvent);
+          } catch {
+            // ignore partial / keepalive frames
+          }
         }
       }
     }
+  } catch (err) {
+    // Watchdog abort → a readable "connection died" error (NOT an
+    // AbortError, so the caller doesn't treat it as the user pressing stop).
+    if (idleAborted) throw new Error("后端连接已中断，请重新发送");
+    throw err;
+  } finally {
+    window.clearInterval(idleTimer);
+    document.removeEventListener("visibilitychange", checkIdle);
+    if (signal) signal.removeEventListener("abort", onOuterAbort);
   }
 }
 
@@ -209,15 +255,41 @@ export const agui = {
 };
 
 // ── Skills ─────────────────────────────────────────────────────────────────
-/** One invocable skill (GET /agent/skills): builtin (backend) or custom (workspace). */
+/** One skill (GET /agent/skills): builtin, custom (workspace), installed
+ * (hidden per-user copy of a shared skill) or shared (marketplace entry). */
 export interface SkillInfo {
   name: string;
   description: string;
-  source: "builtin" | "custom";
+  source: "builtin" | "custom" | "installed" | "shared";
+  /** frontmatter `category:` id (picked at upload); absent → name-based default. */
+  category?: string;
+  /** shared: publisher's display name. */
+  publisher?: string;
+  /** shared: ISO-8601 publish time. */
+  published_at?: string;
+  /** shared: true when the acting user is the publisher. */
+  mine?: boolean;
+  /** custom: the user has a same-named published copy (re-publish = update). */
+  has_published?: boolean;
+  /** custom: someone else published a same-named shared skill (name is taken). */
+  published_by_other?: boolean;
+  /** installed: the owner re-published after this install (一键更新可用). */
+  update_available?: boolean;
+}
+
+/** Shared-library mutation: publish/unpublish/install/uninstall/restore/update. */
+async function skillMutate(
+  name: string,
+  segment: "publish" | "install" | "restore" | "update",
+  method: "POST" | "DELETE",
+): Promise<void> {
+  const res = await fetch(`/agent/skills/${encodeURIComponent(name)}/${segment}`, {method});
+  const data = (await res.json().catch(() => null)) as {message?: string; error?: string} | null;
+  if (!res.ok) throw new Error(data?.message ?? data?.error ?? `操作失败 (${res.status})`);
 }
 
 export const skillsApi = {
-  /** Builtin + the user's workspace skills — feeds the composer's `/` menu. */
+  /** Builtin + custom + shared skills — feeds the composer's `/` menu and the Explore page. */
   async list(): Promise<SkillInfo[]> {
     const res = await fetch("/agent/skills");
     const data = (await res.json().catch(() => null)) as
@@ -225,6 +297,72 @@ export const skillsApi = {
       | null;
     if (!res.ok) throw new Error(data?.error ?? `获取技能列表失败 (${res.status})`);
     return data?.skills ?? [];
+  },
+  /** Publish the user's workspace skill to the shared library (all users). */
+  publish(name: string): Promise<void> {
+    return skillMutate(name, "publish", "POST");
+  },
+  /** Remove a shared skill from the library (publisher only). */
+  unpublish(name: string): Promise<void> {
+    return skillMutate(name, "publish", "DELETE");
+  },
+  /** Install a shared skill (hidden per-user dir; invocable from then on). */
+  install(name: string): Promise<void> {
+    return skillMutate(name, "install", "POST");
+  },
+  /** Remove the user's installed copy of a skill. */
+  uninstall(name: string): Promise<void> {
+    return skillMutate(name, "install", "DELETE");
+  },
+  /** Copy the published version back into the publisher's workspace (取回工作区). */
+  restore(name: string): Promise<void> {
+    return skillMutate(name, "restore", "POST");
+  },
+  /** Re-copy the current published version over the installed copy (一键更新). */
+  update(name: string): Promise<void> {
+    return skillMutate(name, "update", "POST");
+  },
+  /** Delete the user's own copy of a skill (hidden skill store). */
+  async delete(name: string): Promise<void> {
+    const res = await fetch(`/agent/skills/${encodeURIComponent(name)}`, {method: "DELETE"});
+    const data = (await res.json().catch(() => null)) as {message?: string; error?: string} | null;
+    if (!res.ok) throw new Error(data?.message ?? data?.error ?? `删除失败 (${res.status})`);
+  },
+  /** Full editable content of the user's own skill (Explore 编辑). */
+  async get(name: string): Promise<{name: string; description: string; category: string | null; body: string}> {
+    const res = await fetch(`/agent/skills/${encodeURIComponent(name)}`);
+    const data = (await res.json().catch(() => null)) as
+      | {ok?: boolean; name?: string; description?: string; category?: string | null; body?: string; message?: string; error?: string}
+      | null;
+    if (!res.ok) throw new Error(data?.message ?? data?.error ?? `读取失败 (${res.status})`);
+    return {name: data!.name!, description: data!.description ?? "", category: data!.category ?? null, body: data!.body ?? ""};
+  },
+  /** Edit the user's own skill; `newName` renames it when different. */
+  async save(
+    name: string,
+    payload: {newName?: string; description: string; category: string; body: string},
+  ): Promise<void> {
+    const res = await fetch(`/agent/skills/${encodeURIComponent(name)}`, {
+      method: "PUT",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({name: payload.newName, ...payload}),
+    });
+    const data = (await res.json().catch(() => null)) as {message?: string; error?: string} | null;
+    if (!res.ok) throw new Error(data?.message ?? data?.error ?? `保存失败 (${res.status})`);
+  },
+  /** Import a skill folder into the user's hidden skill store (Explore 上传技能). */
+  async upload(
+    name: string,
+    files: {file: File; relPath: string}[],
+  ): Promise<void> {
+    const form = new FormData();
+    form.append("name", name);
+    for (const {file, relPath} of files) {
+      form.append("files", file, relPath);
+    }
+    const res = await fetch("/agent/skills", {method: "POST", body: form});
+    const data = (await res.json().catch(() => null)) as {ok?: boolean; message?: string; error?: string} | null;
+    if (!res.ok) throw new Error(data?.message ?? data?.error ?? `上传失败 (${res.status})`);
   },
 };
 
@@ -329,7 +467,7 @@ export interface WorkspaceFilePreview {
   notice?: string;
 }
 
-/** Result of a one-shot shell command in the user workspace (POST /workspace/me/exec). */
+/** Result of a shell command in the user workspace (POST /workspace/me/exec). */
 export interface WorkspaceExecResult {
   command: string;
   exitCode: number | null;
@@ -337,6 +475,12 @@ export interface WorkspaceExecResult {
   stderr: string;
   timedOut: boolean;
   durationMs: number;
+}
+
+/** Live output chunk streamed from exec before the final result. */
+export interface WorkspaceExecChunk {
+  kind: "out" | "err";
+  text: string;
 }
 
 export const workspaceApi = {
@@ -390,18 +534,72 @@ export const workspaceApi = {
     const raw = opts?.raw ? "&raw=1" : "";
     return `/workspace/me/file?path=${encodeURIComponent(path)}&inline=1${raw}`;
   },
-  /** Run a one-shot shell command inside the user's isolated workspace. */
-  async exec(command: string, timeoutMs?: number): Promise<WorkspaceExecResult> {
+  /** Run a shell command inside the user's isolated workspace.
+
+   * The backend streams output as SSE (`event: chunk`) as it arrives and
+   * closes with `event: result` (same shape as before) or `event: error`.
+   * `onChunk` receives live output so the terminal can echo it in real time.
+   */
+  async exec(
+    command: string,
+    onChunk?: (chunk: WorkspaceExecChunk) => void,
+    timeoutMs?: number,
+  ): Promise<WorkspaceExecResult> {
     const res = await fetch("/workspace/me/exec", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({command, timeoutMs}),
     });
-    const data = (await res.json().catch(() => null)) as
-      | (WorkspaceExecResult & {error?: string})
-      | null;
-    if (!res.ok || !data) throw new Error(data?.error ?? `命令执行失败 (${res.status})`);
-    return data;
+    if (!res.ok || !res.body) {
+      const data = (await res.json().catch(() => null)) as {error?: string} | null;
+      throw new Error(data?.error ?? `命令执行失败 (${res.status})`);
+    }
+    const ctype = res.headers.get("content-type") ?? "";
+    if (!ctype.includes("text/event-stream")) {
+      // Non-streaming fallback (e.g. a proxy that rewrote the response).
+      const data = (await res.json().catch(() => null)) as WorkspaceExecResult | null;
+      if (!data) throw new Error("命令执行失败（空响应）");
+      return data;
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    let result: WorkspaceExecResult | null = null;
+    let streamError: string | null = null;
+    for (;;) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, {stream: true});
+      let sep: number;
+      while ((sep = buf.indexOf("\n\n")) !== -1) {
+        const frame = buf.slice(0, sep);
+        buf = buf.slice(sep + 2);
+        let event = "message";
+        const dataLines: string[] = [];
+        for (const line of frame.split("\n")) {
+          if (line.startsWith("event: ")) event = line.slice(7);
+          else if (line.startsWith("data: ")) dataLines.push(line.slice(6));
+        }
+        if (!dataLines.length) continue; // keepalive comment frame
+        let payload: {kind?: string; text?: string; message?: string} &
+          Partial<WorkspaceExecResult>;
+        try {
+          payload = JSON.parse(dataLines.join("\n"));
+        } catch {
+          continue;
+        }
+        if (event === "chunk" && onChunk && typeof payload.text === "string") {
+          onChunk({kind: payload.kind === "err" ? "err" : "out", text: payload.text});
+        } else if (event === "result") {
+          result = payload as WorkspaceExecResult;
+        } else if (event === "error") {
+          streamError = payload.message ?? "命令执行失败";
+        }
+      }
+    }
+    if (streamError) throw new Error(streamError);
+    if (!result) throw new Error("命令执行失败（未收到结果）");
+    return result;
   },
   /** Upload a file into the user's workspace; returns its relative path. */
   async uploadFile(file: File): Promise<{path: string}> {

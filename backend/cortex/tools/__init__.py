@@ -7,6 +7,7 @@ from .unit_calc import unit, calculator
 from .exec_tool import exec
 from .file_tools import read, write, edit, glob, grep
 from .state_tools import todo, userMemory, conversation_search
+from .skill_tools import get_skill, save_skill
 from .bridge_tools import show_widget, present_files, askUserQuestion
 from .browser_tool import browser
 from .domain_search import domain_search
@@ -32,6 +33,8 @@ COORDINATOR_TOOLS = [
     grep,
     domain_search,
     conversation_search,
+    get_skill,
+    save_skill,
     show_widget,
     present_files,
     askUserQuestion,
@@ -42,5 +45,6 @@ __all__ = [
     "webSearch", "fetchWeb", "date", "unit", "userMemory", "calculator", "exec",
     "todo", "subtasks", "read", "write", "edit", "glob", "grep", "domain_search",
     "conversation_search", "show_widget", "present_files", "askUserQuestion",
-    "browser", "planTask", "researchTask", "COORDINATOR_TOOLS",
+    "browser", "planTask", "researchTask", "get_skill", "save_skill",
+    "COORDINATOR_TOOLS",
 ]

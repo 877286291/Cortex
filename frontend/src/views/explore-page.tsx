@@ -1,21 +1,69 @@
 "use client";
 
-import {ArrowUpFromLine, Magnifier} from "@gravity-ui/icons";
-import {Button, Chip, Input, Skeleton} from "@heroui/react";
+import {ArrowUpFromLine, EllipsisVertical, Magnifier} from "@gravity-ui/icons";
+import {Button, Chip, Dropdown, Input, Skeleton} from "@heroui/react";
 import {PromptSuggestion} from "@heroui-pro/react";
 import {useCallback, useEffect, useMemo, useState} from "react";
 
+import {SkillEditDialog} from "../components/skill-edit-dialog";
 import {SkillUploadDialog} from "../components/skill-upload-dialog";
 import {
   SKILL_CATEGORIES,
+  effectiveCategory,
   skillCategoryLabel,
-  skillMeta,
   skillTitle,
   type SkillCategoryDef,
 } from "../data/skills";
 import {skillsApi, type SkillInfo} from "../lib/api";
 
 const SKELETON_COUNT = 6;
+
+type SkillAction = "publish" | "unpublish" | "install" | "uninstall" | "restore" | "delete" | "update" | "edit";
+
+/** Semantic button color: red = takes a skill away (下架/卸载/删除),
+ * blue (accent) = makes one available (发布/安装/取回). */
+function actionClass(action: SkillAction): string {
+  return action === "unpublish" || action === "uninstall" || action === "delete"
+    ? "text-danger"
+    : "text-accent";
+}
+
+/** The card's actions, if any (builtin cards have none). */
+function cardActions(skill: SkillInfo): {label: string; action: SkillAction}[] {
+  if (skill.source === "installed") {
+    // 一键更新: the owner re-published after this install (content changed).
+    return skill.update_available
+      ? [
+          {label: "更新", action: "update"},
+          {label: "卸载", action: "uninstall"},
+        ]
+      : [{label: "卸载", action: "uninstall"}];
+  }
+  if (skill.source === "shared") {
+    // The publisher's own card offers 取回 (copy the published version back
+    // into their hidden skill store to keep editing — only visible once the
+    // local copy is gone, since a local copy hides the shared entry).
+    return skill.mine
+      ? [{label: "取回", action: "restore"}, {label: "下架", action: "unpublish"}]
+      : [{label: "安装", action: "install"}];
+  }
+  if (skill.source === "custom") {
+    const actions: {label: string; action: SkillAction}[] = [];
+    if (!skill.published_by_other) {
+      // A local copy that is already published offers 更新已发布 AND 下架 —
+      // the unpublish acts on the shared entry even though the card is custom
+      // (the local copy only hides the shared one from this user's list).
+      actions.push({label: skill.has_published ? "更新已发布" : "发布", action: "publish"});
+      if (skill.has_published) actions.push({label: "下架", action: "unpublish"});
+    }
+    // 编辑 opens the edit dialog (skills are hidden — this is the only edit
+    // surface); 删除 removes the user's own copy.
+    actions.push({label: "编辑", action: "edit"});
+    actions.push({label: "删除", action: "delete"});
+    return actions;
+  }
+  return [];
+}
 
 /**
  * 技能市场（探索页）。
@@ -33,6 +81,12 @@ export function ExplorePage() {
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState<string>("all");
   const [uploadOpen, setUploadOpen] = useState(false);
+  /** The custom skill being edited (编辑 dialog), null when closed. */
+  const [editSkill, setEditSkill] = useState<SkillInfo | null>(null);
+  /** `<name>:<action>` of the in-flight card mutation (publish/unpublish/install). */
+  const [acting, setActing] = useState<string | null>(null);
+  /** Transient result line under the toolbar; cleared after a few seconds. */
+  const [notice, setNotice] = useState<{kind: "ok" | "err"; text: string} | null>(null);
 
   // Load once on mount; state is only set inside the async callbacks (avoids
   // synchronous setState-in-effect). The `alive` guard drops a late response.
@@ -64,17 +118,70 @@ export function ExplorePage() {
     }
   }, []);
 
+  // The notice line fades away on its own.
+  useEffect(() => {
+    if (!notice) return;
+    const t = setTimeout(() => setNotice(null), 4000);
+    return () => clearTimeout(t);
+  }, [notice]);
+
+  // Publish / unpublish / install / uninstall / restore / update — then
+  // re-fetch (the shared library, install dir and my-skills dir are re-scanned
+  // per request). 编辑 is a local dialog, handled before any API call.
+  const runAction = useCallback(async (skill: SkillInfo, action: SkillAction) => {
+    if (action === "edit") {
+      setEditSkill(skill);
+      return;
+    }
+    setActing(`${skill.name}:${action}`);
+    setNotice(null);
+    try {
+      if (action === "publish") await skillsApi.publish(skill.name);
+      else if (action === "unpublish") await skillsApi.unpublish(skill.name);
+      else if (action === "uninstall") await skillsApi.uninstall(skill.name);
+      else if (action === "restore") await skillsApi.restore(skill.name);
+      else if (action === "delete") await skillsApi.delete(skill.name);
+      else if (action === "update") await skillsApi.update(skill.name);
+      else await skillsApi.install(skill.name);
+      setNotice({
+        kind: "ok",
+        text:
+          action === "publish"
+            ? `已发布 /${skill.name}，已上架技能市场`
+            : action === "unpublish"
+              ? `已下架 /${skill.name}`
+              : action === "uninstall"
+                ? `已卸载 /${skill.name}，需要时可在技能市场重新安装`
+                : action === "restore"
+                  ? `已把 /${skill.name} 取回，点「编辑」修改后「更新已发布」即可同步给所有人`
+                  : action === "update"
+                    ? `已把 /${skill.name} 更新到最新发布版本`
+                    : action === "delete"
+                    ? skill.has_published
+                      ? `已删除 /${skill.name}（技能市场中的已发布版本仍在，点「下架」移除）`
+                      : `已删除 /${skill.name}`
+                    : `已安装 /${skill.name}，现在可以直接 /${skill.name} 调用`,
+      });
+      setSkills(await skillsApi.list());
+      setError(null);
+    } catch (e) {
+      setNotice({kind: "err", text: e instanceof Error ? e.message : "操作失败，请重试"});
+    } finally {
+      setActing(null);
+    }
+  }, []);
+
   // Categories that actually have skills, in the fixed display order.
   const presentCategories = useMemo<SkillCategoryDef[]>(() => {
     if (!skills) return [];
-    return SKILL_CATEGORIES.filter((c) => skills.some((s) => skillMeta(s.name).category === c.id));
+    return SKILL_CATEGORIES.filter((c) => skills.some((s) => effectiveCategory(s.name, s.category) === c.id));
   }, [skills]);
 
   const filtered = useMemo(() => {
     if (!skills) return [] as SkillInfo[];
     const q = query.trim().toLowerCase();
     return skills.filter((s) => {
-      if (category !== "all" && skillMeta(s.name).category !== category) return false;
+      if (category !== "all" && effectiveCategory(s.name, s.category) !== category) return false;
       if (q && !s.name.toLowerCase().includes(q) && !s.description.toLowerCase().includes(q)) {
         return false;
       }
@@ -127,9 +234,9 @@ export function ExplorePage() {
               </PromptSuggestion.Description>
             </PromptSuggestion.Header>
 
-            {/* Toolbar: search + category filter */}
-            <div className="flex flex-col gap-3 md:flex-row md:items-center">
-              <div className="relative w-full md:max-w-xs">
+            {/* Toolbar: search on its own row; category filter + upload below it */}
+            <div className="flex flex-col gap-3">
+              <div className="relative w-full">
                 <Magnifier className="text-muted pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2" />
                 <Input
                   aria-label="搜索技能"
@@ -141,6 +248,7 @@ export function ExplorePage() {
                 />
               </div>
 
+              <div className="flex flex-col gap-3 md:flex-row md:items-center">
               {presentCategories.length >= 2 ? (
                 <div className="-mx-1 flex flex-1 gap-1.5 overflow-x-auto px-1 pb-0.5">
                   <CategoryChip
@@ -170,7 +278,18 @@ export function ExplorePage() {
                 <ArrowUpFromLine className="size-4" />
                 <span>上传技能</span>
               </Button>
+              </div>
             </div>
+
+            {notice ? (
+              <p
+                className={
+                  notice.kind === "err" ? "text-danger text-sm" : "text-foreground text-sm"
+                }
+              >
+                {notice.text}
+              </p>
+            ) : null}
 
             {filtered.length === 0 ? (
               <MarketEmpty
@@ -183,34 +302,82 @@ export function ExplorePage() {
               />
             ) : (
               <PromptSuggestion.Items>
-                {filtered.map((skill) => (
-                  <PromptSuggestion.Item
-                    key={`${skill.source}:${skill.name}`}
-                    href={`/new?prompt=${encodeURIComponent(`/${skill.name} `)}`}
-                  >
-                    <PromptSuggestion.ItemHeader>
-                      <PromptSuggestion.ItemTitle>{skillTitle(skill.name)}</PromptSuggestion.ItemTitle>
-                      <PromptSuggestion.ItemDescription>
-                        <span className="text-muted line-clamp-3">{skill.description}</span>
-                      </PromptSuggestion.ItemDescription>
-                    </PromptSuggestion.ItemHeader>
-                    <PromptSuggestion.ItemFooter>
-                      <PromptSuggestion.ItemTags>
-                        <Chip size="sm" variant="soft">
-                          {skillCategoryLabel(skillMeta(skill.name).category)}
-                        </Chip>
-                        {skill.source === "custom" ? (
-                          <Chip size="sm" color="accent" variant="soft">
-                            我的
+                {filtered.map((skill) => {
+                  const actions = cardActions(skill);
+                  return (
+                    <PromptSuggestion.Item
+                      key={`${skill.source}:${skill.name}`}
+                      href={`/new?prompt=${encodeURIComponent(`/${skill.name} `)}`}
+                    >
+                      <PromptSuggestion.ItemHeader>
+                        <PromptSuggestion.ItemTitle>{skillTitle(skill.name)}</PromptSuggestion.ItemTitle>
+                        <PromptSuggestion.ItemDescription>
+                          <span className="text-muted line-clamp-3">{skill.description}</span>
+                        </PromptSuggestion.ItemDescription>
+                      </PromptSuggestion.ItemHeader>
+                      <PromptSuggestion.ItemFooter>
+                        <PromptSuggestion.ItemTags>
+                          <Chip size="sm" variant="soft">
+                            {skillCategoryLabel(effectiveCategory(skill.name, skill.category))}
                           </Chip>
-                        ) : null}
-                      </PromptSuggestion.ItemTags>
-                      <PromptSuggestion.ItemMeta>
-                        <span className="font-mono">/{skill.name}</span>
-                      </PromptSuggestion.ItemMeta>
-                    </PromptSuggestion.ItemFooter>
-                  </PromptSuggestion.Item>
-                ))}
+                          {skill.source === "custom" ? (
+                            <Chip size="sm" color="accent" variant="soft">
+                              我的
+                            </Chip>
+                          ) : skill.source === "installed" ? (
+                            <Chip size="sm" variant="soft">
+                              已安装
+                            </Chip>
+                          ) : skill.source === "shared" ? (
+                            <Chip size="sm" variant="soft">
+                              共享
+                            </Chip>
+                          ) : null}
+                        </PromptSuggestion.ItemTags>
+                        <PromptSuggestion.ItemMeta>
+                          <span className="flex min-w-0 items-center gap-2">
+                            <span className="truncate font-mono">/{skill.name}</span>
+                            {skill.source === "shared" && !skill.mine && skill.publisher ? (
+                              <span className="text-muted shrink-0 text-xs">来自 {skill.publisher}</span>
+                            ) : null}
+                            {/* Actions live in a ⋯ menu: the footer row is narrow,
+                                and 2–3 inline buttons crushed the chips on the left. */}
+                            {actions.length ? (
+                              <Dropdown>
+                                <Dropdown.Trigger
+                                  aria-label={`操作 /${skill.name}`}
+                                  className="text-muted hover:bg-foreground/10 hover:text-foreground ml-auto flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md transition-colors"
+                                  isDisabled={acting !== null}
+                                  // The card itself is a link — keep opening the
+                                  // menu from navigating away.
+                                  onClick={(e) => {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                  }}
+                                >
+                                  <EllipsisVertical className="size-4" />
+                                </Dropdown.Trigger>
+                                <Dropdown.Popover className="z-50" placement="bottom end">
+                                  <Dropdown.Menu aria-label={`/${skill.name} 操作`}>
+                                    {actions.map((a) => (
+                                      <Dropdown.Item
+                                        key={a.action}
+                                        className={actionClass(a.action)}
+                                        onPress={() => void runAction(skill, a.action)}
+                                      >
+                                        {a.label}
+                                      </Dropdown.Item>
+                                    ))}
+                                  </Dropdown.Menu>
+                                </Dropdown.Popover>
+                              </Dropdown>
+                            ) : null}
+                          </span>
+                        </PromptSuggestion.ItemMeta>
+                      </PromptSuggestion.ItemFooter>
+                    </PromptSuggestion.Item>
+                  );
+                })}
               </PromptSuggestion.Items>
             )}
           </PromptSuggestion>
@@ -222,6 +389,17 @@ export function ExplorePage() {
           existing={skills ?? []}
           onClosed={() => setUploadOpen(false)}
           onUploaded={() => void refreshSkills()}
+        />
+      ) : null}
+      {editSkill ? (
+        <SkillEditDialog
+          skill={editSkill}
+          existing={skills ?? []}
+          onClosed={() => setEditSkill(null)}
+          onSaved={(name) => {
+            setNotice({kind: "ok", text: `已保存 /${name}`});
+            void refreshSkills();
+          }}
         />
       ) : null}
     </div>

@@ -86,3 +86,31 @@ def test_ref_empty_dir_flagged(tmp_path, monkeypatch):
     monkeypatch.setattr(files, "workspace_root", lambda uid: tmp_path)
     note = _note("看看 @empty/")
     assert "（空文件夹）" in note
+
+
+def test_ref_path_with_spaces(tmp_path, monkeypatch):
+    (tmp_path / "案例八 （练习案例）大理石板材").mkdir(parents=True)
+    (tmp_path / "案例八 （练习案例）大理石板材" / "D1.txt").write_text("d1 内容", encoding="utf-8")
+    monkeypatch.setattr(files, "workspace_root", lambda uid: tmp_path)
+    note = _note("帮我看看 @案例八 （练习案例）大理石板材/D1.txt 谢谢")
+    assert "### 案例八 （练习案例）大理石板材/D1.txt" in note
+    assert "d1 内容" in note
+
+
+def test_ref_path_with_stray_space(tmp_path, monkeypatch):
+    # the user typed one extra space inside the folder name
+    (tmp_path / "案例八 （练习案例）大理石板材").mkdir(parents=True)
+    (tmp_path / "案例八 （练习案例）大理石板材" / "D1.txt").write_text("d1 内容", encoding="utf-8")
+    monkeypatch.setattr(files, "workspace_root", lambda uid: tmp_path)
+    note = _note("看 @案例八 （练习案例） 大理石板材/D1.txt")
+    assert "### 案例八 （练习案例）大理石板材/D1.txt" in note
+    assert "d1 内容" in note
+
+
+def test_ref_folder_with_spaces(tmp_path, monkeypatch):
+    (tmp_path / "案例八 （练习案例）大理石板材").mkdir(parents=True)
+    (tmp_path / "案例八 （练习案例）大理石板材" / "D1.txt").write_text("x", encoding="utf-8")
+    monkeypatch.setattr(files, "workspace_root", lambda uid: tmp_path)
+    note = _note("看看 @案例八 （练习案例）大理石板材/ 里有什么")
+    assert "文件夹引用" in note
+    assert "案例八 （练习案例）大理石板材/D1.txt" in note

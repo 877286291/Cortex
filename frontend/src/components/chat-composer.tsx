@@ -15,7 +15,7 @@ import {
 } from "@gravity-ui/icons";
 import {ListBox, Select} from "@heroui/react";
 import {PromptInput, TokenFieldValue, usePromptInputTokens} from "@heroui-pro/react";
-import {useCallback, useEffect, useRef, useState, type DragEvent} from "react";
+import {useCallback, useEffect, useRef, useState, type ClipboardEvent, type DragEvent} from "react";
 
 import {CHAT_MODELS} from "../data/chat";
 import {chatStrings} from "../i18n/strings";
@@ -26,15 +26,25 @@ import {
   skillsApi,
   workspaceApi,
   type SkillInfo,
-  type WorkspaceTreeNode,
 } from "../lib/api";
+import {
+  flattenEntries,
+  isSpace,
+  resolveFileRef,
+  resolveSkill,
+  setWorkspaceEntries,
+  tokenizePlainText,
+  type FileRef,
+} from "../lib/workspace-refs";
 
 import {ChatAttachmentList} from "./chat-attachment-list";
 
 const MAX_SKILL_MENU_ITEMS = 8;
 
 /** A prefill that is exactly a skill command (market card: `/name `). */
-const SKILL_PREFILL_RE = /^\/([a-z0-9][a-z0-9-]{0,63})\s*$/i;
+const SKILL_PREFILL_RE = /^\/([一-鿿a-z0-9][一-鿿a-z0-9-]{0,63})\s*$/i;
+
+const SKILL_NAME_RE = /^([一-鿿A-Za-z0-9][一-鿿A-Za-z0-9-]*)/;
 
 function filterSkills(all: SkillInfo[], query: string): SkillInfo[] {
   const q = query.toLowerCase();
@@ -48,9 +58,6 @@ function filterSkills(all: SkillInfo[], query: string): SkillInfo[] {
   }
   return [...starts, ...contains].slice(0, MAX_SKILL_MENU_ITEMS);
 }
-
-/** One referenceable workspace entry — a file OR a folder (the `@` menu). */
-type FileRef = {path: string; name: string; isDir: boolean};
 
 /** Chip values the composer can insert: a skill or a workspace entry. */
 type ComposerToken = SkillInfo | FileRef;
@@ -71,21 +78,6 @@ function filterFiles(all: FileRef[], query: string): FileRef[] {
     else if (path.includes(q)) contains.push(f);
   }
   return [...nameStart, ...pathStart, ...contains];
-}
-
-/** Flatten the workspace tree into referenceable entries (files AND folders). */
-function flattenEntries(nodes: WorkspaceTreeNode[], prefix = ""): FileRef[] {
-  const out: FileRef[] = [];
-  for (const n of nodes) {
-    const path = prefix ? `${prefix}/${n.name}` : n.name;
-    if (n.type === "dir") {
-      out.push({path, name: n.name, isDir: true});
-      if (n.children) out.push(...flattenEntries(n.children, path));
-    } else {
-      out.push({path, name: n.name, isDir: false});
-    }
-  }
-  return out;
 }
 
 type PendingAttachment = {
@@ -110,14 +102,84 @@ function revokeAttachmentUrls(items: readonly PendingAttachment[]) {
   items.forEach(revokeAttachmentUrl);
 }
 
+// ── Auto-chip: typed (or pasted) text that NAMES a real skill/workspace
+// entry becomes the same chip the menus insert, so a command pasted from a
+// template shows up as colored tags without any menu clicking.
+//
+// A token only "completes" once a space/newline follows it — the caret may
+// still be inside a half-typed command while the suggestion menu is open,
+// and the menu must stay in control of that range. `end` INCLUDES the
+// boundary character, which is re-inserted after the chip so the caret stays
+// where the user left it (right after the space they typed).
+type InlineTokenMatch = {
+  start: number;
+  end: number;
+  token: ComposerToken;
+  tokenText: string;
+  trailing: string;
+};
+
+function findCompleteInlineToken(
+  text: string,
+  /** Last char of the previous TEXT segment; null = no segment or a chip. */
+  prevTail: string | null,
+  skills: readonly SkillInfo[],
+  files: readonly FileRef[],
+): InlineTokenMatch | null {
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch !== "/" && ch !== "@") continue;
+    // word-boundary trigger (the hook's menus open under the same rule); a
+    // segment right after a chip counts as a boundary too.
+    if (i > 0 && !isSpace(text[i - 1])) continue;
+    if (i === 0 && prevTail != null && !isSpace(prevTail)) continue;
+
+    if (ch === "/") {
+      const m = SKILL_NAME_RE.exec(text.slice(i + 1));
+      if (!m) continue;
+      const skill = resolveSkill(skills, m[1]);
+      if (!skill) continue;
+      const next = i + 1 + m[1].length;
+      const after = text[next];
+      if (after == null || !isSpace(after)) continue;
+      return {
+        start: i,
+        end: next + 1,
+        token: skill,
+        tokenText: `/${skill.name}`,
+        trailing: after,
+      };
+    }
+
+    const candidate = text.slice(i + 1).split(/[@\n]/)[0];
+    const res = resolveFileRef(files, candidate);
+    if (!res) continue;
+    const next = i + 1 + res.end;
+    if (next >= text.length) continue; // end of text: user may still be typing
+    const after = text[next];
+    if (!isSpace(after)) continue;
+    const file = res.file;
+    return {
+      start: i,
+      end: next + 1,
+      token: file,
+      tokenText: `@${file.path}${file.isDir ? "/" : ""}`,
+      trailing: after,
+    };
+  }
+  return null;
+}
+
 export interface ChatComposerProps {
   className?: string;
   modelId?: string;
   placeholder?: string;
   /** Composer lifecycle, driven by the chat run. */
   status: ChatStatus;
-  /** Prefill the textarea (suggestion / ?prompt= link); re-applies when the text changes. */
+  /** Prefill the textarea (suggestion / ?prompt= link / edit); re-applies when the text changes. */
   prefill?: string | null;
+  /** Bumped with every prefill request so the SAME text re-applies (edit clicked again after a send). */
+  prefillSeq?: number;
   disabled?: boolean;
   onSubmit: (text: string, files: File[]) => void;
   onStop: () => void;
@@ -128,6 +190,7 @@ export function ChatComposer({
   modelId = CHAT_MODELS[0]?.id ?? "cortex",
   placeholder = chatStrings.composer.placeholder,
   prefill = null,
+  prefillSeq = 0,
   disabled = false,
   status,
   onSubmit,
@@ -152,16 +215,26 @@ export function ChatComposer({
   // token-field state that tracks the active trigger, query, and inserts chips.
   const [skills, setSkills] = useState<SkillInfo[]>([]);
   const [files, setFiles] = useState<FileRef[]>([]);
-  const tokens = usePromptInputTokens<ComposerToken>({triggers: ["/", "@"]});
+  // allowsSpaces: workspace folder names contain spaces — without it the @
+  // menu would close at the first space and such paths could never be picked.
+  const tokens = usePromptInputTokens<ComposerToken>({triggers: ["/", "@"], allowsSpaces: true});
   const tokensRef = useRef(tokens);
   tokensRef.current = tokens;
   const skillsRef = useRef<SkillInfo[]>([]);
   useEffect(() => {
     skillsRef.current = skills;
   }, [skills]);
+  const filesRef = useRef<FileRef[]>([]);
+  useEffect(() => {
+    filesRef.current = files;
+  }, [files]);
+  // Uncapped entry list for @ref resolution (the menu state above is sliced
+  // to 500 — deep paths must still resolve to chips).
+  const filesAllRef = useRef<FileRef[]>([]);
   const attachmentsRef = useRef<PendingAttachment[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const lastPrefillText = useRef<string>("");
+  const lastPrefillSeq = useRef(-1);
   // dragenter/dragleave fire per child element; a counter keeps the overlay
   // from flickering while the pointer moves inside the composer.
   const dragDepthRef = useRef(0);
@@ -173,7 +246,9 @@ export function ChatComposer({
     if (skillsInFlightRef.current) return;
     skillsInFlightRef.current = true;
     try {
-      setSkills(await skillsApi.list());
+      // Shared (marketplace) skills are not invocable until installed — the
+      // `/` menu only lists what the user can actually run.
+      setSkills((await skillsApi.list()).filter((s) => s.source !== "shared"));
     } catch {
       // backend offline or no skills: the menu simply stays closed
     } finally {
@@ -187,8 +262,13 @@ export function ChatComposer({
     try {
       // depth=8 is the backend's max — the default (4) hid deeply nested files
       const tree = await workspaceApi.tree(8);
+      const entries = flattenEntries(tree);
+      filesAllRef.current = entries;
+      // publish for the user-message bubble (resolves @refs whose directory
+      // names contain spaces)
+      setWorkspaceEntries(entries);
       // cap the candidate pool; the menu shows at most MAX_MENU_ITEMS anyway
-      setFiles(flattenEntries(tree).slice(0, 500));
+      setFiles(entries.slice(0, 500));
     } catch {
       // backend offline or empty workspace: the @ menu simply stays closed
     } finally {
@@ -233,7 +313,9 @@ export function ChatComposer({
   // chip the `/` menu inserts — not as plain text.
   const applyPrefill = useCallback((text: string, skillList: SkillInfo[]) => {
     const m = SKILL_PREFILL_RE.exec(text);
-    const skill = m ? skillList.find((s) => s.name === m[1].toLowerCase()) : undefined;
+    // Case-insensitive (a skill name keeps its original case, e.g. `答OA`);
+    // same resolver the `/` menu, inline typing and paste all use.
+    const skill = m ? resolveSkill(skillList, m[1]) : undefined;
     if (skill) {
       tokensRef.current.setValue(
         new TokenFieldValue<ComposerToken>([
@@ -250,10 +332,15 @@ export function ChatComposer({
   }, []);
 
   useEffect(() => {
-    if (prefill == null || prefill === lastPrefillText.current) return;
+    // A prefill re-applies when its TEXT changes, or when the same text is
+    // requested again under a NEW seq (the edit button clicked twice on the
+    // same message — the field was cleared by the intervening send).
+    if (prefill == null) return;
+    if (prefill === lastPrefillText.current && prefillSeq === lastPrefillSeq.current) return;
     lastPrefillText.current = prefill;
+    lastPrefillSeq.current = prefillSeq;
     applyPrefill(prefill, skillsRef.current);
-  }, [prefill, applyPrefill]);
+  }, [prefill, prefillSeq, applyPrefill]);
 
   // The skill list loads async: when a skill-command prefill was applied as
   // plain text before the list arrived, upgrade it to a chip once skills are
@@ -314,6 +401,64 @@ export function ChatComposer({
       ),
     );
   }, []);
+
+  // Paste `/skill @path …` (a command copied from a template, for instance)
+  // AS chips — not raw text. A paste without any recognizable token still
+  // goes through the native path untouched.
+  const handleTokenPaste = useCallback((event: ClipboardEvent<HTMLDivElement>) => {
+    const text = event.clipboardData?.getData("text/plain");
+    if (!text) return;
+    const parsed = tokenizePlainText(text, skillsRef.current, filesAllRef.current, true);
+    if (!parsed.some((s) => s.type === "token")) return;
+    event.preventDefault();
+    const t = tokensRef.current;
+    const range = t.value.selectedRange;
+    t.setValue(
+      t.value.replaceRangeWithSegments(
+        range.start,
+        range.end,
+        parsed.map((s) =>
+          s.type === "text"
+            ? {type: "text", text: s.text}
+            : {type: "token", text: s.text, value: s.value as ComposerToken},
+        ),
+        false,
+      ),
+    );
+  }, []);
+
+  // Upgrade a "complete" inline command to a chip while the user types it —
+  // the token counts as complete once the space/newline that ends it lands
+  // (half-typed text keeps the suggestion menu in control; pastes are
+  // handled in handleTokenPaste). One token per pass; the resulting value
+  // change re-runs this effect for the next one.
+  useEffect(() => {
+    const t = tokensRef.current;
+    const segments = t.value.segments;
+    let prevTail: string | null = null;
+    for (let s = 0; s < segments.length; s += 1) {
+      const seg = segments[s];
+      if (seg.type === "token") {
+        prevTail = null;
+        continue;
+      }
+      const match = findCompleteInlineToken(seg.text, prevTail, skillsRef.current, filesAllRef.current);
+      if (seg.text) prevTail = seg.text[seg.text.length - 1];
+      if (!match) continue;
+      t.setValue(
+        t.value.replaceRangeWithSegments(
+          {index: s, offset: match.start},
+          {index: s, offset: match.end},
+          [
+            {type: "token", text: match.tokenText, value: match.token},
+            {type: "text", text: match.trailing},
+          ],
+          false,
+        ),
+      );
+      return;
+    }
+  }, [value]);
 
   const handleSubmit = () => {
     if (status !== "ready") return;
@@ -445,12 +590,31 @@ export function ChatComposer({
                 />
               </PromptInput.Attachments>
             ) : null}
+            {/* display:contents wrapper — layout-neutral, exists only to
+                intercept paste (the token field's prop types don't expose
+                DOM handlers) and turn pasted commands into chips. */}
+            <div className="contents" onPaste={handleTokenPaste}>
             <PromptInput.Tokens>
               <PromptInput.TokenInput
                 className="min-h-24"
                 placeholder={placeholder}
                 tokens={tokens}
-              />
+              >
+                {/* The default renderer gives every token the same accent
+                    color — render per value so /skills and @references stay
+                    visually distinct (see .composer-token--* in globals.css). */}
+                {(segment) => (
+                  <PromptInput.Token
+                    className={
+                      segment.value && "isDir" in segment.value
+                        ? "composer-token--file"
+                        : "composer-token--skill"
+                    }
+                  >
+                    {segment.text}
+                  </PromptInput.Token>
+                )}
+              </PromptInput.TokenInput>
               <PromptInput.TokenSuggestions
                 className="bg-background border-border shadow-popover rounded-2xl border"
                 isOpen={menuOpen}
@@ -507,6 +671,7 @@ export function ChatComposer({
                 </div>
               </PromptInput.TokenSuggestions>
             </PromptInput.Tokens>
+            </div>
           </PromptInput.Content>
           <PromptInput.Toolbar>
             <PromptInput.ToolbarStart>

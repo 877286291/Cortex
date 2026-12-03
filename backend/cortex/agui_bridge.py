@@ -14,7 +14,7 @@ import json
 from collections import OrderedDict
 from typing import AsyncIterator, Optional
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import approval, identity, skills, stores
@@ -53,6 +53,38 @@ class ThreadHistory:
 
     def get(self, thread_id: str) -> list[dict]:
         return list(self._events.get(thread_id, []))
+
+    def drop_last_run(self, thread_id: str) -> None:
+        """Remove the thread's tail run's frames (from its RUN_STARTED on).
+
+        Used by regenerate runs so a replay shows the regenerated reply
+        instead of both. The user-turn frames of that run sit BEFORE its
+        RUN_STARTED (the bridge records them first in the same batch), so
+        the user's own message survives — only the reply is dropped.
+
+        No-op when the tail run is not the thread's tail — e.g. the last
+        user turn is still unanswered (its frames trail the last run) — so
+        a user message is never erased.
+        """
+        bucket = self._events.get(thread_id)
+        if not bucket:
+            return
+        fin_idx = None
+        for i in range(len(bucket) - 1, -1, -1):
+            if bucket[i].get("type") == "RUN_FINISHED":
+                fin_idx = i
+                break
+        if fin_idx is None:
+            return
+        run_id = bucket[fin_idx].get("runId")
+        # Nothing but frames of this run may trail its RUN_FINISHED.
+        for ev in bucket[fin_idx + 1:]:
+            if ev.get("runId") != run_id:
+                return
+        for i in range(fin_idx, -1, -1):
+            if bucket[i].get("type") == "RUN_STARTED":
+                del bucket[i:]
+                return
 
 
 HISTORY = ThreadHistory()
@@ -131,26 +163,55 @@ def _assistant_turn_frames(message_id: str, turn: dict, thread_id: str = "") -> 
     """
     run_id = f"{message_id}-run"
     frames: list[dict] = [{"type": "RUN_STARTED", "threadId": thread_id, "runId": run_id}]
-    reasoning = (turn.get("reasoning") or "").strip()
-    if reasoning:
-        md: dict = {}
-        started = turn.get("reasoningStartedAt") or 0
-        ended = turn.get("reasoningEndedAt") or 0
-        if started:
-            md["reasoningStartedAt"] = int(started)
-        if ended:
-            md["reasoningEndedAt"] = int(ended)
-        rmid = f"{message_id}-r"
-        start_ev = {"type": "REASONING_START", "messageId": rmid}
-        end_ev = {"type": "REASONING_END", "messageId": rmid}
-        if md:
-            start_ev["metadata"] = dict(md)
-            end_ev["metadata"] = dict(md)
-        frames.extend([
-            start_ev,
-            {"type": "REASONING_CONTENT", "messageId": rmid, "delta": reasoning},
-            end_ev,
-        ])
+    # One REASONING block per model turn (reasoningSegments, persisted by
+    # the coordinator) so the client renders one thinking card per round.
+    # Legacy records without segments fall back to the single blob.
+    segments = [
+        {"text": (seg.get("text") or "").strip(),
+         "startedAt": seg.get("startedAt") or 0,
+         "endedAt": seg.get("endedAt") or 0}
+        for seg in (turn.get("reasoningSegments") or [])
+        if (seg.get("text") or "").strip()
+    ]
+    if segments:
+        for i, seg in enumerate(segments):
+            md: dict = {}
+            if seg["startedAt"]:
+                md["reasoningStartedAt"] = int(seg["startedAt"])
+            if seg["endedAt"]:
+                md["reasoningEndedAt"] = int(seg["endedAt"])
+            rmid = f"{message_id}-r{i}"
+            start_ev = {"type": "REASONING_START", "messageId": rmid}
+            end_ev = {"type": "REASONING_END", "messageId": rmid}
+            if md:
+                start_ev["metadata"] = dict(md)
+                end_ev["metadata"] = dict(md)
+            frames.extend([
+                start_ev,
+                {"type": "REASONING_CONTENT", "messageId": rmid, "delta": seg["text"]},
+                end_ev,
+            ])
+    else:
+        reasoning = (turn.get("reasoning") or "").strip()
+        if reasoning:
+            md: dict = {}
+            started = turn.get("reasoningStartedAt") or 0
+            ended = turn.get("reasoningEndedAt") or 0
+            if started:
+                md["reasoningStartedAt"] = int(started)
+            if ended:
+                md["reasoningEndedAt"] = int(ended)
+            rmid = f"{message_id}-r"
+            start_ev = {"type": "REASONING_START", "messageId": rmid}
+            end_ev = {"type": "REASONING_END", "messageId": rmid}
+            if md:
+                start_ev["metadata"] = dict(md)
+                end_ev["metadata"] = dict(md)
+            frames.extend([
+                start_ev,
+                {"type": "REASONING_CONTENT", "messageId": rmid, "delta": reasoning},
+                end_ev,
+            ])
     if (turn.get("text") or "").strip():
         frames.extend(_text_message_frames(message_id, "assistant", turn["text"]))
     fin: dict = {"type": "RUN_FINISHED", "threadId": thread_id, "runId": run_id}
@@ -205,19 +266,67 @@ async def _seed_history_from_store(thread_id: str) -> None:
         HISTORY.append(thread_id, frames)
 
 
+# Consecutive content deltas of one message are streamed token-by-token (a big
+# reasoning block + a long answer can be thousands of tiny frames). Coalescing
+# them into a single frame per message keeps a whole run to a handful of frames,
+# so one long run can't push the thread past max_frames and have ThreadHistory
+# truncate the bucket from the head — which would drop the user turn,
+# RUN_STARTED and REASONING_START and render the replay with no user question
+# and no thinking block.
+_CONTENT_TYPES = {"REASONING_CONTENT", "TEXT_MESSAGE_CONTENT"}
+
+
+def _record_frame(recorded: list[dict], ev: dict) -> None:
+    """Append one event to the replay buffer, coalescing same-message content deltas."""
+    t = ev.get("type")
+    if t in _CONTENT_TYPES and recorded:
+        last = recorded[-1]
+        if last.get("type") == t and last.get("messageId") == ev.get("messageId"):
+            last["delta"] = str(last.get("delta", "")) + str(ev.get("delta", ""))
+            return
+    recorded.append(ev)
+
+
 async def _run_stream(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str]:
     """Stream one run live, recording every frame into the thread history for replay."""
     await _seed_history_from_store(thread_id)
-    recorded: list[dict] = list(_user_turn_frames(run_input))
+    regenerate = bool(run_input.get("regenerate"))
+    # Regenerate re-answers an existing user turn: no user-turn frames of its
+    # own (they would duplicate the bubble on replay).
+    recorded: list[dict] = [] if regenerate else list(_user_turn_frames(run_input))
     async for chunk in run_agent(thread_id, run_id, run_input):
         raw = chunk[len("data: "):].strip()
         if raw:
             try:
-                recorded.append(json.loads(raw))
+                _record_frame(recorded, json.loads(raw))
             except json.JSONDecodeError:
                 pass
         yield chunk
+    if regenerate:
+        # Replace, don't stack: drop the previous reply's frames now that the
+        # new ones are complete (a failed regenerate leaves the old reply
+        # intact).
+        HISTORY.drop_last_run(thread_id)
     HISTORY.append(thread_id, recorded)
+
+
+def _bucket_intact(events: list[dict]) -> bool:
+    """True when the replay buffer still holds its original (untruncated) head.
+
+    ThreadHistory truncates a thread from the HEAD once it exceeds max_frames,
+    so a bucket whose first frame is not a turn-start boundary has lost its
+    opening user turn / RUN_STARTED / REASONING_START. Replaying that verbatim
+    renders a broken thread (no user bubble, dropped reasoning) — strictly
+    worse than the durable fallback. A well-formed head is the first user
+    TEXT_MESSAGE_START, or a RUN_STARTED (regenerate / userless turn / a bucket
+    seeded from the durable store).
+    """
+    if not events:
+        return False
+    first = events[0]
+    if first.get("type") == "RUN_STARTED":
+        return True
+    return first.get("type") == "TEXT_MESSAGE_START" and first.get("role") == "user"
 
 
 async def _connect_stream(thread_id: str, _run_id: str) -> AsyncIterator[str]:
@@ -225,12 +334,13 @@ async def _connect_stream(thread_id: str, _run_id: str) -> AsyncIterator[str]:
 
     The in-memory frame buffer is the primary source (it carries the full AG-UI
     frame sequence incl. tool calls). When it's empty — fresh process / container
-    restart, or a thread that only predates this process — fall back to the
-    durable conversation records (user/assistant text turns) so the sidebar's
-    conversations still render after a backend restart.
+    restart, or a thread that only predates this process — or when its head was
+    truncated away (a very long run that overflowed the per-thread frame cap),
+    fall back to the durable conversation records (user/assistant text turns) so
+    the conversation still renders with its user question and thinking block.
     """
     events = HISTORY.get(thread_id)
-    if events:
+    if events and _bucket_intact(events):
         for ev in events:
             yield frame(ev)
         return
@@ -371,25 +481,210 @@ async def tool_question(request: Request):
     return JSONResponse({"ok": ok})
 
 
-# ── Skills (the composer's `/` menu) ──────────────────────────────────────
+# ── Skills (the composer's `/` menu + Explore page) ───────────────────────
+def _unauthorized() -> JSONResponse:
+    return JSONResponse({"error": "authentication_required",
+                         "message": "登录已过期或未登录，请先登录"}, status_code=401)
+
+
+def _skill_item(s: skills.Skill, uid: str, shared: dict[str, skills.Skill]) -> dict:
+    """Wire format for one skill. Shared entries carry the publisher info;
+    custom entries carry whether a same-named published copy already exists
+    (so the UI can offer "更新已发布" / block names owned by someone else).
+    """
+    item = {"name": s.name, "description": s.description, "source": s.source}
+    if s.category:
+        item["category"] = s.category
+    if s.source == "shared":
+        item["publisher"] = s.publisher
+        item["published_at"] = s.published_at
+        item["mine"] = bool(s.owner_uid) and s.owner_uid == uid
+    elif s.source == "custom":
+        sh = shared.get(s.name)
+        if sh is not None and sh.owner_uid:
+            item["has_published" if sh.owner_uid == uid else "published_by_other"] = True
+    elif s.source == "installed":
+        # the install is a snapshot — flag when the owner re-published since
+        if s.name in shared and skills.has_skill_update(uid, s.name):
+            item["update_available"] = True
+    return item
+
+
 @router.get("/agent/skills")
 async def skills_list(request: Request):
-    """List the acting user's invocable skills: builtin (backend) + custom (workspace).
+    """List the acting user's invocable skills: builtin + custom + shared (library).
 
     The frontend refreshes it on mount and after each finished run (the agent
     may have created a new skill during the run).
     """
     ident = resolve_identity(request)
     if ident is None:
-        return JSONResponse({"error": "authentication_required",
-                             "message": "登录已过期或未登录，请先登录"}, status_code=401)
+        return _unauthorized()
     uid, uname, authed = ident
     identity.set_identity(uid, uname, authed)
     try:
         items = await asyncio.to_thread(skills.list_skills, uid)
+        shared = await asyncio.to_thread(skills.shared_skills)
     except Exception:  # noqa: BLE001 - fall back to builtins only
-        items = list(skills.builtin_skills().values())
-    return JSONResponse({"skills": [
-        {"name": s.name, "description": s.description, "source": s.source}
-        for s in items[:50]
-    ]})
+        items, shared = list(skills.builtin_skills().values()), {}
+    return JSONResponse({"skills": [_skill_item(s, uid, shared) for s in items[:50]]})
+
+
+async def _skill_mutation(fn, uid: str, name: str, *args):
+    """Run a skills-library mutation off the event loop; map errors to status codes."""
+    try:
+        await asyncio.to_thread(fn, uid, name, *args)
+    except FileNotFoundError as e:
+        return JSONResponse({"error": "not_found", "message": str(e)}, status_code=404)
+    except PermissionError as e:
+        return JSONResponse({"error": "forbidden", "message": str(e)}, status_code=403)
+    except (ValueError, OSError) as e:
+        return JSONResponse({"error": "invalid", "message": str(e) or "操作失败"}, status_code=400)
+    return JSONResponse({"ok": True})
+
+
+@router.post("/agent/skills/{name}/publish")
+async def skill_publish(name: str, request: Request):
+    """Publish the user's workspace skill into the shared library (all users)."""
+    ident = resolve_identity(request)
+    if ident is None:
+        return _unauthorized()
+    uid, uname, authed = ident
+    identity.set_identity(uid, uname, authed)
+    return await _skill_mutation(skills.publish_skill, uid, name, uname)
+
+
+@router.delete("/agent/skills/{name}/publish")
+async def skill_unpublish(name: str, request: Request):
+    """Unpublish a shared skill (publisher only)."""
+    ident = resolve_identity(request)
+    if ident is None:
+        return _unauthorized()
+    uid, uname, authed = ident
+    identity.set_identity(uid, uname, authed)
+    return await _skill_mutation(skills.unpublish_skill, uid, name)
+
+
+@router.post("/agent/skills/{name}/install")
+async def skill_install(name: str, request: Request):
+    """Install a shared skill for the user (hidden install dir; then invocable)."""
+    ident = resolve_identity(request)
+    if ident is None:
+        return _unauthorized()
+    uid, uname, authed = ident
+    identity.set_identity(uid, uname, authed)
+    return await _skill_mutation(skills.install_skill, uid, name)
+
+
+@router.delete("/agent/skills/{name}/install")
+async def skill_uninstall(name: str, request: Request):
+    """Remove the user's installed copy of a skill (hidden install dir)."""
+    ident = resolve_identity(request)
+    if ident is None:
+        return _unauthorized()
+    uid, uname, authed = ident
+    identity.set_identity(uid, uname, authed)
+    return await _skill_mutation(skills.uninstall_skill, uid, name)
+
+
+@router.post("/agent/skills/{name}/restore")
+async def skill_restore(name: str, request: Request):
+    """Copy the published version of a shared skill back into the publisher's
+    workspace (取回工作区) so it can be edited and re-published."""
+    ident = resolve_identity(request)
+    if ident is None:
+        return _unauthorized()
+    uid, uname, authed = ident
+    identity.set_identity(uid, uname, authed)
+    return await _skill_mutation(skills.restore_skill, uid, name)
+
+
+@router.post("/agent/skills/{name}/update")
+async def skill_update(name: str, request: Request):
+    """Re-copy the current published version over the user's installed copy."""
+    ident = resolve_identity(request)
+    if ident is None:
+        return _unauthorized()
+    uid, uname, authed = ident
+    identity.set_identity(uid, uname, authed)
+    return await _skill_mutation(skills.update_skill, uid, name)
+
+
+@router.delete("/agent/skills/{name}")
+async def skill_delete(name: str, request: Request):
+    """Delete the user's own copy of a skill (hidden skill store)."""
+    ident = resolve_identity(request)
+    if ident is None:
+        return _unauthorized()
+    uid, uname, authed = ident
+    identity.set_identity(uid, uname, authed)
+    return await _skill_mutation(skills.delete_skill, uid, name)
+
+
+@router.get("/agent/skills/{name}")
+async def skill_get(name: str, request: Request):
+    """Full editable content of the user's own skill (Explore 编辑)."""
+    ident = resolve_identity(request)
+    if ident is None:
+        return _unauthorized()
+    uid, uname, authed = ident
+    identity.set_identity(uid, uname, authed)
+    try:
+        data = await asyncio.to_thread(skills.get_my_skill_content, uid, name)
+    except FileNotFoundError as e:
+        return JSONResponse({"error": "not_found", "message": str(e)}, status_code=404)
+    except (ValueError, OSError) as e:
+        return JSONResponse({"error": "invalid", "message": str(e) or "读取失败"}, status_code=400)
+    return JSONResponse({"ok": True, **data})
+
+
+@router.put("/agent/skills/{name}")
+async def skill_edit(name: str, request: Request):
+    """Edit the user's own skill: rename (body `name`) + description/category/body."""
+    ident = resolve_identity(request)
+    if ident is None:
+        return _unauthorized()
+    uid, uname, authed = ident
+    identity.set_identity(uid, uname, authed)
+    try:
+        payload = await request.json()
+    except (ValueError, UnicodeDecodeError):
+        return JSONResponse({"error": "invalid", "message": "请求体必须是 JSON"}, status_code=400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"error": "invalid", "message": "请求体必须是 JSON 对象"}, status_code=400)
+    return await _skill_mutation(
+        skills.edit_my_skill,
+        uid,
+        name,
+        payload.get("name") or name,
+        str(payload.get("description", "")),
+        payload.get("category") if isinstance(payload.get("category"), str) else None,
+        str(payload.get("body", "")),
+    )
+
+
+@router.post("/agent/skills")
+async def skill_upload(
+    request: Request,
+    name: str = Form(...),
+    files: list[UploadFile] = File(...),
+):
+    """Import a skill folder into the user's hidden skill store (Explore 上传技能).
+
+    Multipart form: ``name`` field + repeated ``files`` parts whose filenames may
+    carry a relative path (folder uploads preserve the structure).
+    """
+    ident = resolve_identity(request)
+    if ident is None:
+        return _unauthorized()
+    uid, uname, authed = ident
+    identity.set_identity(uid, uname, authed)
+    entries: list[tuple[str, bytes]] = []
+    for f in files:
+        data = await f.read()
+        entries.append((f.filename or "upload", data))
+    try:
+        s = await asyncio.to_thread(skills.upload_my_skill, uid, name, entries)
+    except (ValueError, OSError) as e:
+        return JSONResponse({"error": "invalid", "message": str(e) or "上传失败"}, status_code=400)
+    return JSONResponse({"ok": True, "name": s.name, "description": s.description})

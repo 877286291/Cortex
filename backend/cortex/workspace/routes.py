@@ -12,7 +12,9 @@
     GET  /workspace/:userId/file?path=rel&download=1    -> file bytes (attachment)
     GET  /workspace/:userId/file?path=rel&inline=1      -> file bytes (inline, for image/PDF preview;
                                                            Office files are LibreOffice-converted to PDF first)
-    POST /workspace/:userId/exec      {command,timeoutMs}-> ExecRes              (auth)
+    POST /workspace/:userId/exec      {command,timeoutMs}-> SSE stream:
+                                       event: chunk {kind:"out"|"err",text} … +
+                                       event: result ExecRes | event: error (auth)
     POST /admin/workspace/upgrade     {dryRun}           -> {ok,...,results}     (admin token)
 
 The `:userId` is almost always the literal sentinel ``me`` (the frontend calls
@@ -33,15 +35,15 @@ import asyncio
 from typing import List
 
 from fastapi import APIRouter, File, Query, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from ..acting import resolve_identity
 from .. import config, stores
 from ..office_preview import is_office_file, office_preview_pdf
 from ..suggestions import build_suggestions
-from ..workspace_sandbox import (WorkspaceError, exec_in_workspace, list_files, list_tree,
-                                 read_workspace_file, upload_file, upload_files,
-                                 upgrade_all_workspaces)
+from ..workspace_sandbox import (WorkspaceError, close_session, exec_in_workspace,
+                                 list_files, list_tree, read_workspace_file, upload_file,
+                                 upload_files, upgrade_all_workspaces)
 
 router = APIRouter()
 
@@ -356,19 +358,102 @@ async def file(request: Request, user_id: str, path: str = Query(""), download: 
 
 @router.post("/workspace/{user_id}/exec")
 async def exec_route(request: Request, user_id: str):
+    """Run a command, streaming its output live as SSE.
+
+    Frames: `event: chunk` ({"kind": "out"|"err", "text": ...}) as output
+    arrives, then a final `event: result` with the same shape the old
+    one-shot JSON response had (truncated stdout/stderr, exitCode, …) or
+    `event: error` with {"message"}. A `: keepalive` comment frame goes out
+    every 15s so proxies don't drop idle connections during long commands.
+    """
     try:
         uid = _require_auth_user(request)
-        body = await _safe_json(request)
-        command = body.get("command", "")
-        timeout_ms = body.get("timeoutMs")
-        result = await exec_in_workspace(uid, command, timeout_ms or 20000)
-        return _json(result)
     except _Err as e:
         return _json({"error": e.args[0]}, e.status)
-    except WorkspaceError as e:
-        return _json({"error": e.args[0] if e.args else "exec failed"}, 400)
-    except Exception as e:  # noqa: BLE001
-        return _json({"error": str(e)}, 500)
+    body = await _safe_json(request)
+    command = body.get("command", "")
+    timeout_ms = body.get("timeoutMs")
+
+    def frame(event: str, payload: dict) -> bytes:
+        return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+
+    async def stream():
+        queue: asyncio.Queue[bytes] = asyncio.Queue()
+
+        def on_chunk(kind: str, text: str) -> None:
+            queue.put_nowait(frame("chunk", {"kind": kind, "text": text}))
+
+        try:
+            task = asyncio.create_task(
+                exec_in_workspace(uid, command, timeout_ms or 20000, on_chunk=on_chunk))
+
+            def _on_exec_done(_t: asyncio.Task) -> None:
+                # Cleanup lives in a done-callback (event-loop context), not in
+                # this generator's finally: the response task can be cancelled
+                # a second time while unwinding, which silently interrupted an
+                # `await close_session()` before and left the session with an
+                # undrained pipe that desynced the next command. If the exec
+                # was aborted, kill the session so its in-flight command can't
+                # bleed into the next one; the in-container `timeout` wrapper
+                # bounds any orphaned work.
+                if _t.cancelled():
+                    asyncio.ensure_future(close_session(uid))
+
+            task.add_done_callback(_on_exec_done)
+            try:
+                # Wait for the next output frame OR task completion, whichever
+                # comes first. (Waiting on the queue alone would stall up to
+                # the keepalive timeout after the final chunk, delaying the
+                # result frame — the generator would be stuck in queue.get()
+                # and only notice task.done() after the 15s timeout.)
+                while True:
+                    get_fut = asyncio.ensure_future(queue.get())
+                    done: set[asyncio.Future] = set()
+                    try:
+                        done, _ = await asyncio.wait(
+                            {get_fut, task}, timeout=15,
+                            return_when=asyncio.FIRST_COMPLETED)
+                    finally:
+                        if not get_fut.done():
+                            get_fut.cancel()
+                    if get_fut.done() and not get_fut.cancelled():
+                        yield get_fut.result()
+                        continue
+                    if task.done():
+                        break
+                    yield b": keepalive\n\n"
+                # Drain frames enqueued between the last wait and the break.
+                while not queue.empty():
+                    yield queue.get_nowait()
+                try:
+                    yield frame("result", task.result())
+                except WorkspaceError as e:
+                    yield frame("error", {"message": e.args[0] if e.args else "exec failed"})
+                except BaseException:
+                    # Task was cancelled/failed in a way we didn't anticipate
+                    # (e.g. server shutdown) — close the stream with an error
+                    # instead of dying mid-response.
+                    yield frame("error", {"message": "命令被中断，请重试"})
+            finally:
+                # Client went away mid-stream: cancel the exec so it doesn't
+                # hold the session lock for the full command timeout. Actual
+                # session cleanup happens in _on_exec_done — a done-callback
+                # runs in the event-loop context, immune to a second
+                # cancellation of this response task.
+                if not task.done():
+                    task.cancel()
+        except Exception as e:  # noqa: BLE001
+            yield frame("error", {"message": str(e)})
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.delete("/workspace/{user_id}/threads/{thread_id}")

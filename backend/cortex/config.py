@@ -32,6 +32,25 @@ PLANNER_MODEL = os.environ.get("PLANNER_MODEL", DEFAULT_MODEL)
 WORKSPACE_BASE = Path(
     os.environ.get("CORTEX_WORKSPACE_DIR", os.path.join(os.path.expanduser("~"), ".cortex", "workspaces"))
 )
+# Deployment-wide shared skill library (skills any user published from the
+# Explore page; see cortex/skills.py). Sibling of the workspaces dir.
+SHARED_SKILLS_DIR = Path(
+    os.environ.get("CORTEX_SHARED_SKILLS_DIR", os.path.join(os.path.expanduser("~"), ".cortex", "shared_skills"))
+)
+# Per-user INSTALLED skills (copied out of the shared library via 安装 on the
+# Explore page). Hidden outside the user's workspace so the file tree stays
+# clean; layout <dir>/<uid>/<name>/SKILL.md. Published skills are NOT
+# invocable until a user installs one.
+INSTALLED_SKILLS_DIR = Path(
+    os.environ.get("CORTEX_INSTALLED_SKILLS_DIR", os.path.join(os.path.expanduser("~"), ".cortex", "installed_skills"))
+)
+# Per-user OWN skills (created by the agent, uploaded, or published by the
+# user themselves). Hidden outside the workspace so the file tree stays clean;
+# layout <dir>/<uid>/<name>/SKILL.md. Legacy copies in the workspace
+# ``skills/`` dir are migrated automatically (see skills.py).
+MY_SKILLS_DIR = Path(
+    os.environ.get("CORTEX_MY_SKILLS_DIR", os.path.join(os.path.expanduser("~"), ".cortex", "skills"))
+)
 WS_IMAGE_VERSION = os.environ.get("CORTEX_WS_IMAGE_VERSION", "v3")
 WS_IMAGE = os.environ.get("CORTEX_WS_IMAGE", f"cortex-workspace:{WS_IMAGE_VERSION}")
 WS_WORKDIR = "/home/workspace"

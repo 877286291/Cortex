@@ -59,6 +59,17 @@ export function skillMeta(name: string): SkillMeta {
   return KNOWN_SKILLS[name] ?? DEFAULT_SKILL_META;
 }
 
+/** True when a raw frontmatter value is one of the known category ids. */
+export function isKnownCategory(id: string | null | undefined): id is SkillCategory {
+  return !!id && SKILL_CATEGORIES.some((c) => c.id === id);
+}
+
+/** Effective category: the skill's frontmatter value when valid, else the
+ * name-based default (so old skills without a category keep their look). */
+export function effectiveCategory(name: string, category?: string | null): SkillCategory {
+  return isKnownCategory(category) ? category : skillMeta(name).category;
+}
+
 const CATEGORY_LABEL = new Map(SKILL_CATEGORIES.map((c) => [c.id, c.label]));
 
 /** Chinese label for a category id (unknown ids render as 其他). */

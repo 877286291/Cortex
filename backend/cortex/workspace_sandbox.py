@@ -13,7 +13,9 @@ import re
 import shlex
 import subprocess
 import time
+import uuid
 from pathlib import Path
+from typing import Callable
 
 from . import config
 
@@ -51,10 +53,15 @@ def host_dir(user_id: str) -> Path:
 # The host storage driver (overlayfs on ext4) can't cap a container's size,
 # so we measure it: the host workspace dir (the bind mount) plus the
 # container's writable layer (docker ps -s). Best-effort — a probe failure
-# counts as 0 so a measurement glitch never blocks work. Cached briefly so
-# back-to-back execs don't run du every time.
+# counts as 0 so a measurement glitch never blocks work.
+#
+# The measurement (a full `du` over the workspace + `docker ps -s`) is kept
+# OFF the command hot path: it refreshes in a background task at most once
+# per _STORAGE_REFRESH_TTL_S, and enforcement reads the latest cached
+# estimate, which may be up to that TTL stale.
 _storage_cache: dict[str, tuple[float, int]] = {}
-_STORAGE_CACHE_TTL_S = 10.0
+_storage_refresh: dict[str, asyncio.Task] = {}
+_STORAGE_REFRESH_TTL_S = 30.0
 
 
 def _parse_docker_size(s: str) -> int:
@@ -67,12 +74,8 @@ def _parse_docker_size(s: str) -> int:
     return int(val * mult[m.group(2).upper()])
 
 
-async def _workspace_storage_bytes(user_id: str) -> int:
+async def _measure_workspace_bytes(user_id: str) -> int:
     """Approximate total user storage in bytes (host dir + writable layer)."""
-    now = time.monotonic()
-    hit = _storage_cache.get(user_id)
-    if hit and now - hit[0] < _STORAGE_CACHE_TTL_S:
-        return hit[1]
     total = 0
     directory = host_dir(user_id)
     if directory.exists():
@@ -92,16 +95,40 @@ async def _workspace_storage_bytes(user_id: str) -> int:
             total += _parse_docker_size(r["stdout"].strip().splitlines()[0])
     except Exception:
         pass
-    _storage_cache[user_id] = (now, total)
+    _storage_cache[user_id] = (time.monotonic(), total)
     return total
 
 
+def _refresh_storage(user_id: str) -> None:
+    """Kick off a background size refresh if the cached estimate is stale.
+
+    Fire-and-forget: never awaited by callers, so the (potentially slow) du
+    can't delay a command. A refresh already in flight is reused.
+    """
+    now = time.monotonic()
+    hit = _storage_cache.get(user_id)
+    if hit and now - hit[0] < _STORAGE_REFRESH_TTL_S:
+        return
+    t = _storage_refresh.get(user_id)
+    if t is not None and not t.done():
+        return
+    task = asyncio.create_task(_measure_workspace_bytes(user_id))
+    _storage_refresh[user_id] = task
+    task.add_done_callback(lambda _t, k=user_id: _storage_refresh.pop(k, None))
+
+
 async def _enforce_storage_limit(user_id: str, extra_bytes: int = 0) -> None:
-    """Raise WorkspaceError if the user is at/past the storage cap."""
+    """Raise WorkspaceError if the user is at/past the storage cap.
+
+    Non-blocking: the size estimate may be up to _STORAGE_REFRESH_TTL_S stale,
+    and a user with no estimate yet is treated as 0 bytes used.
+    """
     limit = config.WS_STORAGE_LIMIT_BYTES
     if limit <= 0:
         return
-    total = await _workspace_storage_bytes(user_id)
+    _refresh_storage(user_id)
+    hit = _storage_cache.get(user_id)
+    total = hit[1] if hit else 0
     if total + extra_bytes > limit:
         gb = limit / 1024 ** 3
         raise WorkspaceError(
@@ -284,45 +311,59 @@ async def _rebuild_if_stale(name: str, directory: Path, target: str) -> bool:
     return True
 
 
+async def _ensure_run(key: str) -> None:
+    name = container_name(key)
+    directory = host_dir(key)
+    (directory / "uploads").mkdir(parents=True, exist_ok=True)
+    try:
+        subprocess.run(["chown", "-R", f"{WS_UID}:{WS_UID}", str(directory)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+    except Exception:
+        pass
+    exists = await _docker(["inspect", name])
+    if exists["exit"] != 0:
+        await _ensure_image()
+        await _create_container(name, directory)
+        await _migrate_workspace_user(name)
+        return
+    stale = await _rebuild_if_stale(name, directory, config.WS_IMAGE_VERSION)
+    if not stale:
+        running = (await _docker(["inspect", "--format", "{{.State.Running}}", name]))["stdout"].strip() == "true"
+        if not running:
+            started = await _docker(["start", name], timeout=30)
+            if started["exit"] != 0:
+                raise WorkspaceError(f"failed to start workspace: {started['stderr']}")
+        await _migrate_workspace_user(name)
+
+
 async def ensure_workspace(user_id: str) -> None:
     """Ensure the user's container exists on the current image and is running."""
     key = sanitize_user_id(user_id)
-    t = _ensure_cache.get(key)
-    if t:
-        await t
-        return
-
-    async def run():
-        name = container_name(key)
-        directory = host_dir(key)
-        (directory / "uploads").mkdir(parents=True, exist_ok=True)
+    for _ in range(3):
+        t = _ensure_cache.get(key)
+        if t is not None and t.cancelled():
+            # Poisoned cache entry: in py3.10, cancelling a task that is
+            # awaiting T1 also cancels T1 itself (Task.cancel() cancels the
+            # _fut_waiter) — e.g. a client disconnecting mid-ensure. Drop the
+            # dead task and retry fresh so one aborted caller can't brick
+            # every later request for this user.
+            if _ensure_cache.get(key) is t:
+                _ensure_cache.pop(key, None)
+            continue
+        if t is None:
+            t = asyncio.create_task(_ensure_run(key))
+            _ensure_cache[key] = t
         try:
-            subprocess.run(["chown", "-R", f"{WS_UID}:{WS_UID}", str(directory)],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+            # shield: if THIS caller is cancelled (client disconnect), the
+            # shared ensure task keeps running and stays valid for later
+            # callers instead of dying with us.
+            await asyncio.shield(t)
         except Exception:
-            pass
-        exists = await _docker(["inspect", name])
-        if exists["exit"] != 0:
-            await _ensure_image()
-            await _create_container(name, directory)
-            await _migrate_workspace_user(name)
-            return
-        stale = await _rebuild_if_stale(name, directory, config.WS_IMAGE_VERSION)
-        if not stale:
-            running = (await _docker(["inspect", "--format", "{{.State.Running}}", name]))["stdout"].strip() == "true"
-            if not running:
-                started = await _docker(["start", name], timeout=30)
-                if started["exit"] != 0:
-                    raise WorkspaceError(f"failed to start workspace: {started['stderr']}")
-            await _migrate_workspace_user(name)
-
-    t = asyncio.create_task(run())
-    _ensure_cache[key] = t
-    try:
-        await t
-    except Exception:
-        _ensure_cache.pop(key, None)
-        raise
+            if _ensure_cache.get(key) is t:
+                _ensure_cache.pop(key, None)
+            raise
+        return
+    raise WorkspaceError("工作区正在准备中，请稍后重试")
 
 
 async def upgrade_workspace(user_id: str, dry_run: bool = False) -> dict:
@@ -354,24 +395,223 @@ async def upgrade_all_workspaces(dry_run: bool = False) -> list[dict]:
     return out
 
 
-async def exec_in_workspace(user_id: str, command: str, timeout_ms: int = DEFAULT_TIMEOUT_MS) -> dict:
+# ── Persistent per-user shell session ──────────────────────────────────────
+# One long-lived `bash -l` inside the container per user (docker exec -i),
+# replacing the old fresh `docker exec ... bash -lc` spawn per command
+# (~100ms of docker-CLI+shell startup saved on every command, and cwd/env —
+# `cd`, `export` — now persist across commands like a real terminal).
+#
+# Commands are fed to the session's stdin one at a time, each wrapped as:
+#
+#   timeout -k 3 <secs> bash -c '<cmd>; <record state>' </dev/null
+#   ; __cortex_rc=$?; <adopt child's cwd+env>; echo <sentinel>:${__cortex_rc}
+#
+# The wrapper guarantees: the command can't consume the session's stdin
+# (</dev/null — `cat`/`read` behave as they did before), it is killed after
+# <secs> (KILL 3s later if it ignores TERM — the timeout keeps running even
+# after the session is torn down, so orphans are self-cleaning), and its
+# exit code comes back on a per-command sentinel line (a uuid nonce makes
+# collisions impossible).
+#
+# State persistence: the child records its final cwd and exported env
+# (export -p, atomic rename) in /tmp after running; the session shell then
+# `cd`s there and sources the env before echoing the sentinel — so
+# `cd`/`export` persist across commands like a real terminal. `unset` does
+# not propagate back. Background jobs started with `&` outlive the command
+# and their output may bleed into the next command's stream — a known
+# trade-off of a shared session, same as a real terminal.
+_STATE_CWD_FILE = "/tmp/.cortex_cwd"
+_STATE_ENV_FILE = "/tmp/.cortex_env"
+_STATE_ENV_TMP = "/tmp/.cortex_env.tmp"
+
+class _SessionLost(Exception):
+    """The persistent shell process died mid-command."""
+
+
+class _ShellSession:
+    def __init__(self, name: str):
+        self.name = name
+        self.proc: asyncio.subprocess.Process | None = None
+        self._stderr_task: asyncio.Task[None] | None = None
+        self._stderr_buf = bytearray()
+        self._lock = asyncio.Lock()
+
+    def _alive(self) -> bool:
+        return self.proc is not None and self.proc.returncode is None
+
+    async def _spawn(self) -> None:
+        if self._alive():
+            return
+        self.proc = None
+        if self._stderr_task:
+            self._stderr_task.cancel()
+            self._stderr_task = None
+        self._stderr_buf.clear()
+        self.proc = await asyncio.create_subprocess_exec(
+            "docker", "exec", "-i", "-u", WS_USER, "-w", WORKDIR, self.name, "bash", "-l",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        self._stderr_task = asyncio.create_task(self._drain_stderr())
+
+    async def _drain_stderr(self) -> None:
+        """Keep the stderr pipe drained for the session's whole lifetime."""
+        assert self.proc is not None
+        while True:
+            try:
+                data = await self.proc.stderr.read(64 * 1024)
+            except Exception:
+                return
+            if not data:
+                return
+            room = MAX_BUFFER - len(self._stderr_buf)
+            if room > 0:
+                self._stderr_buf.extend(data[:room])
+
+    async def _teardown(self) -> None:
+        """Kill the session process (abort / overruns / death); respawned on demand."""
+        if self._stderr_task:
+            self._stderr_task.cancel()
+            self._stderr_task = None
+        self._stderr_buf.clear()
+        proc, self.proc = self.proc, None
+        if proc is not None and proc.returncode is None:
+            try:
+                if proc.stdin and not proc.stdin.is_closing():
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5)
+            except Exception:
+                pass
+
+    async def run(self, command: str, secs: int,
+                  on_chunk: Callable[[str, str], None] | None = None) -> dict:
+        """Run one command in the session. Returns {stdout, stderr, exit}."""
+        async with self._lock:
+            await self._spawn()
+            assert self.proc is not None
+            loop = asyncio.get_running_loop()
+            sentinel = "__cortex_end_" + uuid.uuid4().hex[:12] + "__"
+            # Child: run the command, then record its final cwd + exported env
+            # so the session can adopt them (skipped if the child is killed).
+            child_script = (
+                f"{command}; pwd > {_STATE_CWD_FILE} 2>/dev/null; "
+                f"export -p > {_STATE_ENV_TMP} 2>/dev/null && mv {_STATE_ENV_TMP} {_STATE_ENV_FILE} 2>/dev/null"
+            )
+            # Session: capture rc, adopt the child's state, clean up, echo sentinel.
+            wrapper = (
+                f"timeout -k 3 {secs} bash -c {shlex.quote(child_script)} </dev/null"
+                f"; __cortex_rc=$?; "
+                f"[ -f {_STATE_CWD_FILE} ] && cd \"$(cat {_STATE_CWD_FILE})\" 2>/dev/null; "
+                f"[ -f {_STATE_ENV_FILE} ] && . {_STATE_ENV_FILE} 2>/dev/null; "
+                f"rm -f {_STATE_CWD_FILE} {_STATE_ENV_FILE} 2>/dev/null; "
+                f"echo {sentinel}:${{__cortex_rc}}"
+            )
+            self.proc.stdin.write(wrapper.encode("utf-8", "replace") + b"\n")
+            await self.proc.stdin.drain()
+
+            out = bytearray()
+            deadline = loop.time() + secs + 15
+            rc = 124
+            while True:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    await self._teardown()
+                    raise WorkspaceError(f"command timed out after {secs * 1000}ms")
+                try:
+                    raw = await asyncio.wait_for(self.proc.stdout.readline(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    await self._teardown()
+                    raise WorkspaceError(f"command timed out after {secs * 1000}ms")
+                if not raw:
+                    # Session pipe closed — the exec process died (container
+                    # restart, docker hiccup). Next command respawns.
+                    await self._teardown()
+                    raise _SessionLost()
+                idx = raw.find(sentinel.encode("utf-8"))
+                if idx == -1:
+                    room = MAX_BUFFER - len(out)
+                    if room > 0:
+                        chunk = raw[:room]
+                        out.extend(chunk)
+                        if on_chunk and chunk:
+                            on_chunk("out", chunk.decode("utf-8", "replace"))
+                    continue
+                # Sentinel hit. Bytes before it are the tail of the command's
+                # output — only present when it didn't end with a newline.
+                head = raw[:idx]
+                if head:
+                    room = MAX_BUFFER - len(out)
+                    if room > 0:
+                        chunk = head[:room]
+                        out.extend(chunk)
+                        if on_chunk and chunk:
+                            on_chunk("out", chunk.decode("utf-8", "replace"))
+                tail = raw[idx + len(sentinel):].strip()
+                if tail.startswith(b":"):
+                    try:
+                        rc = int(tail[1:].strip())
+                    except ValueError:
+                        rc = 0
+                break
+            # Give in-flight stderr bytes a moment to reach the buffer.
+            for _ in range(5):
+                await asyncio.sleep(0.002)
+            stderr = bytes(self._stderr_buf).decode("utf-8", "replace")
+            self._stderr_buf.clear()
+            if not self._alive():
+                await self._teardown()
+            return {"stdout": out.decode("utf-8", "replace"), "stderr": stderr, "exit": rc}
+
+
+_sessions: dict[str, _ShellSession] = {}
+
+
+def _get_session(user_id: str) -> _ShellSession:
+    key = sanitize_user_id(user_id)
+    s = _sessions.get(key)
+    if s is None:
+        s = _ShellSession(container_name(key))
+        _sessions[key] = s
+    return s
+
+
+async def close_session(user_id: str) -> None:
+    """Kill a user's persistent shell (used when an exec is aborted mid-run)."""
+    try:
+        s = _sessions.get(sanitize_user_id(user_id))
+    except WorkspaceError:
+        return
+    if s is not None:
+        async with s._lock:
+            await s._teardown()
+
+
+async def exec_in_workspace(user_id: str, command: str, timeout_ms: int = DEFAULT_TIMEOUT_MS,
+                            on_chunk: Callable[[str, str], None] | None = None) -> dict:
     key = sanitize_user_id(user_id)
     command = (command or "").strip()
     if not command:
         raise WorkspaceError("empty command")
     await ensure_workspace(key)
-    name = container_name(key)
     await _enforce_storage_limit(key)
     t = min(timeout_ms or DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS)
     secs = max(1, round(t / 1000))
-    started = asyncio.get_event_loop().time()
-    res = await _docker_exec(
-        name, ["timeout", str(secs), "bash", "-lc", command],
-        user=WS_USER, workdir=WORKDIR, timeout=t / 1000 + 5, max_buffer=MAX_BUFFER,
-    )
-    timed_out = res["exit"] == 124
-    import time
+    session = _get_session(key)
+    started = time.monotonic()
+    try:
+        res = await session.run(command, secs, on_chunk=on_chunk)
+    except _SessionLost:
+        res = {"stdout": "", "stderr": "工作区会话中断，请重试", "exit": 1}
     duration_ms = int((time.monotonic() - started) * 1000)
+    timed_out = res["exit"] == 124
     stderr = res["stderr"]
     if timed_out and not stderr:
         stderr = f"command timed out after {t}ms"

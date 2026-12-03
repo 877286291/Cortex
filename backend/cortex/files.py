@@ -126,6 +126,43 @@ def list_workspace_dir(user_id: str, rel_path: str, max_entries: int = 200) -> l
     return out
 
 
+def list_workspace_rel_paths(user_id: str, max_entries: int = 2000) -> list[str]:
+    """Recursively list ALL workspace-relative paths (files AND directories).
+
+    SKIP_DIRS pruned, capped in depth-first order. Feeds the @-reference
+    resolver, which must match paths that contain spaces against the real
+    tree instead of a character-class regex.
+    """
+    root = workspace_root(user_id)
+    out: list[str] = []
+
+    def walk(d: Path, rel: str) -> None:
+        if len(out) >= max_entries:
+            return
+        try:
+            entries = sorted(d.iterdir(), key=lambda e: e.name)
+        except OSError:
+            return
+        for e in entries:
+            if len(out) >= max_entries:
+                return
+            r = f"{rel}/{e.name}" if rel else e.name
+            if e.is_dir():
+                if e.name in SKIP_DIRS:
+                    continue
+                out.append(r)
+                walk(e, r)
+            else:
+                out.append(r)
+
+    try:
+        if root.is_dir():
+            walk(root, "")
+    except OSError:
+        pass
+    return out
+
+
 def write_text_file(user_id: str, rel_path: str, content: str):
     abs_path = resolve_in_workspace(user_id, rel_path)
     nbytes = len(content.encode("utf8"))

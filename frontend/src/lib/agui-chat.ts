@@ -17,12 +17,15 @@ import {chatStrings} from "../i18n/strings";
  * Local chat state driven by AG-UI events.
  *
  * One `LiveMessage` per `TEXT_MESSAGE_START` (user or assistant). Tool calls
- * attach to the run's single "activity" message. The backend emits each
- * ReAct turn's preamble text as its own `TEXT_MESSAGE`, so a multi-step run
- * would otherwise render one bubble per turn; the preamble of a turn that
- * turns out to call tools is folded into the activity block's `narration`
- * (rendered as ChainOfThought steps) — leaving one thinking block plus the
- * final answer per reply, matching the template convention.
+ * attach to the run's single "activity" message. A multi-step run produces
+ * several model turns ("think → tool → think → tool → answer"); the backend
+ * emits each turn's `reasoning_content` as its own REASONING block and the
+ * reducer keeps them as separate `ReasoningPhase`s — but RENDERING merges
+ * the whole run's phases into ONE consolidated "思考了 Ns" card per reply
+ * showing RAW reasoning_content only. A turn's visible preamble ("我先看看
+ * 代码…") stays its own message but is marked on the turn's TOOL_CALL_START;
+ * all of a run's preambles are then merged into ONE collapsed "意图说明" card
+ * (each turn's intent as a numbered step) instead of one card per turn.
  */
 
 export interface ToolCallState {
@@ -35,6 +38,24 @@ export interface ToolCallState {
   state: ToolUiState;
 }
 
+/**
+ * One model turn's thinking: the `reasoning_content` block of a single
+ * ReAct turn. Phases are tracked per turn (correct timers, replay
+ * boundaries) but rendered merged into ONE "思考了 Ns" card per run.
+ */
+export interface ReasoningPhase {
+  /** Backend id of this turn's REASONING block (its REASONING_* messageId). */
+  blockId?: string;
+  /** Raw model reasoning text of this turn. */
+  text: string;
+  /** Wall-clock start of this phase's thinking (epoch ms). */
+  startAt?: number;
+  /** Wall-clock end of this phase's thinking (epoch ms). */
+  endAt?: number;
+  /** Id of the run that produced this phase (replay-boundary guard). */
+  runId?: string;
+}
+
 export interface LiveMessage {
   id: string;
   role: "user" | "assistant";
@@ -44,24 +65,25 @@ export interface LiveMessage {
   backendText?: string;
   attachments?: ChatMessageAttachment[];
   tools: ToolCallState[];
-  /** Accumulated chain-of-thought (model `reasoning_content`). */
-  reasoning: string;
   /**
-   * Folded intermediate narration lines: each ReAct turn's preamble text
-   * (the model's "I will now do X" message) is moved here when that turn
-   * turns out to call tools, so it renders as a ChainOfThought step inside
-   * the run's activity block instead of as a separate bubble.
+   * Per-turn thinking blocks (model `reasoning_content`), one entry per
+   * ReAct turn of the run — each renders as its own thinking card.
    */
-  narration: string[];
+  reasoningPhases: ReasoningPhase[];
+  /**
+   * True when this message is a turn's preamble (the model's "我先看看
+   * 代码…" intent line, emitted right before the turn's tool call). Marked
+   * on the turn's TOOL_CALL_START; a run's preambles are merged into ONE
+   * collapsed "意图说明" card (the first preamble renders it, the rest fold
+   * into it as extra steps).
+   */
+  preamble?: boolean;
   /**
    * The agent's TODO checklist (latest TODO_UPDATE of this run). NOT rendered
    * inside the thread — it feeds the TaskPanel docked above the composer
    * (latestTodosInfo picks the newest run's list).
    */
   todos?: TodoItem[];
-  /** Live-run timing for the "Thought for Ns" trigger (absent on replay). */
-  reasoningStartAt?: number;
-  reasoningEndAt?: number;
   /** Id of the run this activity block was established for (see `ensureActivity`). */
   runId?: string;
   status: "streaming" | "complete" | "error";
@@ -69,7 +91,12 @@ export interface LiveMessage {
 }
 
 function blankAssistant(id: string): LiveMessage {
-  return {id, role: "assistant", text: "", tools: [], reasoning: "", narration: [], status: "streaming"};
+  return {id, role: "assistant", text: "", tools: [], reasoningPhases: [], status: "streaming"};
+}
+
+/** True when the message carries rendered thinking content (raw text). */
+function hasThinking(m: LiveMessage): boolean {
+  return m.reasoningPhases.some((p) => p.text.trim() !== "");
 }
 
 /** Id for defensively created messages (reducer has no caller-provided id). */
@@ -79,10 +106,9 @@ function genId(prefix: string): string {
 
 /**
  * The current run's "activity" message — the single assistant block that
- * collects the whole run's reasoning and tool calls, no matter how many model
- * turns (ReAct steps) produced them. Rendering then shows one
- * "思考了 Ns" + one "N 个工具调用" group per run, matching the template
- * showcase (which groups multiple tools into a single ChatToolGroup).
+ * collects the whole run's reasoning (all model turns merged) and tool
+ * calls. Rendering shows one consolidated "思考了 Ns" card per run with the
+ * raw reasoning only; each turn's preamble stays a regular bubble.
  *
  * Resolution order:
  *  1. a trailing fully-empty streaming assistant (the send-time placeholder),
@@ -119,7 +145,7 @@ function ensureActivity(
   const last = msgs[msgs.length - 1];
   if (
     last && last.role === "assistant" && last.status === "streaming" &&
-    !last.text.trim() && last.tools.length === 0 && !last.reasoning.trim()
+    !last.text.trim() && last.tools.length === 0 && !last.reasoningPhases.length
   ) {
     const next = msgs.slice();
     next[msgs.length - 1] = {...last, runId: currentRunId ?? undefined};
@@ -188,7 +214,7 @@ export function applyAguiEvent(msgs: LiveMessage[], ev: AguiEvent): LiveMessage[
 
     case "TEXT_MESSAGE_START": {
       if (ev.role === "user") {
-        return [...msgs, {id: ev.messageId, role: "user", text: "", status: "complete", tools: [], reasoning: "", narration: []}];
+        return [...msgs, {id: ev.messageId, role: "user", text: "", status: "complete", tools: [], reasoningPhases: []}];
       }
       // Reuse the pending "thinking" placeholder (sent with the user turn)
       // instead of stacking an empty assistant bubble on top of it. Only a
@@ -197,7 +223,7 @@ export function applyAguiEvent(msgs: LiveMessage[], ev: AguiEvent): LiveMessage[
       const last = msgs[msgs.length - 1];
       if (
         last && last.role === "assistant" && last.status === "streaming" &&
-        !last.text.trim() && last.tools.length === 0 && !last.reasoning.trim()
+        !last.text.trim() && last.tools.length === 0 && !last.reasoningPhases.length
       ) {
         const next = msgs.slice();
         next[msgs.length - 1] = {...last, id: ev.messageId};
@@ -207,29 +233,56 @@ export function applyAguiEvent(msgs: LiveMessage[], ev: AguiEvent): LiveMessage[
     }
 
     case "REASONING_START": {
+      // Each REASONING block is one model turn's thinking - open a NEW
+      // phase (per-turn timer). Phases are merged into one card at render
+      // time (toUiReasoning).
       const {next, idx} = ensureActivity(msgs, ev.messageId);
       runActivityIndex = idx;
       const m = next[idx];
       // Prefer the backend's wall-clock start (carried verbatim in replay) —
       // Date.now() here would measure the instant replay, not the real run.
-      next[idx] = {...m, reasoningStartAt: m.reasoningStartAt ?? (ev.metadata?.reasoningStartedAt ?? Date.now())};
+      next[idx] = {
+        ...m,
+        reasoningPhases: [
+          ...m.reasoningPhases,
+          {
+            blockId: ev.messageId,
+            text: "",
+            startAt: ev.metadata?.reasoningStartedAt ?? Date.now(),
+            runId: currentRunId ?? undefined,
+          },
+        ],
+      };
       return next;
     }
 
     case "REASONING_CONTENT": {
       if (runActivityIndex < 0 || runActivityIndex >= msgs.length) return msgs;
+      const m = msgs[runActivityIndex];
+      const phases = m.reasoningPhases.slice();
+      const last = phases[phases.length - 1];
+      // A delta never belongs to a phase of another run (boundary-less
+      // replay: each turn keeps its own card instead of folding into the
+      // first run's block).
+      if (!last || (currentRunId ?? "") !== (last.runId ?? "")) {
+        phases.push({text: "", runId: currentRunId ?? undefined});
+      } else {
+        phases[phases.length - 1] = {...last, text: last.text + ev.delta};
+      }
       const next = msgs.slice();
-      next[runActivityIndex] = {
-        ...next[runActivityIndex],
-        reasoning: next[runActivityIndex].reasoning + ev.delta,
-      };
+      next[runActivityIndex] = {...m, reasoningPhases: phases};
       return next;
     }
 
     case "REASONING_END": {
       if (runActivityIndex < 0 || runActivityIndex >= msgs.length) return msgs;
+      const m = msgs[runActivityIndex];
+      const phases = m.reasoningPhases.slice();
+      const lastIdx = phases.length - 1;
+      if (lastIdx < 0) return msgs;
+      phases[lastIdx] = {...phases[lastIdx], endAt: ev.metadata?.reasoningEndedAt ?? Date.now()};
       const next = msgs.slice();
-      next[runActivityIndex] = {...next[runActivityIndex], reasoningEndAt: ev.metadata?.reasoningEndedAt ?? Date.now()};
+      next[runActivityIndex] = {...m, reasoningPhases: phases};
       return next;
     }
 
@@ -249,31 +302,27 @@ export function applyAguiEvent(msgs: LiveMessage[], ev: AguiEvent): LiveMessage[
     }
 
     case "TOOL_CALL_START": {
-      // A tool call proves the previous turn's text was an intermediate
-      // step (preamble), not the answer — the backend closes its
-      // TEXT_MESSAGE before the turn's first TOOL_CALL_START, so the text
-      // is complete. Fold it into the run's activity block as a narration
-      // step: the thread then renders one thinking block + one answer per
-      // reply (template convention) instead of one bubble per ReAct turn.
-      // Only "streaming" messages qualify: every earlier reply was
-      // finalized (complete/error) before this run could start, so a
-      // previous reply's final answer can never be folded away. (The first
-      // preamble can sit in the send-time placeholder, which predates
-      // RUN_STARTED — an index-based guard would miss it.)
-      let base = msgs;
-      let preamble: string | null = null;
+      // Mark the previous turn's preamble (its text-only assistant message,
+      // emitted just before this tool call) so it renders as its own
+      // collapsed card. Only text-only, non-thinking, unmarked streaming
+      // messages qualify — never the activity (which carries
+      // reasoning/tools). Every tool call of the run lands in the activity
+      // block, even when it comes from a later ReAct turn.
+      let withPreamble = msgs;
       for (let i = msgs.length - 1; i >= 0; i--) {
-        const m = msgs[i];
-        if (m.role === "assistant" && m.status === "streaming" && !m.tools.length && m.text.trim()) {
-          preamble = m.text.trim();
-          base = msgs.filter((_, j) => j !== i);
+        const cand = msgs[i];
+        if (
+          cand.role === "assistant" && cand.status === "streaming" &&
+          cand.text.trim() && cand.tools.length === 0 &&
+          !hasThinking(cand) && !cand.preamble
+        ) {
+          const marked = msgs.slice();
+          marked[i] = {...cand, preamble: true};
+          withPreamble = marked;
           break;
         }
       }
-      // Every tool call of the run lands in the run's activity block, even
-      // when it comes from a later ReAct turn — so multi-turn tool use shows
-      // as one consolidated "N 个工具调用" group (template convention).
-      const {next, idx} = ensureActivity(base, `assistant-${ev.toolCallId}`);
+      const {next, idx} = ensureActivity(withPreamble, `assistant-${ev.toolCallId}`);
       runActivityIndex = idx;
       const act = next[idx];
       const tool: ToolCallState = {
@@ -282,17 +331,7 @@ export function applyAguiEvent(msgs: LiveMessage[], ev: AguiEvent): LiveMessage[
         argsText: "",
         state: "input-streaming",
       };
-      next[idx] = {
-        ...act,
-        narration: preamble ? [...act.narration, preamble] : act.narration,
-        // Open the "思考了 Ns" timer at the first visible step when the
-        // model emitted no REASONING_* events of its own. Prefer the
-        // backend's wall-clock stamp: on agent/connect replay Date.now()
-        // would be the instant of replay, not the run — collapsing every
-        // block's duration to "思考了 1 秒" after a page refresh.
-        reasoningStartAt: act.reasoningStartAt ?? (ev.metadata?.reasoningStartedAt ?? Date.now()),
-        tools: [...act.tools, tool],
-      };
+      next[idx] = {...act, tools: [...act.tools, tool]};
       return next;
     }
 
@@ -375,9 +414,9 @@ export function applyAguiEvent(msgs: LiveMessage[], ev: AguiEvent): LiveMessage[
 
     case "RUN_FINISHED": {
       // Close a still-open thinking timer with the run's real wall-clock end
-      // (narration-only runs have no REASONING_END carrying one) — without
-      // this, a replayed run gets finalized with Date.now() ≈ timer start and
-      // renders "思考了 1 秒".
+      // (carried in metadata by durable replays) — without this, a replayed
+      // run gets finalized with Date.now() ≈ timer start and renders
+      // "思考了 1 秒".
       const endedAt = ev.metadata?.reasoningEndedAt;
       return finalizeAll(endedAt ? closeOpenTimers(msgs, endedAt) : msgs);
     }
@@ -402,19 +441,21 @@ export function applyAguiEvent(msgs: LiveMessage[], ev: AguiEvent): LiveMessage[
 }
 
 /**
- * Close every still-open thinking timer with a recorded wall-clock end.
- * Runs whose REASONING_END already closed the timer (with the block's own
- * real end) are untouched — only narration-only runs, whose timer opened on
- * the first TOOL_CALL_START and survives no frame of their own, need this.
+ * Close every still-open thinking phase timer with a recorded wall-clock end
+ * (e.g. a run that ends without its final REASONING_END frame). Phases whose
+ * REASONING_END already closed the timer are untouched.
  */
 function closeOpenTimers(msgs: LiveMessage[], endedAt: number): LiveMessage[] {
   let changed = false;
   const next = msgs.map((m) => {
-    if (m.reasoningStartAt && !m.reasoningEndAt) {
-      changed = true;
-      return {...m, reasoningEndAt: endedAt};
-    }
-    return m;
+    if (!m.reasoningPhases.some((p) => p.startAt && !p.endAt)) return m;
+    changed = true;
+    return {
+      ...m,
+      reasoningPhases: m.reasoningPhases.map((p) =>
+        p.startAt && !p.endAt ? {...p, endAt: endedAt} : p,
+      ),
+    };
   });
   return changed ? next : msgs;
 }
@@ -429,12 +470,16 @@ export function finalizeAll(msgs: LiveMessage[]): LiveMessage[] {
         changed = true;
         m = {...m, status: "complete" as const};
       }
-      // Close an open thinking timer (narration folds start one even when
-      // the model emitted no REASONING_* events) so the finished block reads
-      // "思考了 N 秒" instead of the bare fallback label.
-      if (m.reasoningStartAt && !m.reasoningEndAt) {
+      // Close open thinking timers so the finished card reads "思考了 N 秒"
+      // instead of the bare fallback label.
+      if (m.reasoningPhases.some((p) => p.startAt && !p.endAt)) {
         changed = true;
-        m = {...m, reasoningEndAt: Date.now()};
+        m = {
+          ...m,
+          reasoningPhases: m.reasoningPhases.map((p) =>
+            p.startAt && !p.endAt ? {...p, endAt: Date.now()} : p,
+          ),
+        };
       }
       return m;
     })
@@ -444,8 +489,7 @@ export function finalizeAll(msgs: LiveMessage[]): LiveMessage[] {
     .filter((m) => {
       const ghost =
         m.role === "assistant" && m.status === "complete" &&
-        !m.text.trim() && m.tools.length === 0 && !m.reasoning.trim() &&
-        !m.narration.length;
+        !m.text.trim() && m.tools.length === 0 && !hasThinking(m);
       if (ghost) changed = true;
       return !ghost;
     });
@@ -610,7 +654,7 @@ function segmentSourceGroups(msgs: readonly LiveMessage[]): Map<string, ChatMess
         sources.push(s);
       }
     }
-    if (activityId === null && (m.text.trim() || m.tools.length > 0 || m.reasoning.trim() || m.narration.length > 0)) {
+    if (activityId === null && (m.text.trim() || m.tools.length > 0 || hasThinking(m))) {
       activityId = m.id;
     }
     if (m.text.trim()) answerId = m.id;
@@ -620,30 +664,54 @@ function segmentSourceGroups(msgs: readonly LiveMessage[]): Map<string, ChatMess
 }
 
 /**
- * Map accumulated reasoning + folded narration into the template's
- * ChainOfThought shape. The model's `reasoning_content` (when present) is
- * the first step; each folded ReAct preamble becomes its own "步骤 N" step.
+ * Map the run's thinking phases into ONE consolidated ChainOfThought card:
+ * every model turn's raw `reasoning_content` (in turn order) is the content.
+ * Turn preambles are not part of the card — they stay regular bubbles in
+ * the thread. The trigger spans the whole run: first phase start to last
+ * phase end.
  */
 function toUiReasoning(m: LiveMessage): ChatMessageReasoning | undefined {
-  const text = m.reasoning.trim();
-  if (!text && !m.narration.length) return undefined;
+  const text = m.reasoningPhases
+    .map((p) => p.text.trim())
+    .filter((t) => t !== "")
+    .join("\n\n");
+  if (!text) return undefined;
   const streaming = m.status === "streaming";
   let trigger: string = chatStrings.reasoning.fallback;
   if (streaming) {
     trigger = chatStrings.reasoning.streaming;
-  } else if (m.reasoningStartAt && m.reasoningEndAt) {
-    const seconds = Math.max(1, Math.round((m.reasoningEndAt - m.reasoningStartAt) / 1000));
-    trigger = chatStrings.reasoning.thoughtFor(seconds);
+  } else {
+    const startAt = m.reasoningPhases.find((p) => p.startAt)?.startAt;
+    const endAt = [...m.reasoningPhases].reverse().find((p) => p.endAt)?.endAt;
+    if (startAt && endAt) {
+      const seconds = Math.max(1, Math.round((endAt - startAt) / 1000));
+      trigger = chatStrings.reasoning.thoughtFor(seconds);
+    }
   }
-  const steps: ChatMessageReasoningStep[] = [];
-  if (text) steps.push({label: chatStrings.reasoning.stepLabel, content: text});
-  m.narration.forEach((line, i) => {
-    steps.push({label: `步骤 ${i + 1}`, content: line});
-  });
+  const steps: ChatMessageReasoningStep[] = [
+    {label: chatStrings.reasoning.stepLabel, content: text},
+  ];
   return {
-    defaultExpanded: streaming,
+    // Collapsed in both states: the raw trace (model
+    // `reasoning_content`) is verbose off-topic thinking — the trigger
+    // carries the progress. Clicking the trigger still expands it.
+    defaultExpanded: false,
     steps,
     trigger,
+  };
+}
+
+/**
+ * A run's turn preambles ("我先看一下代码…") merged into ONE collapsed
+ * "意图说明" card: every ReAct turn's intent is a numbered step, so a
+ * multi-step run shows a single card instead of one per turn.
+ */
+function toMergedPreambleReasoning(texts: string[]): ChatMessageReasoning | undefined {
+  if (!texts.length) return undefined;
+  return {
+    defaultExpanded: false,
+    steps: texts.map((t, i) => ({label: chatStrings.preamble.step(i + 1), content: t})),
+    trigger: chatStrings.preamble.trigger,
   };
 }
 
@@ -662,7 +730,7 @@ function avatarMessageIds(msgs: readonly LiveMessage[]): Set<string> {
       pending = true;
       continue;
     }
-    if (pending && (m.text.trim() || m.reasoning.trim() || m.narration.length > 0)) {
+    if (pending && (m.text.trim() || hasThinking(m))) {
       ids.add(m.id);
       pending = false;
     }
@@ -690,34 +758,84 @@ export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
   const avatarIds = avatarMessageIds(msgs);
   const sourceGroups = segmentSourceGroups(msgs);
   const liveId = liveMessageId(msgs);
-  return msgs.map((m) => {
+
+  // A run's turn preambles merge into ONE card: group them per user-
+  // delimited segment; the FIRST preamble of a segment renders the merged
+  // card (all that segment's preambles as numbered steps), the rest render
+  // nothing (they are folded into the first card).
+  let seg = 0;
+  const preambleSeg = new Map<string, number>();
+  const segPreambles = new Map<number, string[]>();
+  for (const m of msgs) {
+    if (m.role === "user") { seg += 1; continue; }
+    if (m.preamble && m.text.trim()) {
+      preambleSeg.set(m.id, seg);
+      const arr = segPreambles.get(seg) ?? [];
+      arr.push(m.text.trim());
+      segPreambles.set(seg, arr);
+    }
+  }
+  const preambleFirst = new Set<string>();
+  {
+    const seen = new Set<number>();
+    for (const m of msgs) {
+      const s = preambleSeg.get(m.id);
+      if (s === undefined || seen.has(s)) continue;
+      seen.add(s);
+      preambleFirst.add(m.id);
+    }
+  }
+
+  const out: ChatMessage[] = [];
+  for (const m of msgs) {
     if (m.role === "user") {
-      return {
+      out.push({
         id: m.id,
         role: "user",
         text: m.text || undefined,
         attachments: m.attachments,
-      };
+      });
+      continue;
+    }
+    // A run's preambles render as ONE merged "意图说明" card, at the first
+    // preamble's position (right after the thinking card); the others render
+    // nothing. Its text is complete by the time it is marked (the backend
+    // closes the message before the turn's first TOOL_CALL_START), so the
+    // card renders complete — no shimmer/spinner.
+    if (m.preamble && m.text.trim()) {
+      if (!preambleFirst.has(m.id)) continue;
+      out.push({
+        avatar: {src: DEFAULT_AVATAR},
+        id: m.id,
+        role: "assistant",
+        reasoning: toMergedPreambleReasoning(segPreambles.get(preambleSeg.get(m.id)!) ?? []),
+        showAvatar: avatarIds.has(m.id),
+        status: "complete" as const,
+      });
+      continue;
     }
     if (m.status === "streaming") {
-      return {
+      out.push({
         avatar: {src: DEFAULT_AVATAR},
         id: m.id,
         live: m.id === liveId,
         role: "assistant",
         // Before the first token: the "思考中..." shimmer + dots, like the
-        // template demo. While reasoning/narration is shown by the
-        // ChainOfThought, skip the shimmer so it doesn't duplicate content.
-        text: m.text || (m.reasoning.trim() || m.narration.length ? undefined : chatStrings.loading.thinking),
+        // template demo. While the thinking card is shown, skip the shimmer
+        // so it doesn't duplicate content.
+        text: m.text || (hasThinking(m) ? undefined : chatStrings.loading.thinking),
         sourceGroup: sourceGroups.get(m.id),
         reasoning: toUiReasoning(m),
         status: "streaming" as const,
-      };
+      });
+      continue;
     }
-    // The substantive answer carries the action row; the avatar follows
-    // avatarMessageIds (one per reply, on the opening block).
+    // Finalized (complete/error): one block per message — the consolidated
+    // thinking card (when present) plus the answer. The avatar follows
+    // avatarMessageIds (one per reply, on the opening block); the answer
+    // carries the action row.
     const hasText = Boolean(m.text.trim());
-    return {
+    out.push({
       avatar: {src: DEFAULT_AVATAR},
       id: m.id,
       role: "assistant",
@@ -726,8 +844,9 @@ export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
       reasoning: toUiReasoning(m),
       showAvatar: avatarIds.has(m.id),
       actions: hasText ? ("full" as const) : undefined,
-    };
-  });
+    });
+  }
+  return out;
 }
 
 export interface ThreadTodos {

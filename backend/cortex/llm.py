@@ -41,6 +41,10 @@ def _model(name: str) -> ChatOpenAI:
         api_key=config.MODEL_API_KEY,
         timeout=120.0,
         max_retries=1,
+        # Stream the final usage chunk so on_chat_model_end carries
+        # usage_metadata — the logs then show whether a "thinking with no
+        # answer" turn burned through its token budget (finish by length).
+        stream_usage=True,
     )
 
 

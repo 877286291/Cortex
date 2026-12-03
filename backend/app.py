@@ -41,6 +41,34 @@ async def health():
     return {"ok": True, "service": "cortex", "port": config.SERVER_PORT}
 
 
+@app.get("/debug/async-tasks")
+async def debug_async_tasks():
+    """Dump every live asyncio task's suspended stack.
+
+    Run-hang diagnostics: when a task waits forever on a future that never
+    resolves, the event loop sits idle in epoll and py-spy only shows the OS
+    threads — the suspended coroutine frames are invisible. ``Task.get_stack``
+    exposes exactly those frames.
+    """
+    import asyncio
+
+    out = []
+    for t in asyncio.all_tasks():
+        try:
+            # py3.10 Task.get_stack(limit=...) returns live frame objects
+            # with f_code/f_lineno/f_back (no f_filename).
+            frames = "\n".join(
+                f"    {f.f_code.co_filename.rsplit('/', 1)[-1]}:{f.f_lineno} in {f.f_code.co_name}"
+                for f in t.get_stack(limit=14)
+            )
+        except Exception as e:  # noqa: BLE001 - diagnostic endpoint
+            frames = f"    <stack unavailable: {e}>"
+        coro = getattr(t, "_coro", None)
+        name = getattr(coro, "__qualname__", "?") if coro is not None else "?"
+        out.append(f"task={t.get_name()} coro={name} done={t.done()}\n{frames}")
+    return {"count": len(out), "tasks": out}
+
+
 if __name__ == "__main__":
     import uvicorn
 

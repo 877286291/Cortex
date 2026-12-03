@@ -21,6 +21,10 @@ services:
     image: cortex-backend:latest
     container_name: cortex-backend
     restart: unless-stopped
+    # Allow py-spy/gdb to attach to the event loop for run-hang diagnostics
+    # (`py-spy dump --pid 1 --nonblocking`).
+    cap_add:
+      - SYS_PTRACE
     ports:
       - "4111:4111"
     environment:

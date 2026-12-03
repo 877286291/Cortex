@@ -18,16 +18,19 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import re
 import time
 import uuid
+
+_log = logging.getLogger("cortex.coordinator")
 from typing import AsyncIterator, Any, Optional
 
 from langchain_core.messages import (AIMessage, BaseMessage, HumanMessage, SystemMessage,
                                      ToolMessage)
-from langgraph.prebuilt import create_react_agent
+from langgraph.prebuilt import ToolNode, create_react_agent
 
-from .. import approval, command_safety, config, identity, llm
+from .. import approval, command_safety, config, files, identity, llm
 from ..tools import COORDINATOR_TOOLS
 from .auto_memory import fire_auto_remember
 from .context_compression import compact_messages, last_user_text, record_turn
@@ -35,6 +38,17 @@ from .prompts import build_prompt
 
 PROTO_VERSION = "1.0"
 RECURSION_LIMIT = 60
+
+# Sent when the model ends a turn with thinking only (no text, no tool
+# calls) — a recurring failure mode of thinking models in long agent
+# contexts (observed: 100s+ of reasoning, then an empty final message, so
+# the user gets a "思考了 N 秒" block with no answer). One re-run from the
+# exact state of the failed pass with this nudge recovers a real answer.
+_EMPTY_ANSWER_NUDGE = (
+    "你上一条回复只有思考过程，没有输出正文。"
+    "请基于以上完整上下文继续完成任务（必要时可调用工具），"
+    "并务必输出最终答复正文，不要只输出思考过程。"
+)
 
 
 def _fid() -> str:
@@ -66,6 +80,12 @@ async def _heartbeat(stream: AsyncIterator, interval: float = HEARTBEAT_S):
         try:
             async for ev in stream:
                 await q.put(("event", ev))
+        except Exception as exc:
+            # A broken stream must surface to the consumer as an error, not
+            # masquerade as a clean end — otherwise run() would finish the
+            # crashed run with RUN_FINISHED (no RUN_ERROR, no tool result)
+            # and the exception would be silently lost in this task.
+            await q.put(("error", exc))
         finally:
             await q.put(("end", None))
 
@@ -81,6 +101,8 @@ async def _heartbeat(stream: AsyncIterator, interval: float = HEARTBEAT_S):
             kind, ev = await q.get()
             if kind == "end":
                 break
+            if kind == "error":
+                raise ev
             yield ": keepalive\n\n" if kind == "hb" else ev
     finally:
         beater.cancel()
@@ -185,6 +207,49 @@ def request_stop(thread_id: str) -> None:
         flags[0] = True
 
 
+def _resolve_ref_candidate(
+    uid: str,
+    cand: str,
+    norm_index: dict[str, str],
+    root,
+) -> str | None:
+    """Turn the text after an '@' into a workspace-relative ref, or None.
+
+    ``cand`` runs to the next '@'/line break, so it usually trails free text
+    ("@docs/ 文件夹里有什么"). Resolution, in order:
+      1. the candidate IS the path (trailing whitespace stripped);
+      2. the path is a space-cut prefix of the candidate, compared
+         whitespace-insensitively — folder names may contain spaces (and the
+         user may have typed extra/missing ones);
+      3. the legacy no-space token, so an unknown ref still gets the
+         "路径无效" note exactly as before.
+    """
+    if not cand or cand[0].isspace():
+        return None
+    c = cand.rstrip()
+    if root is not None:
+        try:
+            abs_path = files.resolve_in_workspace(uid, c)
+        except ValueError:
+            abs_path = None
+        if abs_path is not None and abs_path != root and abs_path.exists():
+            return files.to_rel_path(root, abs_path)
+    cut = c
+    while True:
+        # a folder ref is serialized with a trailing "/" — strip it for the
+        # tree lookup (the tree stores bare relative paths)
+        base = cut.rstrip("/")
+        rel = norm_index.get("".join(base.split()))
+        if rel is not None:
+            return rel
+        i = base.rfind(" ")
+        if i <= 0:
+            break
+        cut = base[:i]
+    m = re.match(r"[\w.\-/]{1,128}", c)
+    return m.group(0) if m else None
+
+
 def _file_reference_note(lc_msgs: list[BaseMessage]) -> str:
     """Resolve @path references in user messages into inlined content.
 
@@ -194,20 +259,37 @@ def _file_reference_note(lc_msgs: list[BaseMessage]) -> str:
     file listing — is folded into the system prompt so the model sees it
     without an extra tool round-trip. Returns '' when no refs.
     """
-    from ..files import list_workspace_dir, read_text_file, resolve_in_workspace
+    from ..files import (
+        list_workspace_dir,
+        list_workspace_rel_paths,
+        read_text_file,
+        resolve_in_workspace,
+        to_rel_path,
+        workspace_root,
+    )
     from ..identity import user_id
     uid = user_id()
     if not uid or not lc_msgs:
         return ""
-    # \w is unicode in py3 str patterns, so CJK file names work; paths end at
-    # the first whitespace/punctuation (refs are embedded in free text).
-    ref_re = re.compile(r"@([\w.\-/]{1,128})")
+    # Candidate = text after an @ up to the next @ or line break. The real
+    # path may contain spaces (folder names), so it is resolved against the
+    # workspace in _resolve_ref_candidate instead of a character-class regex.
+    ref_re = re.compile(r"@([^\n@]+)")
+    try:
+        root = workspace_root(uid).resolve()
+    except Exception:
+        root = None
+    norm_index: dict[str, str] = {}
+    if root is not None:
+        for rel in list_workspace_rel_paths(uid):
+            norm_index.setdefault("".join(rel.split()), rel)
     refs: list[str] = []
     seen: set[str] = set()
     for m in lc_msgs:
         if isinstance(m, HumanMessage) and isinstance(m.content, str):
-            for ref in ref_re.findall(m.content):
-                if ref not in seen:
+            for cand in ref_re.findall(m.content):
+                ref = _resolve_ref_candidate(uid, cand, norm_index, root)
+                if ref and ref not in seen:
                     seen.add(ref)
                     refs.append(ref)
     if not refs:
@@ -262,6 +344,16 @@ def _skill_note(lc_msgs: list[BaseMessage]) -> str:
     return skills.skill_prompt_section(uid, last_user_text(lc_msgs) or "")
 
 
+def _tool_error_message(e: Exception) -> str:
+    """ToolNode error handler: turn a tool exception into the model's tool result.
+
+    The `Exception` annotation (see ToolNode._infer_handled_types) means every
+    tool error is handled this way — the run keeps going and the model sees
+    the failure and can retry with corrected arguments.
+    """
+    return f"工具执行失败（{type(e).__name__}）：{e}\n请检查参数后重试。"
+
+
 async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str]:
     """Yield AG-UI SSE frames for one run, streaming live from the LangGraph agent."""
     # System prompt reads the acting user via the contextvar set by the route.
@@ -279,7 +371,14 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
     full = [system, *lc_msgs]
     compacted = await compact_messages(full, thread_id)
 
-    graph = create_react_agent(llm.main_model(), COORDINATOR_TOOLS)
+    # Tools run behind an error handler: a tool that raises (bad path, file
+    # gone mid-run, ...) returns the error to the model as its tool result so
+    # the agent can fix the call and continue, instead of the exception
+    # escaping the graph and killing the whole run mid-stream.
+    graph = create_react_agent(
+        llm.main_model(),
+        ToolNode(COORDINATOR_TOOLS, handle_tool_errors=_tool_error_message),
+    )
 
     cancel_flag = register_cancel(thread_id)  # shared with request_stop()
 
@@ -288,12 +387,24 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
 
     state = {
         "text_id": None, "last_text_id": None, "reasoning_id": None, "final_text": "",
+        "last_output_empty": False,
         # Wall-clock timing of the current reasoning block (epoch ms) so the
         # client — live AND on agent/connect replay — can show the real
         # "思考了 N 秒" instead of timing the instant replay.
         "reasoning_started_at": None,
         "reasoning_first_at": None, "reasoning_last_end_at": None,
         "reasoning_parts": [],
+        # Per-turn reasoning segments (the model thinks once per ReAct
+        # turn): each closed block appends {text, startedAt, endedAt}.
+        # Persisted with the turn so agent/connect replay after a backend
+        # restart restores ONE thinking block per turn (the client renders
+        # one card per round) instead of one crammed blob.
+        "reasoning_segments": [],
+        "reasoning_block_parts": [],
+        # Id of the reasoning block closed by the CURRENT model turn,
+        # stamped on this turn's TOOL_CALL_START frames (reasoningBlockId)
+        # so the client folds the turn's preamble into the right card.
+        "turn_reasoning_id": None,
     }
 
     def _text_end():
@@ -307,12 +418,20 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
         if state["reasoning_id"] is not None:
             mid = state["reasoning_id"]
             state["reasoning_id"] = None
+            state["turn_reasoning_id"] = mid
             ev = {"type": "REASONING_END", "messageId": mid}
             started = state["reasoning_started_at"]
             if started is not None:
                 ended = int(time.time() * 1000)
                 state["reasoning_started_at"] = None
                 state["reasoning_last_end_at"] = ended
+                # Keep this turn's block as its own segment (per-turn
+                # replay + the client's per-round thinking cards).
+                text = "".join(state["reasoning_block_parts"]).strip()
+                if text:
+                    state["reasoning_segments"].append(
+                        {"text": text, "startedAt": started, "endedAt": ended})
+                state["reasoning_block_parts"] = []
                 ev["metadata"] = {"reasoningStartedAt": started, "reasoningEndedAt": ended,
                                   "reasoningDurationMs": max(0, ended - started)}
             return frame(ev)
@@ -337,11 +456,34 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
 
     succeeded = False
     try:
-        # _heartbeat keeps the SSE alive while a tool blocks (approval waits can
-        # idle the stream for minutes); it also lets stop() land within ~10s.
-        async for ev in _heartbeat(graph.astream_events(
-                {"messages": compacted}, version="v2",
-                config={"recursion_limit": RECURSION_LIMIT})):
+        # The run's message state as it grows (input + every model turn and
+        # tool result, captured from the events below). If the model ends the
+        # pass with an empty answer, the nudge pass continues from EXACTLY
+        # this state — it keeps every file the agent already read.
+        run_msgs: list[BaseMessage] = list(compacted)
+
+        async def _pass(msgs: list[BaseMessage]):
+            # _heartbeat keeps the SSE alive while a tool blocks (approval
+            # waits can idle the stream for minutes); it also lets stop()
+            # land within ~10s.
+            async for ev in _heartbeat(graph.astream_events(
+                    {"messages": msgs}, version="v2",
+                    config={"recursion_limit": RECURSION_LIMIT})):
+                yield ev
+
+        async def _run_passes():
+            async for ev in _pass(compacted):
+                yield ev
+            # Empty-answer recovery: the model closed its turn with thinking
+            # only (no text, no tool calls). Re-run once from the failed
+            # pass's state with a nudge; if that pass also ends empty the
+            # check after the loop raises.
+            if not cancel_flag[0] and state["last_output_empty"]:
+                state["last_output_empty"] = False
+                async for ev in _pass(run_msgs + [HumanMessage(content=_EMPTY_ANSWER_NUDGE)]):
+                    yield ev
+
+        async for ev in _run_passes():
             if cancel_flag[0]:
                 rend = _reasoning_end()
                 if rend:
@@ -367,6 +509,7 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
                 if rc:
                     if state["reasoning_id"] is None:
                         state["reasoning_id"] = _fid()
+                        state["reasoning_block_parts"] = []  # fresh turn block
                         now_ms = int(time.time() * 1000)
                         state["reasoning_started_at"] = now_ms
                         if state["reasoning_first_at"] is None:
@@ -374,6 +517,7 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
                         yield frame({"type": "REASONING_START", "messageId": state["reasoning_id"],
                                      "metadata": {"reasoningStartedAt": now_ms}})
                     state["reasoning_parts"].append(rc)
+                    state["reasoning_block_parts"].append(rc)
                     yield frame({"type": "REASONING_CONTENT", "messageId": state["reasoning_id"],
                                  "delta": rc})
                 content = getattr(chunk, "content", "")
@@ -399,6 +543,24 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
                     yield _text_end()
                     state["text_id"] = None
                 state["final_text"] = text or state["final_text"]
+                # A model output with neither text nor tool calls ends the
+                # ReAct loop having given the user NOTHING — the run would
+                # "succeed" with a silent empty turn (no answer, and the
+                # durable record keeps a ghost turn that replays as a stuck
+                # empty bubble). Remember it so the end of the run can fail
+                # loudly instead.
+                state["last_output_empty"] = not (
+                    (text or "").strip() or getattr(out, "tool_calls", None))
+                # Grow the run's message state (for the empty-answer nudge)
+                # and log enough to diagnose "thinking with no answer":
+                # content size, tool count and token usage per model turn.
+                run_msgs.append(out)
+                _log.info(
+                    "agent turn end: thread=%s content=%dB tools=%d usage=%s",
+                    thread_id, len(text or ""),
+                    len(getattr(out, "tool_calls", None) or []),
+                    getattr(out, "usage_metadata", None),
+                )
                 for tc in getattr(out, "tool_calls", None) or []:
                     tcid = tc.get("id") or _fid()
                     name = tc.get("name") or ""
@@ -410,7 +572,12 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
                     # agent/connect, the duration survives a page refresh.
                     yield frame({"type": "TOOL_CALL_START", "toolCallId": tcid,
                                  "toolCallName": name, "parentMessageId": parent,
-                                 "metadata": {"reasoningStartedAt": int(time.time() * 1000)}})
+                                 "metadata": {"reasoningStartedAt": int(time.time() * 1000),
+                                              # The turn's just-closed reasoning block
+                                              # (None when the turn emitted no reasoning):
+                                              # the client folds this turn's preamble
+                                              # into THAT round's thinking card.
+                                              "reasoningBlockId": state["turn_reasoning_id"]}})
                     yield frame({"type": "TOOL_CALL_ARGS", "toolCallId": tcid,
                                  "delta": json.dumps(tc.get("args", {}), ensure_ascii=False)})
                     yield frame({"type": "TOOL_CALL_END", "toolCallId": tcid})
@@ -433,8 +600,25 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
                         approval.register(identity.user_id(), thread_id, tcid, name, tc_args)
                         yield frame({"type": "TOOL_QUESTION_REQUEST", "toolCallId": tcid,
                                      "toolCallName": name, "args": tc_args})
+                # Next model turn must not re-stamp THIS turn's reasoning block.
+                state["turn_reasoning_id"] = None
+            elif et == "on_tool_error" and node == "tools":
+                # The tool raised; the ToolNode's error handler feeds the
+                # failure back to the model (the run continues) but langgraph
+                # emits no on_tool_end for it. Mirror the error as the call's
+                # result so the recorded frame history stays a complete
+                # call/result pair (replayed to the model on the next turn)
+                # and the client's tool entry doesn't dangle without output.
+                tdata = ev.get("data") or {}
+                tcid = tdata.get("tool_call_id") or ""
+                if tcid:
+                    yield frame({"type": "TOOL_CALL_RESULT", "messageId": _fid(),
+                                 "toolCallId": tcid,
+                                 "content": f"工具执行失败：{tdata.get('error')}",
+                                 "role": "tool"})
             elif et == "on_tool_end" and node == "tools":
                 out = ev["data"].get("output")
+                run_msgs.append(out)  # keep tool results for the nudge pass
                 tcid = getattr(out, "tool_call_id", "") or ""
                 tool_name = getattr(out, "name", "") or ""
                 content = getattr(out, "content", "")
@@ -462,6 +646,12 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
                     yield frame({"type": "TODO_UPDATE",
                                  "todos": raw_content["todos"],
                                  "remaining": raw_content.get("remaining", 0)})
+        # The loop ended because the model's last output had no tool calls —
+        # if it had no text either, the user received a silent empty turn.
+        # Raise so the existing error path emits RUN_ERROR (and the turn is
+        # NOT recorded — the question stays clean for a one-click retry).
+        if state["last_output_empty"]:
+            raise RuntimeError("模型返回了空回复，请重试")
         end = _text_end()
         if end:
             yield end
@@ -489,14 +679,22 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
     if succeeded:
         uid = identity.user_id()
         user_text = last_user_text(lc_msgs)
-        # Best-effort conversation record (mirrors the record hook in the old
-        # backend). The run's reasoning + its wall-clock bounds are persisted
-        # too, so agent/connect replay (after a refresh or restart) restores
-        # the thinking block with its real duration.
-        await record_turn(uid, thread_id, user_text, state["final_text"],
-                          reasoning="".join(state["reasoning_parts"]) or None,
-                          reasoning_started_at=state["reasoning_first_at"],
-                          reasoning_ended_at=state["reasoning_last_end_at"])
-        # Best-effort automatic long-term memory: capture durable personal facts
-        # into USER.md in the background (non-blocking, failures logged only).
-        fire_auto_remember(uid, user_text)
+        # A regenerate run re-answers an EXISTING user turn: recording it
+        # again would duplicate the user bubble in durable replay and
+        # re-fire auto-memory on identical text. (The replaced reply's
+        # frame-history cleanup lives in agui_bridge.drop_last_run.)
+        if not run_input.get("regenerate"):
+            # Best-effort conversation record (mirrors the record hook in the
+            # old backend). The run's reasoning + its wall-clock bounds are
+            # persisted too, so agent/connect replay (after a refresh or
+            # restart) restores the thinking block with its real duration.
+            await record_turn(uid, thread_id, user_text, state["final_text"],
+                              reasoning="".join(state["reasoning_parts"]) or None,
+                              reasoning_started_at=state["reasoning_first_at"],
+                              reasoning_ended_at=state["reasoning_last_end_at"],
+                              reasoning_segments=[s for s in state["reasoning_segments"]
+                                                  if s.get("text")] or None)
+            # Best-effort automatic long-term memory: capture durable personal
+            # facts into USER.md in the background (non-blocking, failures
+            # logged only).
+            fire_auto_remember(uid, user_text)

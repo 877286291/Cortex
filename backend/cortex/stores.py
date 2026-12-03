@@ -241,13 +241,11 @@ def read_facts_sync(user_id: str) -> list[dict]:
 
 
 # ── Conversation history (conversations.jsonl) ──────────────────────────────
+# No truncation caps: text and reasoning are persisted in full. The durable
+# record is the agent/connect replay source after a restart, so any cap here
+# silently degraded replayed conversations (long replies cut mid-sentence,
+# thinking blocks cut at a fixed length).
 _CONV_FILE = "conversations.jsonl"
-CONV_MAX_FILE_BYTES = 2 * 1024 * 1024
-CONV_MAX_RECORDS = 4000
-CONV_MAX_TEXT = 2000
-# Reasoning is verbose raw chain-of-thought; cap it (the UI clamps display
-# anyway) so one long-thinking run can't dominate the 2MB conversation file.
-CONV_MAX_REASONING = 8000
 CONV_MAX_RESULT_BYTES = 1024 * 1024
 
 _dedupe: dict[str, float] = {}
@@ -274,15 +272,15 @@ def _clamp(s: str) -> str:
     # Keep interior whitespace/newlines: the durable text doubles as the
     # agent/connect replay source after a restart, and markdown (tables,
     # code blocks) renders correctly only with its line structure intact.
-    t = (s or "").strip()
-    return t[:CONV_MAX_TEXT]
+    return (s or "").strip()
 
 
 def record_conversation(user_id: str, thread_id=None, user_text=None, assistant_text=None,
-                        reasoning=None, reasoning_started_at=None, reasoning_ended_at=None) -> None:
+                        reasoning=None, reasoning_started_at=None, reasoning_ended_at=None,
+                        reasoning_segments=None) -> None:
     user_text = _clamp(user_text or "")
     assistant_text = _clamp(assistant_text or "")
-    reasoning = (reasoning or "").strip()[:CONV_MAX_REASONING]
+    reasoning = (reasoning or "").strip()
     if not user_text and not assistant_text and not reasoning:
         return
     try:
@@ -305,15 +303,17 @@ def record_conversation(user_id: str, thread_id=None, user_text=None, assistant_
             rec["reasoningStartedAt"] = int(reasoning_started_at)
         if reasoning_ended_at:
             rec["reasoningEndedAt"] = int(reasoning_ended_at)
+        # Per-turn reasoning blocks: agent/connect replay (after a restart)
+        # rebuilds one REASONING block per model turn, so the client shows
+        # one thinking card per round instead of one crammed blob.
+        if reasoning_segments:
+            rec["reasoningSegments"] = reasoning_segments
         lines.append(json.dumps(rec, ensure_ascii=False))
     if not lines:
         return
     try:
-        size = p.stat().st_size if p.exists() else 0
-        if size + sum(len(l) for l in lines) > CONV_MAX_FILE_BYTES:
-            old = [l for l in p.read_text(encoding="utf8").split("\n") if l]
-            keep = old[-(CONV_MAX_RECORDS // 2):]
-            p.write_text("\n".join(keep) + "\n", encoding="utf8")
+        # No size-based eviction: the file grows with usage and old turns are
+        # kept verbatim (replay must not lose early history).
         with p.open("a", encoding="utf8") as f:
             f.write("\n".join(lines) + "\n")
     except Exception:
@@ -356,7 +356,8 @@ def thread_turns(user_id: str, thread_id: str, limit: int = 400) -> list[dict]:
                 turns.append({"role": role, "text": text, "t": e.get("t") or 0,
                               "reasoning": reasoning,
                               "reasoningStartedAt": e.get("reasoningStartedAt") or 0,
-                              "reasoningEndedAt": e.get("reasoningEndedAt") or 0})
+                              "reasoningEndedAt": e.get("reasoningEndedAt") or 0,
+                              "reasoningSegments": e.get("reasoningSegments") or []})
         return turns[-limit:]
     except Exception:
         return []
@@ -367,7 +368,7 @@ def recent_user_texts(user_id: str, days: int = 14, max_msgs: int = 25,
     """The user's own messages, newest first, recorded within the last ``days`` days.
 
     Used to personalize the new-chat starter prompts. Tails at most ``max_bytes``
-    of the JSONL so a cold page load never reads the whole (up to 2MB) history.
+    of the JSONL so a cold page load never reads the whole history.
     """
     try:
         p = _conv_path(user_id)

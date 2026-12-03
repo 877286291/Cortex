@@ -1,18 +1,47 @@
 "use client";
 
+import {Pencil} from "@gravity-ui/icons";
+
+import {useCallback} from "react";
+
 import {ChatMessageActions} from "@heroui-pro/react";
 
 import {chatStrings} from "../i18n/strings";
 
 interface MessageActionsProps {
   variant: "full" | "minimal";
+  /** The message text the Copy button writes to the clipboard. */
+  text: string;
+  /** Regenerate the reply — omit to hide the button (offered only on the
+   *  thread's last assistant turn). */
+  onRegenerate?: () => void;
+  /** Edit the user message (re-fills the composer) — user bubbles only. */
+  onEdit?: () => void;
 }
 
-export function MessageActions({variant}: MessageActionsProps) {
+export function MessageActions({variant, text, onRegenerate, onEdit}: MessageActionsProps) {
+  // The preset buttons are presentation-only: the copy is done here (the
+  // component only animates its own check mark on press).
+  const handleCopy = useCallback(() => {
+    void navigator.clipboard
+      .writeText(text)
+      .catch(() => undefined); // clipboard unavailable (insecure context) — ignore
+  }, [text]);
+
   return (
     <ChatMessageActions>
+      {onEdit ? (
+        <ChatMessageActions.Action
+          aria-label={chatStrings.actions.edit}
+          onPress={onEdit}
+          tooltip={chatStrings.actions.edit}
+        >
+          <Pencil className="size-4" />
+        </ChatMessageActions.Action>
+      ) : null}
       <ChatMessageActions.Copy
         aria-label={chatStrings.actions.copy}
+        onPress={handleCopy}
         tooltip={chatStrings.actions.copy}
       />
       {variant === "full" ? (
@@ -25,16 +54,19 @@ export function MessageActions({variant}: MessageActionsProps) {
             aria-label={chatStrings.actions.thumbsDown}
             tooltip={chatStrings.actions.thumbsDown}
           />
-          <ChatMessageActions.Regenerate
-            aria-label={chatStrings.actions.regenerate}
-            tooltip={chatStrings.actions.regenerate}
+          {onRegenerate ? (
+            <ChatMessageActions.Regenerate
+              aria-label={chatStrings.actions.regenerate}
+              onPress={onRegenerate}
+              tooltip={chatStrings.actions.regenerate}
+            />
+          ) : null}
+          <ChatMessageActions.Menu
+            aria-label={chatStrings.actions.menu}
+            tooltip={chatStrings.actions.menuTooltip}
           />
         </>
       ) : null}
-      <ChatMessageActions.Menu
-        aria-label={chatStrings.actions.menu}
-        tooltip={chatStrings.actions.menuTooltip}
-      />
     </ChatMessageActions>
   );
 }
