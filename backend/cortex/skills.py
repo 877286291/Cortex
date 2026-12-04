@@ -29,10 +29,17 @@ Each ``SKILL.md`` is markdown with a small YAML-style frontmatter::
 Invoking a skill needs no new tool: when the last user message starts with
 ``/<name>``, the coordinator folds the skill's body into the system prompt
 (``skill_prompt_section``) and the model follows it for that turn.
+
+Skills may ship helper files (e.g. a ``prompts/`` dir) next to SKILL.md. The
+hidden stores are outside the user's workspace and therefore invisible to the
+agent's file/exec tools, so on activation the skill's files are mirrored into
+the workspace's hidden ``.skills/<name>/`` dir (``sync_skill_to_workspace``)
+and the injected note tells the model where to find them.
 """
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 from dataclasses import dataclass, replace
@@ -64,6 +71,12 @@ MAX_SHARED_SKILL_BYTES = 5 * 1024 * 1024
 
 #: Publisher metadata stored next to a shared skill's SKILL.md.
 SHARED_META_FILE = ".publish.json"
+
+#: Workspace dir where an invoked skill's files are mirrored so the agent's
+#: workspace tools (read/glob/exec) can reach them. Hidden from the UI file
+#: tree (workspace_sandbox._skip_dir); the legacy skills/ migration skips dot
+#: dirs, so this can never be swept up by it.
+WS_SKILLS_DIRNAME = ".skills"
 
 BUILTIN_DIR = Path(__file__).parent / "builtin_skills"
 
@@ -497,6 +510,7 @@ def uninstall_skill(uid: str, name: str) -> None:
     if not dst.is_dir() or not (dst / "SKILL.md").is_file():
         raise FileNotFoundError(f"你还没有安装技能 /{n}")
     shutil.rmtree(dst, ignore_errors=True)
+    _drop_workspace_copy(uid, n)
 
 
 def _skill_dir_files(d: Path) -> list[tuple[str, bytes]]:
@@ -567,6 +581,7 @@ def delete_skill(uid: str, name: str) -> None:
     if not dst.is_dir() or not (dst / "SKILL.md").is_file():
         raise FileNotFoundError(f"你没有技能 /{n}")
     shutil.rmtree(dst, ignore_errors=True)
+    _drop_workspace_copy(uid, n)
 
 
 # ── My-skills CRUD (agent tool + Explore edit/upload endpoints) ────────────
@@ -587,15 +602,29 @@ def _render_skill_md(name: str, description: str, category: Optional[str], body:
 
 
 def get_my_skill_content(uid: str, name: str) -> dict:
-    """Full editable content of one of the user's own skills (Explore 编辑)."""
+    """Full editable content of one of the user's own skills (Explore 编辑).
+
+    ``files`` lists the skill's helper files (relative paths, SKILL.md
+    excluded) so the agent knows what ships with the skill.
+    """
     n = _validate_name(name)
-    md = my_skills_root(uid) / n / "SKILL.md"
+    d = my_skills_root(uid) / n
+    md = d / "SKILL.md"
     if not md.is_file():
         raise FileNotFoundError(f"你没有技能 /{n}")
     s = parse_skill_md(md.read_text(encoding="utf-8", errors="strict"), source="custom")
     if s is None:
         raise ValueError(f"技能 /{n} 格式不正确，无法读取")
-    return {"name": s.name, "description": s.description, "category": s.category, "body": s.body}
+    try:
+        helper_files = sorted(
+            f.relative_to(d).as_posix()
+            for f in d.rglob("*")
+            if f.is_file() and f.name not in ("SKILL.md", SHARED_META_FILE)
+        )
+    except OSError:
+        helper_files = []
+    return {"name": s.name, "description": s.description, "category": s.category,
+            "body": s.body, "files": helper_files}
 
 
 def _write_my_skill(uid: str, name: str, description: str, category: Optional[str], body: str) -> Skill:
@@ -696,6 +725,88 @@ def format_skill_list(skills: list[Skill], limit: int = 20) -> str:
     return "、".join(f"/{s.name}（{s.description}）" for s in skills[:limit])
 
 
+def _skill_dir_on_disk(uid: str, skill: Skill) -> Optional[Path]:
+    """The skill's directory in the hidden store (or the builtin dir); None when
+    it has vanished (deleted mid-session). Falls back to a case-insensitive
+    match (resolve_skill tolerates case drift)."""
+    if skill.source == "builtin":
+        d = BUILTIN_DIR / skill.name
+        return d if d.is_dir() else None
+    try:
+        root = my_skills_root(uid) if skill.source == "custom" else installed_root(uid)
+    except ValueError:
+        return None
+    d = root / skill.name
+    if d.is_dir():
+        return d
+    try:
+        for entry in sorted(root.iterdir()):
+            if entry.is_dir() and entry.name.lower() == skill.name.lower():
+                return entry
+    except OSError:
+        pass
+    return None
+
+
+def sync_skill_to_workspace(uid: str, skill: Skill) -> Optional[tuple[str, list[str]]]:
+    """Mirror the skill's files into the user's workspace so the agent's
+    workspace tools can read them — the hidden skill stores are outside
+    ``~/.cortex/workspaces/<uid>`` and invisible to read/glob/exec.
+
+    Returns ``(workspace-relative dir, helper relpaths)`` when the skill ships
+    helper files (anything besides SKILL.md); None for body-only skills or on
+    any failure (best-effort: a failed mirror must never break activation).
+    Idempotent — unchanged files are not rewritten, and stale files (removed
+    from the skill since the last sync) are pruned.
+    """
+    try:
+        src = _skill_dir_on_disk(uid, skill)
+        if src is None:
+            return None
+        src_files = dict(_skill_dir_files(src))
+        helpers = sorted(rel for rel in src_files if rel != "SKILL.md")
+        if not helpers:
+            return None
+        dst = files.workspace_root(uid) / WS_SKILLS_DIRNAME / skill.name
+        dst.mkdir(parents=True, exist_ok=True)
+        # prune stale files (skill edited / re-uploaded since the last sync)
+        for f in sorted(dst.rglob("*")):
+            if not f.is_file():
+                continue
+            try:
+                rel = f.relative_to(dst).as_posix()
+            except ValueError:
+                continue
+            if rel not in src_files:
+                f.unlink(missing_ok=True)
+        for d in sorted((p for p in dst.rglob("*") if p.is_dir()),
+                        key=lambda p: len(p.parts), reverse=True):
+            try:
+                d.rmdir()
+            except OSError:
+                pass
+        for rel, data in src_files.items():
+            target = dst / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if not target.is_file() or target.read_bytes() != data:
+                tmp = target.with_name(target.name + ".tmp-sync")
+                tmp.write_bytes(data)
+                os.replace(tmp, target)
+        return f"{WS_SKILLS_DIRNAME}/{skill.name}", helpers
+    except (OSError, ValueError):
+        return None
+
+
+def _drop_workspace_copy(uid: str, name: str) -> None:
+    """Remove the workspace mirror of a skill (best-effort, on delete/uninstall)."""
+    try:
+        d = files.workspace_root(uid) / WS_SKILLS_DIRNAME / name
+        if d.is_dir():
+            shutil.rmtree(d, ignore_errors=True)
+    except (ValueError, OSError):
+        pass
+
+
 def skill_prompt_section(uid: str, user_text: str) -> str:
     """System-prompt section for a ``/<skill>`` command in the latest user message.
 
@@ -718,10 +829,24 @@ def skill_prompt_section(uid: str, user_text: str) -> str:
             "或询问用户是否希望把某套流程创建为新技能（见 skills 工具说明）。"
         )
     args_line = f"用户参数：{args}" if args else "用户参数：无（技能说明本身即任务）"
-    return (
+    note = (
         "\n\n# 激活的技能（用户通过指令调用，本轮必须遵循）\n"
         f"技能：/{skill.name} —— {skill.description}\n"
         f"{args_line}\n"
         "技能指令如下，严格按其步骤与输出格式执行；用户参数与技能说明冲突时，以用户参数为准：\n\n"
         f"{skill.body}"
     )
+    synced = sync_skill_to_workspace(uid, skill)
+    if synced is not None:
+        ws_dir, helpers = synced
+        shown = helpers[:40]
+        listing = "\n".join(f"- {ws_dir}/{h}" for h in shown)
+        if len(helpers) > 40:
+            listing += f"\n- …（共 {len(helpers)} 个文件，仅列前 40）"
+        note += (
+            f"\n\n该技能自带附件文件，已同步到工作区 `{ws_dir}/`（工作区相对路径，"
+            "read/glob/exec 均可按此路径访问；技能指令中出现的 prompts/ 等相对路径，"
+            "请以该目录为基准拼接后再读取）：\n"
+            f"{listing}"
+        )
+    return note

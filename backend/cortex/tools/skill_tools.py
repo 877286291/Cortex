@@ -23,6 +23,9 @@ async def get_skill(name: str) -> dict:
     """Read one of the user's OWN skills (name / description / category / full instruction
     body). Call this BEFORE save_skill when MODIFYING an existing skill, to get the current
     content. Only the user's own skills are readable here (not builtin or installed ones).
+    The result also lists ``files`` — helper files shipped with the skill (relative paths
+    like prompts/a.md); when the skill is invoked via /<name> they are synced into the
+    workspace under ``.skills/<name>/`` and can be read with the read tool from there.
 
     Args:
         name: Exact skill name as listed (e.g. 周报助手 or my-skill; case preserved).

@@ -729,7 +729,9 @@ FILE_READ_MAX = 200 * 1024
 
 
 def _skip_dir(name: str) -> bool:
-    return name in {"node_modules", ".git", ".cache", ".npm", ".local"}
+    # .skills: mirrored skill helper files (see skills.sync_skill_to_workspace) —
+    # kept out of the tree so it stays user-files-only.
+    return name in {"node_modules", ".git", ".cache", ".npm", ".local", ".skills"}
 
 
 async def list_tree(user_id: str, depth: int = TREE_MAX_DEPTH) -> dict:

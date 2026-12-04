@@ -659,3 +659,102 @@ def test_upload_my_skill(shared_env):
         S.upload_my_skill("u1", "up4", [("../evil.md", b"x")])
     for n in ("up2", "up3", "up4"):
         assert not (ms["u1"] / n).exists()
+
+
+# ── helper-file sync into the workspace (.skills/<name>/) ──────────────────
+
+def test_sync_mirrors_helper_files_and_notes_path(shared_env):
+    _, ws, _, ms = shared_env
+    d = _seed(ms["u1"], "oa-skill", body="先读 prompts/a.md 再作答", helper=("prompts/a.md", "模板 A"))
+    (d / "meta.txt").write_text("附件", encoding="utf-8")
+
+    note = S.skill_prompt_section("u1", "/oa-skill 案例8")
+    assert "先读 prompts/a.md 再作答" in note
+    assert ".skills/oa-skill" in note
+    assert ".skills/oa-skill/prompts/a.md" in note
+    assert ".skills/oa-skill/meta.txt" in note
+
+    base = ws["u1"] / S.WS_SKILLS_DIRNAME / "oa-skill"
+    assert (base / "prompts" / "a.md").read_text(encoding="utf-8") == "模板 A"
+    assert (base / "meta.txt").read_text(encoding="utf-8") == "附件"
+    assert (base / "SKILL.md").is_file()  # mirrored too, for reference
+
+
+def test_sync_is_idempotent_and_prunes_stale(shared_env):
+    _, ws, _, ms = shared_env
+    d = _seed(ms["u1"], "sync-skill", helper=("a.md", "v1"))
+    (d / "refs" / "keep.md").parent.mkdir(parents=True)
+    (d / "refs" / "keep.md").write_text("keep", encoding="utf-8")
+    base = ws["u1"] / S.WS_SKILLS_DIRNAME / "sync-skill"
+
+    S.sync_skill_to_workspace("u1", S.resolve_skill("u1", "sync-skill"))
+    assert (base / "a.md").read_text(encoding="utf-8") == "v1"
+    assert (base / "refs" / "keep.md").read_text(encoding="utf-8") == "keep"
+
+    # re-sync: unchanged files are fine; changed / added / removed are followed
+    (d / "a.md").write_text("v2", encoding="utf-8")
+    (d / "new.md").write_text("new", encoding="utf-8")
+    (d / "refs" / "keep.md").unlink()
+    S.sync_skill_to_workspace("u1", S.resolve_skill("u1", "sync-skill"))
+    assert (base / "a.md").read_text(encoding="utf-8") == "v2"
+    assert (base / "new.md").read_text(encoding="utf-8") == "new"
+    assert not (base / "refs").exists()  # emptied subdirs are pruned
+
+
+def test_sync_skips_meta_file(shared_env):
+    _, ws, _, ms = shared_env
+    d = _seed(ms["u1"], "meta-skill", helper=("a.md", "x"))
+    (d / S.SHARED_META_FILE).write_text("{}", encoding="utf-8")
+    S.sync_skill_to_workspace("u1", S.resolve_skill("u1", "meta-skill"))
+    base = ws["u1"] / S.WS_SKILLS_DIRNAME / "meta-skill"
+    assert not (base / S.SHARED_META_FILE).exists()
+    assert (base / "a.md").is_file()
+
+
+def test_sync_noop_for_body_only_skill(shared_env):
+    _, ws, _, ms = shared_env
+    _seed(ms["u1"], "plain-skill")
+    note = S.skill_prompt_section("u1", "/plain-skill 干活")
+    assert "激活的技能" in note
+    assert S.WS_SKILLS_DIRNAME not in note
+    assert not (ws["u1"] / S.WS_SKILLS_DIRNAME).exists()
+
+
+def test_sync_builtin_skill_helpers(tmp_path, monkeypatch):
+    builtin = tmp_path / "builtins"
+    (builtin / "deep-research" / "scripts").mkdir(parents=True)
+    (builtin / "deep-research" / "SKILL.md").write_text(
+        _skill_md("deep-research", "调研", "步骤"), encoding="utf-8")
+    (builtin / "deep-research" / "scripts" / "run.py").write_text("print(1)\n", encoding="utf-8")
+    monkeypatch.setattr(S, "BUILTIN_DIR", builtin)
+    monkeypatch.setattr(S.files, "workspace_root", lambda uid: tmp_path / "ws")
+    monkeypatch.setattr(S.config, "MY_SKILLS_DIR", tmp_path / "myskills")
+    S.clear_cache()
+    try:
+        note = S.skill_prompt_section("u1", "/deep-research 主题")
+        assert ".skills/deep-research" in note
+        assert (tmp_path / "ws" / ".skills" / "deep-research" / "scripts" / "run.py").is_file()
+    finally:
+        S.clear_cache()
+
+
+def test_delete_skill_removes_workspace_copy(shared_env):
+    _, ws, _, ms = shared_env
+    _seed(ms["u1"], "del-skill", helper=("a.md", "x"))
+    S.sync_skill_to_workspace("u1", S.resolve_skill("u1", "del-skill"))
+    base = ws["u1"] / S.WS_SKILLS_DIRNAME / "del-skill"
+    assert base.is_dir()
+    S.delete_skill("u1", "del-skill")
+    assert not base.exists()
+
+
+def test_uninstall_skill_removes_workspace_copy(shared_env):
+    _, ws, _, ms = shared_env
+    _seed(ms["u1"], "team-skill", helper=("a.md", "x"))
+    S.publish_skill("u1", "team-skill", "张三")
+    S.install_skill("u2", "team-skill")
+    S.sync_skill_to_workspace("u2", S.resolve_skill("u2", "team-skill"))
+    base = ws["u2"] / S.WS_SKILLS_DIRNAME / "team-skill"
+    assert (base / "a.md").is_file()
+    S.uninstall_skill("u2", "team-skill")
+    assert not base.exists()
