@@ -41,6 +41,13 @@ export type ChatMessageReasoningStep = {
 
 export type ChatMessageReasoning = {
   defaultExpanded?: boolean;
+  /**
+   * True while the card's steps can still grow (the merged "意图说明" card of
+   * an in-flight run — one more step lands per ReAct turn). Drives the scroll
+   * behavior: opening the card lands on the newest step, and the box follows
+   * new steps while the user is at the tail.
+   */
+  growing?: boolean;
   steps: readonly ChatMessageReasoningStep[];
   trigger: string;
 };

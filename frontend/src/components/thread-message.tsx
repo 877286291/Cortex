@@ -186,17 +186,41 @@ function renderSource(source: ChatMessageSource, key: string) {
  * clamped to a short scrollable box (auto-following the tail while
  * streaming) instead of dumping the whole trace and pushing the rest of
  * the page away.
+ *
+ * Two kinds of content keep growing: the live reasoning trace (streaming)
+ * and the merged "意图说明" card of an in-flight run (a new step per ReAct
+ * turn, flagged `growing`). While either grows: opening the card lands on
+ * the NEWEST step (not the first), and the box follows new content as long
+ * as the user is at the tail — scrolling up to read an older step pauses
+ * the follow.
  */
-function ReasoningContent({reasoning, streaming}: {reasoning: ChatMessageReasoning; streaming: boolean}) {
+function ReasoningContent({
+  reasoning,
+  streaming,
+  expanded,
+}: {
+  reasoning: ChatMessageReasoning;
+  streaming: boolean;
+  expanded: boolean;
+}) {
   const boxRef = useRef<HTMLDivElement>(null);
+  const wasExpanded = useRef(false);
+  const following = streaming || reasoning.growing === true;
 
   useLayoutEffect(() => {
     const el = boxRef.current;
-    if (!el || !streaming) return;
-    // Follow the live reasoning only while the user is at the tail.
+    const justOpened = expanded && !wasExpanded.current;
+    wasExpanded.current = expanded;
+    if (!el || !following) return;
+    if (justOpened) {
+      // Freshly opened: land on the newest step, not the first.
+      el.scrollTop = el.scrollHeight;
+      return;
+    }
+    // Follow the live content only while the user is at the tail.
     const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
     if (nearBottom) el.scrollTop = el.scrollHeight;
-  }, [reasoning.steps, streaming]);
+  }, [reasoning.steps, following, expanded]);
 
   return (
     <div ref={boxRef} className="max-h-60 w-full overflow-y-auto overscroll-contain">
@@ -250,6 +274,14 @@ function StreamingMarkdown({text}: {text: string}) {
 }
 
 export function ThreadMessage({message, onRegenerate, onEdit, tight}: ThreadMessageProps) {
+  // The Reasoning Disclosure is uncontrolled (defaultExpanded); track its
+  // expanded state so the content box can land on the newest step when the
+  // user opens a still-growing card (e.g. "意图说明" mid-run). Must run
+  // before the early returns below (hooks can't follow a conditional return).
+  const [reasoningExpanded, setReasoningExpanded] = useState(
+    message.reasoning?.defaultExpanded ?? false,
+  );
+
   // A streaming block that has produced no visible content yet (a
   // whitespace-only preamble turn between tool calls) and is not the tail
   // "live" message would render as a zero-height ghost — skip it entirely so
@@ -319,6 +351,7 @@ export function ThreadMessage({message, onRegenerate, onEdit, tight}: ThreadMess
             autoExpand={false}
             defaultExpanded={reasoning.defaultExpanded ?? false}
             key={message.id}
+            onExpandedChange={setReasoningExpanded}
             status={message.status === "streaming" ? "streaming" : "complete"}
           >
             <Reasoning.Trigger>
@@ -336,6 +369,7 @@ export function ThreadMessage({message, onRegenerate, onEdit, tight}: ThreadMess
             </Reasoning.Trigger>
             <Reasoning.Content>
               <ReasoningContent
+                expanded={reasoningExpanded}
                 reasoning={reasoning}
                 streaming={message.status === "streaming"}
               />

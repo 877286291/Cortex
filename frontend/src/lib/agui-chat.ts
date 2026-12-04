@@ -705,11 +705,16 @@ function toUiReasoning(m: LiveMessage): ChatMessageReasoning | undefined {
  * A run's turn preambles ("我先看一下代码…") merged into ONE collapsed
  * "意图说明" card: every ReAct turn's intent is a numbered step, so a
  * multi-step run shows a single card instead of one per turn.
+ *
+ * `growing` marks that the run is still in flight — more steps will land
+ * (one per ReAct turn) — so the card's content box follows the tail while
+ * the user has it expanded (see `ReasoningContent`).
  */
-function toMergedPreambleReasoning(texts: string[]): ChatMessageReasoning | undefined {
+function toMergedPreambleReasoning(texts: string[], growing: boolean): ChatMessageReasoning | undefined {
   if (!texts.length) return undefined;
   return {
     defaultExpanded: false,
+    growing,
     steps: texts.map((t, i) => ({label: chatStrings.preamble.step(i + 1), content: t})),
     trigger: chatStrings.preamble.trigger,
   };
@@ -766,8 +771,14 @@ export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
   let seg = 0;
   const preambleSeg = new Map<string, number>();
   const segPreambles = new Map<number, string[]>();
+  // Per segment, whether the run is still in flight (finalizeAll clears
+  // every streaming status on RUN_FINISHED/RUN_ERROR). The merged "意图说明"
+  // card keeps one more step landing per ReAct turn while its segment
+  // streams, so its content box can follow the tail.
+  const segStreaming = new Map<number, boolean>();
   for (const m of msgs) {
     if (m.role === "user") { seg += 1; continue; }
+    if (m.status === "streaming") segStreaming.set(seg, true);
     if (m.preamble && m.text.trim()) {
       preambleSeg.set(m.id, seg);
       const arr = segPreambles.get(seg) ?? [];
@@ -804,11 +815,15 @@ export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
     // card renders complete — no shimmer/spinner.
     if (m.preamble && m.text.trim()) {
       if (!preambleFirst.has(m.id)) continue;
+      const pseg = preambleSeg.get(m.id)!;
       out.push({
         avatar: {src: DEFAULT_AVATAR},
         id: m.id,
         role: "assistant",
-        reasoning: toMergedPreambleReasoning(segPreambles.get(preambleSeg.get(m.id)!) ?? []),
+        reasoning: toMergedPreambleReasoning(
+          segPreambles.get(pseg) ?? [],
+          segStreaming.get(pseg) === true,
+        ),
         showAvatar: avatarIds.has(m.id),
         status: "complete" as const,
       });
