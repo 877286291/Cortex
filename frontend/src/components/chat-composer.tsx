@@ -233,6 +233,9 @@ export function ChatComposer({
   const filesAllRef = useRef<FileRef[]>([]);
   const attachmentsRef = useRef<PendingAttachment[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  // The token field's contenteditable node — re-focused when a run settles
+  // (the input is disabled for the whole run, so it drops focus on send).
+  const tokenInputRef = useRef<HTMLDivElement>(null);
   const lastPrefillText = useRef<string>("");
   const lastPrefillSeq = useRef(-1);
   // dragenter/dragleave fire per child element; a counter keeps the overlay
@@ -289,6 +292,15 @@ export function ChatComposer({
     if (status === "ready" && (prev === "submitted" || prev === "streaming")) {
       void loadSkills();
       void loadFiles();
+      // The input is disabled for the whole run (PromptInput `lockInputOnRun`),
+      // so the browser dropped its focus the moment the message was sent —
+      // and nothing hands it back afterwards. Restore it when the run
+      // settles (complete / stop / error all land on `ready`), but only when
+      // focus is currently stranded on <body>: if the user moved on to
+      // another control in the meantime, don't steal it.
+      if (document.activeElement === document.body) {
+        tokenInputRef.current?.focus();
+      }
     }
   }, [status, loadSkills, loadFiles]);
 
@@ -299,10 +311,6 @@ export function ChatComposer({
     window.addEventListener(WORKSPACE_TREE_CHANGED_EVENT, onWsChanged);
     return () => window.removeEventListener(WORKSPACE_TREE_CHANGED_EVENT, onWsChanged);
   }, [loadFiles]);
-
-  const clearTimers = useCallback(() => {
-    // kept for API symmetry with the old mock; nothing to clear now
-  }, []);
 
   useEffect(() => {
     attachmentsRef.current = attachments;
@@ -351,12 +359,13 @@ export function ChatComposer({
     applyPrefill(pending, skills);
   }, [skills, value, applyPrefill]);
 
-  useEffect(() => {
-    return () => {
-      clearTimers();
+  // Unmount: revoke the object URLs created for the attachment previews.
+  useEffect(
+    () => () => {
       revokeAttachmentUrls(attachmentsRef.current);
-    };
-  }, [clearTimers]);
+    },
+    [],
+  );
 
   const isGenerating = status === "submitted" || status === "streaming";
   const canSend = (Boolean(value.trim() || attachments.length) && status === "ready") || isGenerating;
@@ -598,6 +607,7 @@ export function ChatComposer({
               <PromptInput.TokenInput
                 className="min-h-24"
                 placeholder={placeholder}
+                ref={tokenInputRef}
                 tokens={tokens}
               >
                 {/* The default renderer gives every token the same accent

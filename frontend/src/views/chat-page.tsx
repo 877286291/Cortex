@@ -1,7 +1,7 @@
 "use client";
 
 import {ChatConversation, ChatLoader} from "@heroui-pro/react";
-import {useMemo, useRef, useState} from "react";
+import {useCallback, useMemo, useRef, useState} from "react";
 
 import {ChatComposer} from "../components/chat-composer";
 import {ActionCard} from "../components/action-card";
@@ -27,8 +27,7 @@ function rendersVisible(message: ChatMessage): boolean {
   if (
     message.role === "assistant" && message.status === "complete" &&
     !message.text?.trim() && !message.markdown?.trim() &&
-    !message.reasoning && !message.listItems?.length && !message.image &&
-    !message.sourceGroup && !message.sources?.length
+    !message.reasoning && !message.sourceGroup
   ) {
     return false;
   }
@@ -41,18 +40,30 @@ function rendersVisible(message: ChatMessage): boolean {
 // inside one Body. Mark rows whose previous VISIBLE sibling is also an
 // assistant row so ThreadMessage can pull them up (tight). Turn spacing after
 // a user bubble is untouched.
-function isAssistantContinuation(msgs: readonly ChatMessage[], index: number): boolean {
-  for (let i = index - 1; i >= 0; i--) {
-    if (!rendersVisible(msgs[i])) continue;
-    return msgs[i].role === "assistant";
+/**
+ * One O(n) pass computing the id of every tight row (the previous VISIBLE
+ * sibling is an assistant row). The list maps `uiMessages` on every render —
+ * including every SSE token of a live reply — so the old per-row O(n) scan
+ * was O(n²) per render on a long thread.
+ */
+function tightIds(msgs: readonly ChatMessage[]): Set<string> {
+  const out = new Set<string>();
+  let prevVisibleRole: "assistant" | "user" | null = null;
+  for (const m of msgs) {
+    if (!rendersVisible(m)) continue;
+    if (m.role === "assistant" && prevVisibleRole === "assistant") out.add(m.id);
+    prevVisibleRole = m.role;
   }
-  return false;
+  return out;
 }
 
 export function ChatPage({threadId}: ChatPageProps) {
   const {messages, status, error, replaying, send, regenerate, stop, decideApproval, decideQuestion} =
     useCortexChat(threadId);
-  const uiMessages = toUiMessages(messages);
+  // Both reducers scan every live message; run them only when the messages
+  // array actually changed (not on unrelated re-renders of this page).
+  const uiMessages = useMemo(() => toUiMessages(messages), [messages]);
+  const tightSet = useMemo(() => tightIds(uiMessages), [uiMessages]);
   // Regenerate lives only on the thread's LAST assistant reply — re-running
   // an earlier one would fork the conversation. The id is stable, so the
   // button keeps its identity across re-renders while that reply is newest.
@@ -64,7 +75,7 @@ export function ChatPage({threadId}: ChatPageProps) {
   }, [messages]);
   // The thread's current task list (newest run's TODO_UPDATE), docked above
   // the composer — no longer rendered inside the conversation.
-  const taskInfo = latestTodosInfo(messages);
+  const taskInfo = useMemo(() => latestTodosInfo(messages), [messages]);
   // Tool calls currently blocked on a user decision: the exec approval card
   // (`requires-action`) and the askUserQuestion card (`requires-question`).
   // Both render above the composer so the decision sits at the user's input.
@@ -81,12 +92,17 @@ export function ChatPage({threadId}: ChatPageProps) {
   // "编辑" on a user bubble: re-fill the composer with that message's text so
   // the user can tweak it and resend (lands as a fresh turn). `seq` is bumped
   // per click so the SAME text re-applies after the field was cleared.
+  // Stable callback refs: ThreadMessage is memoized, and a fresh closure per
+  // render would re-render the target row on EVERY streaming token.
   const [editPrefill, setEditPrefill] = useState<{seq: number; text: string} | null>(null);
   const editSeqRef = useRef(0);
-  const handleEdit = (text: string) => {
+  const handleEdit = useCallback((text: string) => {
     editSeqRef.current += 1;
     setEditPrefill({seq: editSeqRef.current, text});
-  };
+  }, []);
+  const handleRegenerate = useCallback(() => {
+    void regenerate();
+  }, [regenerate]);
 
   return (
     <div className="flex h-[calc(100svh-var(--chat-navbar-height,64px))] flex-col overflow-hidden">
@@ -115,19 +131,19 @@ export function ChatPage({threadId}: ChatPageProps) {
               </div>
             ) : null}
 
-            {uiMessages.map((message, index) => (
+            {uiMessages.map((message) => (
               <ThreadMessage
                 key={message.id}
                 message={message}
-                tight={isAssistantContinuation(uiMessages, index)}
+                tight={tightSet.has(message.id)}
                 onRegenerate={
                   message.id === lastAssistantId && status === "ready"
-                    ? () => void regenerate()
+                    ? handleRegenerate
                     : undefined
                 }
                 onEdit={
                   message.role === "user" && status === "ready"
-                    ? () => handleEdit(message.text ?? "")
+                    ? handleEdit
                     : undefined
                 }
               />

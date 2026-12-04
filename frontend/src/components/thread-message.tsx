@@ -2,7 +2,7 @@
 
 import {File as FileIcon, Folder as FolderIcon, MagicWand} from "@gravity-ui/icons";
 
-import {useEffect, useLayoutEffect, useRef, useState} from "react";
+import {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from "react";
 
 import type {ChatMessage, ChatMessageReasoning, ChatMessageSource} from "../data/chat";
 
@@ -15,7 +15,7 @@ import {
   Reasoning,
   TextShimmer,
 } from "@heroui-pro/react";
-import {Markdown} from "@heroui-pro/react/markdown";
+import {Markdown} from "./chat-markdown";
 
 import {chatStrings} from "../i18n/strings";
 import {ensureWorkspaceEntries, resolveFileRef, useWorkspaceEntries, type FileRef} from "../lib/workspace-refs";
@@ -27,8 +27,9 @@ export interface ThreadMessageProps {
   message: ChatMessage;
   /** Regenerate the reply — offered only on the thread's last assistant turn. */
   onRegenerate?: () => void;
-  /** Edit the user message (re-fills the composer) — user bubbles only. */
-  onEdit?: () => void;
+  /** Edit the user message (re-fills the composer) — user bubbles only.
+   *  Must be a STABLE reference (see the memo below). */
+  onEdit?: (text: string) => void;
   /**
    * Same-reply continuation: the previous VISIBLE row is also an assistant
    * row (thinking card → merged "意图说明" card → answer). The list container's
@@ -125,9 +126,12 @@ function UserMessageText({text}: {text: string}) {
   useEffect(() => {
     if (!entries.length) ensureWorkspaceEntries();
   }, [entries.length]);
+  // A user bubble re-renders on every SSE token of the reply below it — the
+  // token scan is cheap, but keep it out of the render path anyway.
+  const segments = useMemo(() => parseUserText(text, entries), [text, entries]);
   return (
     <>
-      {parseUserText(text, entries).map((seg, i) => {
+      {segments.map((seg, i) => {
         if (seg.kind === "skill") {
           // Same accent the composer's skill token uses (--accent-soft / --accent):
           // a plain gray wash read as "no color" next to the input box chips.
@@ -273,13 +277,52 @@ function StreamingMarkdown({text}: {text: string}) {
   return <Markdown>{sampled}</Markdown>;
 }
 
-export function ThreadMessage({message, onRegenerate, onEdit, tight}: ThreadMessageProps) {
-  // The Reasoning Disclosure is uncontrolled (defaultExpanded); track its
-  // expanded state so the content box can land on the newest step when the
-  // user opens a still-growing card (e.g. "意图说明" mid-run). Must run
-  // before the early returns below (hooks can't follow a conditional return).
+function ThreadMessageInner({message, onRegenerate, onEdit, tight}: ThreadMessageProps) {
+  // Controlled Reasoning Disclosure: `reasoningExpanded` is the single source
+  // of truth for both the trigger/panel state (isExpanded) and whether the
+  // (potentially huge) raw trace is mounted. It follows a data-driven default
+  // (toUiReasoning) — the "意图说明" card and a still-thinking block are
+  // expanded; a block whose answer has started, or a finished run, is
+  // collapsed — until the user toggles the card, after which it stays where
+  // the user left it. Must run before the early returns below (hooks can't
+  // follow a conditional return).
   const [reasoningExpanded, setReasoningExpanded] = useState(
     message.reasoning?.defaultExpanded ?? false,
+  );
+  const [reasoningUserToggled, setReasoningUserToggled] = useState(false);
+  const handleReasoningToggle = useCallback((open: boolean) => {
+    setReasoningUserToggled(true);
+    setReasoningExpanded(open);
+  }, []);
+
+  // A message can TRANSFORM into a card mid-life (a preamble text row becomes
+  // the merged "意图说明" card once TOOL_CALL_START marks it), and a thinking
+  // block flips from expanded to collapsed the moment the answer starts. Sync
+  // the state whenever the default flips — render-phase adjustment (the
+  // documented prop->state pattern) — but never override the user's choice.
+  const defaultExpanded = message.reasoning?.defaultExpanded;
+  const prevDefaultExpanded = useRef(defaultExpanded);
+  if (prevDefaultExpanded.current !== defaultExpanded) {
+    prevDefaultExpanded.current = defaultExpanded;
+    if (!reasoningUserToggled) setReasoningExpanded(Boolean(defaultExpanded));
+  }
+
+  // A FINALIZED message's body never changes, yet ThreadMessage re-renders on
+  // every SSE token of the live reply (new messages array -> new props).
+  // Parsing that body's Markdown on every such render is the main streaming
+  // cost on a long thread, so the completed body is memoized on the (stable)
+  // text. Streaming messages keep completedText = "" (the streaming branch
+  // uses StreamingMarkdown), so this memo stays inert while they stream.
+  const completedText =
+    message.status === "streaming" ? "" : message.markdown ?? message.text ?? "";
+  const completedBody = useMemo(
+    () =>
+      completedText ? (
+        <ChatMessagePrimitive.Content>
+          <Markdown>{completedText}</Markdown>
+        </ChatMessagePrimitive.Content>
+      ) : null,
+    [completedText],
   );
 
   // A streaming block that has produced no visible content yet (a
@@ -297,9 +340,7 @@ export function ThreadMessage({message, onRegenerate, onEdit, tight}: ThreadMess
   if (
     message.role === "assistant" && message.status === "complete" &&
     !message.text?.trim() && !message.markdown?.trim() &&
-    !message.reasoning &&
-    !message.listItems?.length && !message.image &&
-    !message.sourceGroup && !message.sources?.length
+    !message.reasoning && !message.sourceGroup
   ) {
     return null;
   }
@@ -328,8 +369,20 @@ export function ThreadMessage({message, onRegenerate, onEdit, tight}: ThreadMess
 
   const reasoning = message.reasoning;
 
+  // Off-screen FINALIZED rows opt out of layout/paint (browser-native
+  // content-visibility); the intrinsic-size hint remembers each row's real
+  // height after first render. Streaming rows are excluded — they are the
+  // tail the user is watching and their height changes constantly.
+  const rowClass =
+    [
+      tight ? "-mt-10" : null,
+      message.status !== "streaming"
+        ? "[content-visibility:auto] [contain-intrinsic-size:auto_220px]"
+        : null,
+    ].filter(Boolean).join(" ") || undefined;
+
   return (
-    <ChatMessagePrimitive.Assistant className={tight ? "-mt-10" : undefined}>
+    <ChatMessagePrimitive.Assistant className={rowClass}>
       <ChatMessagePrimitive.Avatar
         alt={message.avatar?.alt ?? chatStrings.assistant.avatarAlt}
         fallback={message.avatar?.fallback ?? chatStrings.assistant.avatarFallback}
@@ -339,19 +392,17 @@ export function ThreadMessage({message, onRegenerate, onEdit, tight}: ThreadMess
 
       <ChatMessagePrimitive.Body>
         {reasoning ? (
-          // Collapsed in both states: while thinking the raw trace is
-          // verbose (and usually not in the reply's language), so the
-          // "思考中..." trigger + the live answer below carry the progress.
-          // autoExpand off — otherwise the Disclosure re-opens itself on the
-          // first reasoning token. A user click still expands it (and a
-          // user-expanded block stays open on completion). (Reasoning is the
-          // current API; ChainOfThought.Root is deprecated and its types no
-          // longer carry autoExpand.)
+          // Controlled (isExpanded): the card follows the data-driven default
+          // (expanded while thinking, collapsed once the answer starts / the
+          // run completes) until the user toggles it. autoExpand stays off so
+          // the library's MutationObserver auto-open and its
+          // collapse-on-complete don't fight our state — `onExpandedChange`
+          // then fires ONLY on a real user click.
           <Reasoning
             autoExpand={false}
-            defaultExpanded={reasoning.defaultExpanded ?? false}
+            isExpanded={reasoningExpanded}
             key={message.id}
-            onExpandedChange={setReasoningExpanded}
+            onExpandedChange={handleReasoningToggle}
             status={message.status === "streaming" ? "streaming" : "complete"}
           >
             <Reasoning.Trigger>
@@ -368,11 +419,18 @@ export function ThreadMessage({message, onRegenerate, onEdit, tight}: ThreadMess
               <Reasoning.Indicator />
             </Reasoning.Trigger>
             <Reasoning.Content>
-              <ReasoningContent
-                expanded={reasoningExpanded}
-                reasoning={reasoning}
-                streaming={message.status === "streaming"}
-              />
+              {/* The raw trace (tens of KB per turn on a long run) is kept
+                  OUT of the DOM while collapsed: a thread of hundreds of
+                  turns would otherwise pin megabytes of text in the page.
+                  Mounting on expand lands on the newest step via
+                  ReasoningContent's justOpened logic. */}
+              {reasoningExpanded ? (
+                <ReasoningContent
+                  expanded
+                  reasoning={reasoning}
+                  streaming={message.status === "streaming"}
+                />
+              ) : null}
             </Reasoning.Content>
           </Reasoning>
         ) : null}
@@ -398,41 +456,9 @@ export function ThreadMessage({message, onRegenerate, onEdit, tight}: ThreadMess
           </>
         ) : null}
 
-        {message.status === "skeleton" ? (
-          <ChatLoader.Skeleton label={message.loaderLabel ?? chatStrings.loading.pending} />
-        ) : null}
-
-        {message.status !== "streaming" && message.status !== "skeleton" ? (
+        {message.status !== "streaming" ? (
           <>
-            {message.markdown ? (
-              <ChatMessagePrimitive.Content>
-                <Markdown>{message.markdown}</Markdown>
-              </ChatMessagePrimitive.Content>
-            ) : message.text ? (
-              <ChatMessagePrimitive.Content>
-                <Markdown>{message.text}</Markdown>
-              </ChatMessagePrimitive.Content>
-            ) : null}
-
-            {message.listItems?.length ? (
-              <ChatMessagePrimitive.Content>
-                <ol className="list-decimal space-y-1 pl-6">
-                  {message.listItems.map((item) => (
-                    <li key={item}>{item}</li>
-                  ))}
-                </ol>
-              </ChatMessagePrimitive.Content>
-            ) : null}
-
-            {message.image ? (
-              <ChatMessagePrimitive.Media>
-                <img
-                  alt={message.image.alt}
-                  className="size-[341px] rounded-2xl object-cover"
-                  src={message.image.src}
-                />
-              </ChatMessagePrimitive.Media>
-            ) : null}
+            {completedBody}
 
             {message.sourceGroup ? (
               <ChatSources defaultExpanded={false}>
@@ -452,10 +478,6 @@ export function ThreadMessage({message, onRegenerate, onEdit, tight}: ThreadMess
               </ChatSources>
             ) : null}
 
-            {message.sources?.map((source, index) =>
-              renderSource(source, `${source.title}-${index}`),
-            )}
-
             {message.actions ? (
               <MessageActions
                 text={message.markdown ?? message.text ?? ""}
@@ -469,3 +491,11 @@ export function ThreadMessage({message, onRegenerate, onEdit, tight}: ThreadMess
     </ChatMessagePrimitive.Assistant>
   );
 }
+
+/**
+ * Memoized: with toUiMessages' reference-stable output, a streaming token
+ * only changes the TAIL row's `message` reference — every other row of a
+ * long thread skips re-render entirely (the fix for "the page lags once a
+ * conversation grows").
+ */
+export const ThreadMessage = memo(ThreadMessageInner);

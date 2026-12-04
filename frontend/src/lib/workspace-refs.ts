@@ -207,10 +207,6 @@ export function ensureWorkspaceEntries(): void {
   })();
 }
 
-export function getWorkspaceEntries(): FileRef[] {
-  return cached;
-}
-
 export function useWorkspaceEntries(): FileRef[] {
   return useSyncExternalStore(
     (cb) => {

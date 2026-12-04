@@ -14,6 +14,15 @@ import {DEFAULT_AVATAR} from "../data/chat";
 import {chatStrings} from "../i18n/strings";
 
 /**
+ * Shared avatar object. toUiMessages is reference-stable (see below): entries
+ * that are unchanged keep their PREVIOUS object, and that is decided by a
+ * shallow field comparison — so every sub-value it embeds must be referentially
+ * stable across calls. A per-entry `{src: DEFAULT_AVATAR}` literal would never
+ * compare equal and would defeat the memoization of the whole row.
+ */
+const ASSISTANT_AVATAR = {src: DEFAULT_AVATAR};
+
+/**
  * Local chat state driven by AG-UI events.
  *
  * One `LiveMessage` per `TEXT_MESSAGE_START` (user or assistant). Tool calls
@@ -178,6 +187,13 @@ let currentRunId: string | null = null;
 export function resetRunState(): void {
   runActivityIndex = -1;
   currentRunId = null;
+  sourceCache.clear();
+  // toUiMessages' reference-stable caches: the previous thread's entries must
+  // not be handed out as "unchanged" for the fresh buffer.
+  preambleReasoningSlot = null;
+  prevUiIn = null;
+  prevUiOut = null;
+  prevGroups = null;
 }
 
 /**
@@ -571,46 +587,64 @@ export function clearStaleApprovals(msgs: LiveMessage[]): LiveMessage[] {
  */
 const SOURCE_TOOLS = new Set(["webSearch", "fetchWeb"]);
 
+// toolCallId -> sources parsed from that tool's output (null when the output
+// is not parseable JSON). A tool's output is written ONCE (TOOL_CALL_RESULT)
+// and never mutated, while toUiMessages re-runs on every SSE token — caching
+// by the unique id stops a big webSearch/fetchWeb payload being re-parsed on
+// every frame of a long streaming reply.
+const sourceCache = new Map<string, ChatMessageSource[] | null>();
+
+function parseToolSources(output: string): ChatMessageSource[] | null {
+  let data: unknown;
+  try {
+    data = JSON.parse(output);
+  } catch {
+    return null;
+  }
+  const out: ChatMessageSource[] = [];
+  if (Array.isArray(data)) {
+    // webSearch -> [{title, url, snippet, source}]
+    for (const item of data) {
+      if (!item || typeof item !== "object") continue;
+      const url = (item as {url?: unknown}).url;
+      if (typeof url !== "string" || !/^https?:\/\//i.test(url)) continue;
+      const it = item as {url: string; title?: unknown; snippet?: unknown};
+      out.push({
+        sourceType: "url",
+        url,
+        title: typeof it.title === "string" && it.title ? it.title : undefined,
+        description: typeof it.snippet === "string" && it.snippet ? it.snippet : undefined,
+      });
+    }
+  } else if (data && typeof data === "object") {
+    // fetchWeb -> {url, finalUrl, ok, content}
+    const d = data as {url?: unknown; finalUrl?: unknown; ok?: unknown};
+    if (d.ok !== true) return out;
+    const url = typeof d.finalUrl === "string" && d.finalUrl
+      ? d.finalUrl
+      : typeof d.url === "string" ? d.url : "";
+    if (!/^https?:\/\//i.test(url)) return out;
+    let title = url;
+    try {
+      title = new URL(url).host;
+    } catch {
+      /* keep raw url */
+    }
+    out.push({sourceType: "url", url, title});
+  }
+  return out;
+}
+
 function extractSources(tools: readonly ToolCallState[]): ChatMessageSource[] {
   const out: ChatMessageSource[] = [];
   for (const t of tools) {
     if (!SOURCE_TOOLS.has(t.name) || !t.output) continue;
-    let data: unknown;
-    try {
-      data = JSON.parse(t.output);
-    } catch {
-      continue;
+    let parsed = sourceCache.get(t.id);
+    if (parsed === undefined) {
+      parsed = parseToolSources(t.output);
+      sourceCache.set(t.id, parsed);
     }
-    if (Array.isArray(data)) {
-      // webSearch -> [{title, url, snippet, source}]
-      for (const item of data) {
-        if (!item || typeof item !== "object") continue;
-        const url = (item as {url?: unknown}).url;
-        if (typeof url !== "string" || !/^https?:\/\//i.test(url)) continue;
-        const it = item as {url: string; title?: unknown; snippet?: unknown};
-        out.push({
-          sourceType: "url",
-          url,
-          title: typeof it.title === "string" && it.title ? it.title : undefined,
-          description: typeof it.snippet === "string" && it.snippet ? it.snippet : undefined,
-        });
-      }
-    } else if (data && typeof data === "object") {
-      // fetchWeb -> {url, finalUrl, ok, content}
-      const d = data as {url?: unknown; finalUrl?: unknown; ok?: unknown};
-      if (d.ok !== true) continue;
-      const url = typeof d.finalUrl === "string" && d.finalUrl
-        ? d.finalUrl
-        : typeof d.url === "string" ? d.url : "";
-      if (!/^https?:\/\//i.test(url)) continue;
-      let title = url;
-      try {
-        title = new URL(url).host;
-      } catch {
-        /* keep raw url */
-      }
-      out.push({sourceType: "url", url, title});
-    }
+    if (parsed) out.push(...parsed);
   }
   return out;
 }
@@ -624,7 +658,10 @@ const MAX_SOURCES = 8;
  * sits with the answer text (showcase-9c). Falls back to the opening
  * activity block when the run produced no text answer.
  */
-function segmentSourceGroups(msgs: readonly LiveMessage[]): Map<string, ChatMessageSourceGroup> {
+function segmentSourceGroups(
+  msgs: readonly LiveMessage[],
+  prevGroups: Map<string, ChatMessageSourceGroup> | null,
+): Map<string, ChatMessageSourceGroup> {
   const groups = new Map<string, ChatMessageSourceGroup>();
   let sources: ChatMessageSource[] = [];
   let activityId: string | null = null;
@@ -634,10 +671,16 @@ function segmentSourceGroups(msgs: readonly LiveMessage[]): Map<string, ChatMess
     if (shown.length) {
       const target = answerId ?? activityId;
       if (target) {
-        groups.set(target, {
-          label: chatStrings.source.sources(shown.length),
-          sources: shown,
-        });
+        const label = chatStrings.source.sources(shown.length);
+        // Reference-stable group: the source ELEMENTS come from sourceCache
+        // (stable refs), so an unchanged segment can hand back the previous
+        // group object — toUiMessages' entry reuse compares by reference.
+        const prev = prevGroups?.get(target);
+        const same =
+          prev !== undefined && prev.label === label &&
+          prev.sources.length === shown.length &&
+          prev.sources.every((s, i) => s === shown[i]);
+        groups.set(target, same ? prev : {label, sources: shown});
       }
     }
     sources = [];
@@ -669,13 +712,24 @@ function segmentSourceGroups(msgs: readonly LiveMessage[]): Map<string, ChatMess
  * Turn preambles are not part of the card — they stay regular bubbles in
  * the thread. The trigger spans the whole run: first phase start to last
  * phase end.
+ *
+ * Output is cached per source message: toUiMessages re-runs on every SSE
+ * token and its entry-reuse compares the reasoning field by REFERENCE, so an
+ * unchanged message must yield the exact same object. (WeakMap — entries
+ * disappear with their message.)
  */
+const reasoningCache = new WeakMap<LiveMessage, ChatMessageReasoning | undefined>();
+
 function toUiReasoning(m: LiveMessage): ChatMessageReasoning | undefined {
+  if (reasoningCache.has(m)) return reasoningCache.get(m);
   const text = m.reasoningPhases
     .map((p) => p.text.trim())
     .filter((t) => t !== "")
     .join("\n\n");
-  if (!text) return undefined;
+  if (!text) {
+    reasoningCache.set(m, undefined);
+    return undefined;
+  }
   const streaming = m.status === "streaming";
   let trigger: string = chatStrings.reasoning.fallback;
   if (streaming) {
@@ -691,33 +745,65 @@ function toUiReasoning(m: LiveMessage): ChatMessageReasoning | undefined {
   const steps: ChatMessageReasoningStep[] = [
     {label: chatStrings.reasoning.stepLabel, content: text},
   ];
-  return {
-    // Collapsed in both states: the raw trace (model
-    // `reasoning_content`) is verbose off-topic thinking — the trigger
-    // carries the progress. Clicking the trigger still expands it.
-    defaultExpanded: false,
+  // Follow the answer: expanded while the model is still thinking (no answer
+  // body yet), collapsed once the body starts or the run completes. The card
+  // tracks this default until the user toggles it manually (see
+  // ThreadMessage). `m.text` is append-only, so this flips true -> false at
+  // most once — no oscillation to fight the user.
+  const answerStarted = m.text.trim() !== "";
+  const value: ChatMessageReasoning = {
+    defaultExpanded: streaming && !answerStarted,
     steps,
     trigger,
   };
+  reasoningCache.set(m, value);
+  return value;
 }
 
 /**
- * A run's turn preambles ("我先看一下代码…") merged into ONE collapsed
- * "意图说明" card: every ReAct turn's intent is a numbered step, so a
- * multi-step run shows a single card instead of one per turn.
+ * A run's turn preambles ("我先看一下代码…") merged into ONE "意图说明"
+ * card: every ReAct turn's intent is a numbered step, so a multi-step run
+ * shows a single card instead of one per turn.
  *
- * `growing` marks that the run is still in flight — more steps will land
- * (one per ReAct turn) — so the card's content box follows the tail while
- * the user has it expanded (see `ReasoningContent`).
+ * Auto-expanded (`defaultExpanded: true`): the intents are short one-liners
+ * and the user wants to watch the plan form. `growing` marks that the run is
+ * still in flight — more steps will land (one per ReAct turn) — so the
+ * content box follows the tail while expanded (see `ReasoningContent`).
+ * The user can still collapse it; the trigger click wins afterwards.
  */
 function toMergedPreambleReasoning(texts: string[], growing: boolean): ChatMessageReasoning | undefined {
   if (!texts.length) return undefined;
   return {
-    defaultExpanded: false,
+    defaultExpanded: true,
     growing,
     steps: texts.map((t, i) => ({label: chatStrings.preamble.step(i + 1), content: t})),
     trigger: chatStrings.preamble.trigger,
   };
+}
+
+/**
+ * Reference-stable wrapper: toUiMessages' entry reuse compares the reasoning
+ * field by REFERENCE, so an unchanged card must yield the same object.
+ *
+ * Keyed by CONTENT, not by the texts array: toUiMessages rebuilds its
+ * per-segment `texts` array on EVERY call, so array identity is useless and
+ * would leak (a strong-ref Map over one fresh array per token). Elements
+ * never change — a segment's preambles only grow — so the joined content
+ * (plus the growing flag) fully determines the output. A single slot is
+ * enough: the hot path is same-turn tokens with unchanged content.
+ */
+let preambleReasoningSlot: {key: string; growing: boolean; value: ChatMessageReasoning} | null = null;
+
+function toMergedPreambleReasoningCached(texts: string[], growing: boolean): ChatMessageReasoning | undefined {
+  if (!texts.length) return undefined;
+  const key = texts.join("\u0000");
+  if (preambleReasoningSlot && preambleReasoningSlot.key === key &&
+    preambleReasoningSlot.growing === growing) {
+    return preambleReasoningSlot.value;
+  }
+  const value = toMergedPreambleReasoning(texts, growing)!;
+  preambleReasoningSlot = {key, growing, value};
+  return value;
 }
 
 /**
@@ -758,10 +844,33 @@ function liveMessageId(msgs: readonly LiveMessage[]): string | null {
   return id;
 }
 
-/** Convert live state into the template's `ChatMessage` render shape. */
+// Previous-call state for entry reuse (module-level: toUiMessages has one
+// caller, the chat page, and the messages array is that page's state).
+let prevUiIn: readonly LiveMessage[] | null = null;
+let prevUiOut: ChatMessage[] | null = null;
+let prevGroups: Map<string, ChatMessageSourceGroup> | null = null;
+
+/**
+ * Convert live state into the template's `ChatMessage` render shape.
+ *
+ * REFERENCE-STABLE: the messages array only grows at the tail or replaces an
+ * element in place, so an unchanged `LiveMessage` keeps its object identity.
+ * For every entry whose rendered fields are all unchanged, this hands back
+ * the PREVIOUS entry object instead of a fresh one. Combined with
+ * `React.memo(ThreadMessage)` that cuts a streaming token from "re-render
+ * every row of the thread" to "re-render the one row that changed" — the
+ * difference between O(1) and O(thread length) per token on a long
+ * conversation (the reported "page lags once a thread grows").
+ *
+ * Reuse is decided by a shallow field comparison of the freshly built entry
+ * against the previous entry with the same id — deliberately NOT by
+ * re-deriving each field's dependencies, so a new field can never be
+ * forgotten and render stale.
+ */
 export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
+  if (msgs === prevUiIn && prevUiOut) return prevUiOut;
   const avatarIds = avatarMessageIds(msgs);
-  const sourceGroups = segmentSourceGroups(msgs);
+  const sourceGroups = segmentSourceGroups(msgs, prevGroups);
   const liveId = liveMessageId(msgs);
 
   // A run's turn preambles merge into ONE card: group them per user-
@@ -797,15 +906,30 @@ export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
     }
   }
 
+  let prevById: Map<string, ChatMessage> | null = null;
+  if (prevUiOut) {
+    prevById = new Map<string, ChatMessage>();
+    for (const c of prevUiOut) prevById.set(c.id, c);
+  }
+  const reuseIfSame = (fresh: ChatMessage): ChatMessage => {
+    const prev = prevById?.get(fresh.id);
+    if (!prev) return fresh;
+    if (Object.keys(prev).length !== Object.keys(fresh).length) return fresh;
+    for (const k in fresh) {
+      if ((prev as Record<string, unknown>)[k] !== (fresh as Record<string, unknown>)[k]) return fresh;
+    }
+    return prev;
+  };
+
   const out: ChatMessage[] = [];
   for (const m of msgs) {
     if (m.role === "user") {
-      out.push({
+      out.push(reuseIfSame({
         id: m.id,
         role: "user",
         text: m.text || undefined,
         attachments: m.attachments,
-      });
+      }));
       continue;
     }
     // A run's preambles render as ONE merged "意图说明" card, at the first
@@ -816,22 +940,22 @@ export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
     if (m.preamble && m.text.trim()) {
       if (!preambleFirst.has(m.id)) continue;
       const pseg = preambleSeg.get(m.id)!;
-      out.push({
-        avatar: {src: DEFAULT_AVATAR},
+      out.push(reuseIfSame({
+        avatar: ASSISTANT_AVATAR,
         id: m.id,
         role: "assistant",
-        reasoning: toMergedPreambleReasoning(
+        reasoning: toMergedPreambleReasoningCached(
           segPreambles.get(pseg) ?? [],
           segStreaming.get(pseg) === true,
         ),
         showAvatar: avatarIds.has(m.id),
         status: "complete" as const,
-      });
+      }));
       continue;
     }
     if (m.status === "streaming") {
-      out.push({
-        avatar: {src: DEFAULT_AVATAR},
+      out.push(reuseIfSame({
+        avatar: ASSISTANT_AVATAR,
         id: m.id,
         live: m.id === liveId,
         role: "assistant",
@@ -842,7 +966,7 @@ export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
         sourceGroup: sourceGroups.get(m.id),
         reasoning: toUiReasoning(m),
         status: "streaming" as const,
-      });
+      }));
       continue;
     }
     // Finalized (complete/error): one block per message — the consolidated
@@ -850,8 +974,8 @@ export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
     // avatarMessageIds (one per reply, on the opening block); the answer
     // carries the action row.
     const hasText = Boolean(m.text.trim());
-    out.push({
-      avatar: {src: DEFAULT_AVATAR},
+    out.push(reuseIfSame({
+      avatar: ASSISTANT_AVATAR,
       id: m.id,
       role: "assistant",
       markdown: m.text || undefined,
@@ -859,8 +983,11 @@ export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
       reasoning: toUiReasoning(m),
       showAvatar: avatarIds.has(m.id),
       actions: hasText ? ("full" as const) : undefined,
-    });
+    }));
   }
+  prevUiIn = msgs;
+  prevUiOut = out;
+  prevGroups = sourceGroups;
   return out;
 }
 

@@ -34,7 +34,7 @@ import {
 } from "@gravity-ui/icons";
 import {AlertDialog, Button, Input, Label, Modal, Tabs, Tooltip} from "@heroui/react";
 import {ContextMenu, FileTree, useAppLayout} from "@heroui-pro/react";
-import {Markdown} from "@heroui-pro/react/markdown";
+import {Markdown} from "./chat-markdown";
 import {usePathname} from "next/navigation";
 import * as pdfjsLib from "pdfjs-dist";
 import * as XLSX from "xlsx";

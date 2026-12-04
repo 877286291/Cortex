@@ -36,7 +36,6 @@ export interface UseCortexChatResult {
   error: string | null;
   /** True while the thread history is being replayed from the backend. */
   replaying: boolean;
-  isBusy: boolean;
   send: (text: string, files: File[]) => Promise<void>;
   /** Re-run the last turn, replacing the trailing assistant reply. */
   regenerate: () => Promise<void>;
@@ -349,7 +348,5 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
     [update],
   );
 
-  const isBusy = status === "submitted" || status === "streaming";
-
-  return {messages, status, error, replaying, isBusy, send, regenerate, stop, decideApproval, decideQuestion};
+  return {messages, status, error, replaying, send, regenerate, stop, decideApproval, decideQuestion};
 }

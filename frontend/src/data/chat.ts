@@ -24,16 +24,6 @@ export type ChatModel = {
   label: string;
 };
 
-export type ChatSearchMode = {
-  id: string;
-  label: string;
-};
-
-export type ChatMessageImage = {
-  alt: string;
-  src: string;
-};
-
 export type ChatMessageReasoningStep = {
   content: string;
   label: string;
@@ -99,7 +89,7 @@ export type ChatMessageAttachment = {
   src?: string;
 };
 
-export type ChatAssistantStatus = "complete" | "skeleton" | "streaming";
+export type ChatAssistantStatus = "complete" | "streaming";
 
 export type ChatMessage = {
   id: string;
@@ -111,11 +101,8 @@ export type ChatMessage = {
     fallback?: string;
     src?: string;
   };
-  image?: ChatMessageImage;
   /** Rich markdown body for assistant messages. */
-  loaderLabel?: string;
   markdown?: string;
-  listItems?: string[];
   /**
    * True for the reply's tail streaming message — the single one allowed to
    * show the ChatLoader.Dots "working" indicator (others stay dot-free so a
@@ -125,11 +112,8 @@ export type ChatMessage = {
   reasoning?: ChatMessageReasoning;
   showAvatar?: boolean;
   sourceGroup?: ChatMessageSourceGroup;
-  sources?: readonly ChatMessageSource[];
   status?: ChatAssistantStatus;
   text?: string;
-  toolGroup?: ChatMessageToolGroup;
-  tools?: readonly ChatMessageTool[];
 };
 
 export type ChatThread = {
@@ -159,19 +143,6 @@ export type LibraryItem = {
   prompt: string;
 };
 
-export type ExplorePrompt = {
-  id: string;
-  title: string;
-  description: string;
-};
-
-export type ExploreCategory = {
-  id: string;
-  title: string;
-  subtitle: string;
-  prompts: readonly ExplorePrompt[];
-};
-
 export const CHAT_NAV_ITEMS: readonly ChatNavItem[] = [
   {href: "/new", icon: SquarePlus, id: "new", label: "新建对话"},
   {href: "/library", icon: CopyPicture, id: "library", label: "资料库"},
@@ -180,11 +151,6 @@ export const CHAT_NAV_ITEMS: readonly ChatNavItem[] = [
 
 // The backend serves one configured model (see /opt/Cortex/.env MODEL_NAME).
 export const CHAT_MODELS: readonly ChatModel[] = [{id: "cortex", label: "qwen3.8-27b"}] as const;
-
-export const CHAT_SEARCH_MODES: readonly ChatSearchMode[] = [
-  {id: "deep-search", label: "深度搜索"},
-  {id: "quick-search", label: "快速搜索"},
-] as const;
 
 export const SUGGESTED_PROMPTS: readonly string[] = [
   "把本周的产品与设计进展总结成一份可直接发给团队的周报。",
@@ -253,77 +219,6 @@ export const LIBRARY_ITEMS: readonly LibraryItem[] = [
     updatedAt: "本月初",
   },
 ] as const;
-
-export const EXPLORE_CATEGORIES: readonly ExploreCategory[] = [
-  {
-    id: "work",
-    prompts: [
-      {
-        description: "把零散的进展整理成一份可直接发给团队的周报。",
-        id: "explore-work-1",
-        title: "帮我写团队周报",
-      },
-      {
-        description: "输出一页包含问题、方案与范围的产品简报。",
-        id: "explore-work-2",
-        title: "一页纸产品简报",
-      },
-      {
-        description: "为新功能上线起草一份可直接发送的发布说明。",
-        id: "explore-work-3",
-        title: "功能发布说明",
-      },
-    ],
-    subtitle: "周报、规格说明与规划助手。",
-    title: "工作中",
-  },
-  {
-    id: "writing",
-    prompts: [
-      {
-        description: "把一段粗糙的表述改写得更适合挑剔的高管读者。",
-        id: "explore-writing-1",
-        title: "为高管改写",
-      },
-      {
-        description: "把会议纪要变成紧凑的叙事摘要，含决策和负责人。",
-        id: "explore-writing-2",
-        title: "会议纪要转叙事",
-      },
-      {
-        description: "用具体、收益导向的措辞打磨面向产品团队的营销文案。",
-        id: "explore-writing-3",
-        title: "更锋利的营销文案",
-      },
-    ],
-    subtitle: "更清晰、更快、更具体。",
-    title: "写作与编辑",
-  },
-  {
-    id: "agent",
-    prompts: [
-      {
-        description: "让助手在你的隔离工作区里执行命令、读写文件。",
-        id: "explore-agent-1",
-        title: "在工作区里列文件并新建一个 note.md",
-      },
-      {
-        description: "实时联网搜索并带引用地汇总。",
-        id: "explore-agent-2",
-        title: "搜索最近 AI Agent 框架的进展",
-      },
-      {
-        description: "把复杂任务拆成并行子任务执行。",
-        id: "explore-agent-3",
-        title: "并行调研三个数据库并给出选型建议",
-      },
-    ],
-    subtitle: "Cortex 代理的工作区、联网与并行能力。",
-    title: "代理能力",
-  },
-] as const;
-
-export type ChatPageKind = "thread" | "new" | "library" | "explore";
 
 export type ChatActivePage =
   | {kind: "thread"; threadId: string}
