@@ -106,7 +106,13 @@ export function ChatPage({threadId}: ChatPageProps) {
 
   return (
     <div className="flex h-[calc(100svh-var(--chat-navbar-height,64px))] flex-col overflow-hidden">
-      <ChatConversation className="min-h-0 flex-1">
+      {/* initial/resize="instant": opening a history thread commits the whole
+          conversation at once (buffered replay in useCortexChat) — the follow-
+          to-bottom scroll must be an instant jump, not a smooth glide over
+          the entire thread length (that glide is what made history restore
+          look slow and janky). Live streaming tracking is unaffected: it only
+          ever jumps by the height of the newest content. */}
+      <ChatConversation className="min-h-0 flex-1" initial="instant" resize="instant">
         <ChatConversation.Content className="flex flex-col">
           <div className="mx-auto flex w-full max-w-[calc(25%_+_535.5px)] flex-col gap-8 px-4 pb-6 pt-10">
             {error ? (

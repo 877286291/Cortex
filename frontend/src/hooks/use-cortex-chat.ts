@@ -110,12 +110,38 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
     setError(null);
     setReplaying(true);
 
+    // Buffered replay: frames are folded into the working ref WITHOUT
+    // setMessages. Committing once per frame re-rendered the whole ChatPage
+    // (5× O(n) scans + the tiptap composer) for every frame of the thread's
+    // history — that's what reopening a long conversation looked like: slow
+    // per-turn "typing", every row streaming with shimmer, and a
+    // smooth-scroll jolt as each row appeared. The backend's replay stream
+    // is coalesced and local, so it normally finishes before the first
+    // throttled flush and the conversation simply appears at once (all rows
+    // finalized → content-visibility + the completed-body Markdown memo
+    // apply). The 400ms flush is only a safety net for a slow backend.
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+    const flush = () => {
+      flushTimer = null;
+      if (!cancelled) setMessages(messagesRef.current);
+    };
+
     agui
-      .connect(threadId, (ev) => {
-        if (!cancelled) update(applyAguiEvent(messagesRef.current, ev));
-      }, controller.signal)
+      .connect(
+        threadId,
+        (ev) => {
+          if (cancelled) return;
+          messagesRef.current = applyAguiEvent(messagesRef.current, ev);
+          if (flushTimer == null) flushTimer = setTimeout(flush, 400);
+        },
+        controller.signal,
+      )
       .then(() => {
         if (cancelled) return;
+        if (flushTimer != null) {
+          clearTimeout(flushTimer);
+          flushTimer = null;
+        }
         // Approvals can never outlive the page load that started the run.
         update(clearStaleApprovals(finalizeAll(messagesRef.current)));
         setReplaying(false);
@@ -124,6 +150,10 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
         if (pending) void sendRef.current(pending.text, pending.files);
       })
       .catch((err: unknown) => {
+        if (flushTimer != null) {
+          clearTimeout(flushTimer);
+          flushTimer = null;
+        }
         if (cancelled || isAbortError(err)) return;
         setError(err instanceof Error ? err.message : "无法连接后端，请确认服务已启动。");
         setReplaying(false);
@@ -131,6 +161,7 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
 
     return () => {
       cancelled = true;
+      if (flushTimer != null) clearTimeout(flushTimer);
       controller.abort();
     };
   }, [threadId, update]);
