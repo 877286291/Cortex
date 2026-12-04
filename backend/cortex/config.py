@@ -26,7 +26,6 @@ MODEL_BASE_URL = os.environ.get(
 ).rstrip("/")
 MODEL_API_KEY = os.environ.get("MODEL_API_KEY", "cortex")
 DEFAULT_MODEL = os.environ.get("MODEL_NAME", os.environ.get("OLLAMA_MODEL", "qwen3.8-27b"))
-PLANNER_MODEL = os.environ.get("PLANNER_MODEL", DEFAULT_MODEL)
 
 # ── Per-user workspace (host bind dir backing the Docker containers) ──────
 WORKSPACE_BASE = Path(

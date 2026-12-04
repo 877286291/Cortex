@@ -50,10 +50,3 @@ def _model(name: str) -> ChatOpenAI:
 
 def main_model() -> ChatOpenAI:
     return _model(config.DEFAULT_MODEL)
-
-
-def planner_model() -> ChatOpenAI:
-    return _model(config.PLANNER_MODEL)
-
-
-LLM_INFO = {"base_url": config.MODEL_BASE_URL, "default_model": config.DEFAULT_MODEL}

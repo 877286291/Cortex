@@ -29,10 +29,6 @@ def set_identity(user_id: str, name: str, authenticated: bool = False) -> None:
     _current.set(Identity(user_id, name, authenticated))
 
 
-def get_identity() -> Identity:
-    return _current.get()
-
-
 _thread_id: contextvars.ContextVar[str] = contextvars.ContextVar("cortex_thread_id", default="")
 
 

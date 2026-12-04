@@ -216,7 +216,6 @@ async def _do_action(s, uid: str, act: str, url: str, selector: str, text: str,
 
 
 async def _settle(page, ms: int) -> None:
-    import asyncio
     await asyncio.sleep(min(ms, 5000) / 1000)
     page.url = await page.eval("location.href") or page.url
     page.title = (await page.eval("document.title")) or page.title

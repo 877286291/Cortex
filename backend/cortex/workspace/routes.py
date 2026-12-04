@@ -24,14 +24,11 @@ commands in a workspace.
 """
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import re
 import shutil
-import urllib.parse
-
-import asyncio
-
 from typing import List
 
 from fastapi import APIRouter, File, Query, Request, UploadFile
@@ -66,13 +63,13 @@ async def _safe_json(request: Request) -> dict:
         return {}
 
 
-def _route_user_id(request: Request, user_id: str) -> str:
+async def _route_user_id(request: Request, user_id: str) -> str:
     """Upload/list scoping: login is mandatory, so always the acting user's own workspace."""
-    return _require_auth_user(request)
+    return await _require_auth_user(request)
 
 
-def _require_auth_user(request: Request) -> str:
-    ident = resolve_identity(request)
+async def _require_auth_user(request: Request) -> str:
+    ident = await resolve_identity(request)
     if ident is None:
         raise _Err("authentication required", 401)
     return ident[0]
@@ -104,7 +101,7 @@ def _resolve_workspace_file(uid: str, rel: str):
 
 @router.post("/workspace/{user_id}/files")
 async def upload(request: Request, user_id: str, file: UploadFile = File(...)):
-    uid = _route_user_id(request, user_id)
+    uid = await _route_user_id(request, user_id)
     data = await file.read()
     name = file.filename or "upload.bin"
     try:
@@ -131,7 +128,7 @@ async def upload_batch(
     ``?path=rel/dir`` picks the destination directory (default: root).
     """
     try:
-        uid = _route_user_id(request, user_id)
+        uid = await _route_user_id(request, user_id)
         entries: list[tuple[str, bytes]] = []
         for f in files:
             data = await f.read()
@@ -154,27 +151,24 @@ async def upload_batch(
 _NAME_RE = re.compile(r"^[^/\\:\0]{1,128}$")
 
 
-def _valid_name(name: str) -> str:
-    n = (name or "").strip().strip("/")
-    if not n or len(n) > 128 or not _NAME_RE.match(n) or n in (".", ".."):
-        raise _Err("invalid name", 400)
-    return n
-
-
 @router.post("/workspace/{user_id}/files/create")
 async def create_file(request: Request, user_id: str):
     """Create an (empty) file in the user's workspace: { path: "rel/path.txt" }."""
     try:
-        uid = _require_auth_user(request)
+        uid = await _require_auth_user(request)
         body = await _safe_json(request)
         rel = (body.get("path") or "").strip()
         if not rel or not _NAME_RE.match(rel.split("/")[-1]):
             raise _Err("invalid path", 400)
         target = _resolve_workspace_file(uid, rel)
-        if target.exists():
-            raise _Err("already exists", 409)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(b"")
+
+        def _create() -> None:
+            if target.exists():
+                raise _Err("already exists", 409)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"")
+
+        await asyncio.to_thread(_create)
         return _json({"ok": True, "user": uid, "path": rel}, 201)
     except _Err as e:
         return _json({"error": e.args[0]}, e.status)
@@ -188,13 +182,13 @@ async def create_file(request: Request, user_id: str):
 async def create_dir(request: Request, user_id: str):
     """Create a directory in the user's workspace: { path: "rel/newdir" }."""
     try:
-        uid = _require_auth_user(request)
+        uid = await _require_auth_user(request)
         body = await _safe_json(request)
         rel = (body.get("path") or "").strip()
         if not rel or not _NAME_RE.match(rel.split("/")[-1]):
             raise _Err("invalid path", 400)
         target = _resolve_workspace_file(uid, rel)
-        target.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(target.mkdir, parents=True, exist_ok=True)
         return _json({"ok": True, "user": uid, "path": rel}, 201)
     except _Err as e:
         return _json({"error": e.args[0]}, e.status)
@@ -208,17 +202,20 @@ async def create_dir(request: Request, user_id: str):
 async def delete_file(request: Request, user_id: str, path: str = Query("")):
     """Delete a file or directory (recursively): ?path=rel/path."""
     try:
-        uid = _require_auth_user(request)
+        uid = await _require_auth_user(request)
         from ..workspace_sandbox import host_dir
         target = _resolve_workspace_file(uid, path)
         if target == host_dir(uid).resolve():
             raise _Err("cannot delete the workspace root", 400)
-        if not target.exists():
-            raise _Err("not found", 404)
-        if target.is_dir():
-            shutil.rmtree(target)
-        else:
-            target.unlink()
+        def _delete() -> None:
+            if not target.exists():
+                raise _Err("not found", 404)
+            if target.is_dir():
+                shutil.rmtree(target)  # can take seconds on a big tree
+            else:
+                target.unlink()
+
+        await asyncio.to_thread(_delete)
         return _json({"ok": True, "user": uid, "path": (path or "").strip().lstrip("/")}, 200)
     except _Err as e:
         return _json({"error": e.args[0]}, e.status)
@@ -232,7 +229,7 @@ async def delete_file(request: Request, user_id: str, path: str = Query("")):
 async def move_file(request: Request, user_id: str):
     """Move a file or directory inside the workspace: { from, to } (both relative)."""
     try:
-        uid = _require_auth_user(request)
+        uid = await _require_auth_user(request)
         from ..workspace_sandbox import host_dir
         body = await _safe_json(request)
         src = _resolve_workspace_file(uid, body.get("from", ""))
@@ -240,15 +237,18 @@ async def move_file(request: Request, user_id: str):
         root = host_dir(uid).resolve()
         if src == root:
             raise _Err("cannot move the workspace root", 400)
-        if not src.exists():
-            raise _Err("not found", 404)
-        if dst.exists():
-            raise _Err("target already exists", 409)
-        if not dst.parent.exists():
-            raise _Err("target parent not found", 400)
-        if src.is_dir() and (dst == src or src in dst.parents):
-            raise _Err("cannot move a directory into its own subtree", 400)
-        shutil.move(str(src), str(dst))
+        def _move() -> None:
+            if not src.exists():
+                raise _Err("not found", 404)
+            if dst.exists():
+                raise _Err("target already exists", 409)
+            if not dst.parent.exists():
+                raise _Err("target parent not found", 400)
+            if src.is_dir() and (dst == src or src in dst.parents):
+                raise _Err("cannot move a directory into its own subtree", 400)
+            shutil.move(str(src), str(dst))  # can take seconds on a big tree
+
+        await asyncio.to_thread(_move)
         return _json(
             {
                 "ok": True,
@@ -268,7 +268,7 @@ async def move_file(request: Request, user_id: str):
 
 @router.get("/workspace/{user_id}/files")
 async def list(request: Request, user_id: str):
-    uid = _route_user_id(request, user_id)
+    uid = await _route_user_id(request, user_id)
     try:
         files = await list_files(uid)
         return _json({"user": uid, "files": files})
@@ -279,7 +279,7 @@ async def list(request: Request, user_id: str):
 @router.get("/workspace/{user_id}/tree")
 async def tree(request: Request, user_id: str, depth: int = Query(0)):
     try:
-        uid = _require_auth_user(request)
+        uid = await _require_auth_user(request)
         out = await list_tree(uid, depth if depth else None)
         return _json({"user": uid, "tree": out["tree"]})
     except _Err as e:
@@ -294,7 +294,7 @@ async def tree(request: Request, user_id: str, depth: int = Query(0)):
 async def suggestions(request: Request, user_id: str):
     """Personalized new-chat starter prompts (recent topics + workspace + habit)."""
     try:
-        uid = _require_auth_user(request)
+        uid = await _require_auth_user(request)
         items = await asyncio.to_thread(build_suggestions, uid)
         return _json({"user": uid, "suggestions": items})
     except _Err as e:
@@ -320,7 +320,7 @@ _PREVIEW_PDF_MEDIA = "application/octet-stream"
 @router.api_route("/workspace/{user_id}/file", methods=["GET", "HEAD"])
 async def file(request: Request, user_id: str, path: str = Query(""), download: int = Query(0), inline: int = Query(0), raw: int = Query(0)):
     try:
-        uid = _require_auth_user(request)
+        uid = await _require_auth_user(request)
         if download or inline:
             target = _resolve_workspace_file(uid, path)
             if not target.is_file():
@@ -367,7 +367,7 @@ async def exec_route(request: Request, user_id: str):
     every 15s so proxies don't drop idle connections during long commands.
     """
     try:
-        uid = _require_auth_user(request)
+        uid = await _require_auth_user(request)
     except _Err as e:
         return _json({"error": e.args[0]}, e.status)
     body = await _safe_json(request)
@@ -460,7 +460,7 @@ async def exec_route(request: Request, user_id: str):
 async def delete_thread(request: Request, user_id: str, thread_id: str):
     """Delete one conversation thread (recorded turns) from the user's store."""
     try:
-        uid = _require_auth_user(request)
+        uid = await _require_auth_user(request)
         n = await asyncio.to_thread(stores.delete_thread, uid, thread_id)
         return _json({"ok": True, "deleted": n})
     except _Err as e:
@@ -473,7 +473,7 @@ async def delete_thread(request: Request, user_id: str, thread_id: str):
 async def clear_threads(request: Request, user_id: str):
     """Delete all conversation threads for the user."""
     try:
-        uid = _require_auth_user(request)
+        uid = await _require_auth_user(request)
         n = await asyncio.to_thread(stores.clear_threads, uid)
         return _json({"ok": True, "deleted": n})
     except _Err as e:

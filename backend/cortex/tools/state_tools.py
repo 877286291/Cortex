@@ -1,6 +1,8 @@
 """todo / userMemory / conversation_search tools."""
 from __future__ import annotations
 
+import asyncio
+
 from langchain_core.tools import tool
 
 from .. import identity, stores
@@ -27,7 +29,14 @@ async def todo(action: str, steps: list[str] | None = None, step: str | None = N
         status: Step status: pending, in_progress, or done.
         text: For update: new wording of the step.
     """
-    uid = _uid()
+    # TODO.md is a workspace file — the read-modify-write stays off the
+    # event loop (a run streams over SSE on the same loop).
+    return await asyncio.to_thread(
+        _todo_sync, _uid(), action, steps, step, index, status, text)
+
+
+def _todo_sync(uid: str, action: str, steps: list[str] | None, step: str | None,
+               index: int | None, status: str | None, text: str | None) -> dict:
     if action == "create":
         todos = stores.create_todos(uid, steps or [])
         if todos:
@@ -71,7 +80,13 @@ async def userMemory(action: str, key: str | None = None, value: str | None = No
         value: Fact value for save.
         replace: Overwrite an existing key (default true).
     """
-    uid = _uid()
+    # USER.md is a workspace file — off the event loop.
+    return await asyncio.to_thread(
+        _memory_sync, _uid(), action, key, value, replace)
+
+
+def _memory_sync(uid: str, action: str, key: str | None, value: str | None,
+                 replace: bool) -> dict:
     if action == "list":
         p = stores.read_profile(uid)
         return {"action": action, "ok": True, "path": p["path"],
@@ -102,4 +117,6 @@ async def conversation_search(query: str, limit: int = 20, threads: list[str] | 
         limit: Max results (default 20, max 50).
         threads: Optional threadIds to restrict the search to.
     """
-    return stores.search_conversation(_uid(), query, limit=limit, threads=threads)
+    # searches the user's conversations.jsonl (up to 1MB tail) — off the loop.
+    return await asyncio.to_thread(
+        stores.search_conversation, _uid(), query, limit, threads)

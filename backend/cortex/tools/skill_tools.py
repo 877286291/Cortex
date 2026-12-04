@@ -6,6 +6,8 @@ tools instead of write/edit on workspace paths.
 """
 from __future__ import annotations
 
+import asyncio
+
 from langchain_core.tools import tool
 
 from .. import identity, skills
@@ -30,7 +32,8 @@ async def get_skill(name: str) -> dict:
     Args:
         name: Exact skill name as listed (e.g. 周报助手 or my-skill; case preserved).
     """
-    return skills.get_my_skill_content(_uid(), name)
+    # the hidden skill store is disk I/O — off the event loop.
+    return await asyncio.to_thread(skills.get_my_skill_content, _uid(), name)
 
 
 @tool
@@ -46,7 +49,7 @@ async def save_skill(name: str, description: str, body: str, category: str | Non
         body: The full instruction body (concrete steps + output format) — plain markdown, NO frontmatter.
         category: Optional market category id, one of: idea, research, writing, efficiency, language, engineering, other.
     """
-    s = skills.save_my_skill(_uid(), name, description, body, category)
+    s = await asyncio.to_thread(skills.save_my_skill, _uid(), name, description, body, category)
     return {
         "ok": True,
         "name": s.name,

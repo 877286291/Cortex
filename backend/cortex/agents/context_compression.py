@@ -62,9 +62,21 @@ def estimate_messages(messages: list) -> int:
     return sum(_estimate_tokens(message_text(m)[1]) for m in messages)
 
 
+_context_window_cache: int | None = None
+
+
 async def _detect_context_window() -> int:
+    # The model's context window is fixed for the life of the process (it
+    # comes from the serving config, not per-request state) — probe the
+    # endpoint ONCE and cache, including the fallback: compaction_threshold
+    # runs on every agent run, and an uncached /v1/models round-trip (up to
+    # the 4s timeout on a dead endpoint) would tax every single run.
+    global _context_window_cache
+    if _context_window_cache is not None:
+        return _context_window_cache
     if config.COMPACT_AT > 0:
         return config.COMPACT_AT
+    window = 262_144
     try:
         import httpx
         base = config.MODEL_BASE_URL.rstrip("/")
@@ -75,10 +87,11 @@ async def _detect_context_window() -> int:
                 entry = next((m for m in data.get("data", [])
                               if m.get("id") == config.DEFAULT_MODEL), (data.get("data") or [{}])[0])
                 if entry.get("max_input_tokens"):
-                    return int(entry["max_input_tokens"])
+                    window = int(entry["max_input_tokens"])
     except Exception:
         pass
-    return 262_144
+    _context_window_cache = window
+    return window
 
 
 async def compaction_threshold() -> int:

@@ -15,6 +15,7 @@ from cortex.agui_bridge import (
     ThreadHistory,
     _assistant_turn_frames,
     _bucket_intact,
+    _materialize_recorded,
     _record_frame,
     _user_turn_frames,
 )
@@ -156,6 +157,7 @@ def test_record_frame_coalesces_same_message_content():
     _record_frame(rec, {"type": "TEXT_MESSAGE_CONTENT", "messageId": "m", "delta": "案"})
     # a different messageId starts a fresh frame instead of merging
     _record_frame(rec, {"type": "TEXT_MESSAGE_CONTENT", "messageId": "m2", "delta": "x"})
+    _materialize_recorded(rec)  # joins the per-token _dparts into delta
     assert [f["type"] for f in rec] == [
         "REASONING_CONTENT", "TEXT_MESSAGE_CONTENT", "TEXT_MESSAGE_CONTENT",
     ]
@@ -169,6 +171,7 @@ def test_record_frame_coalescing_resets_on_other_frames():
     _record_frame(rec, {"type": "REASONING_CONTENT", "messageId": "r", "delta": "a"})
     _record_frame(rec, {"type": "TOOL_CALL_START", "toolCallId": "t", "toolCallName": "exec"})
     _record_frame(rec, {"type": "REASONING_CONTENT", "messageId": "r", "delta": "b"})
+    _materialize_recorded(rec)  # joins the per-token _dparts into delta
     assert [f["type"] for f in rec] == [
         "REASONING_CONTENT", "TOOL_CALL_START", "REASONING_CONTENT",
     ]

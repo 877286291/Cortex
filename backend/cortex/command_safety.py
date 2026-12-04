@@ -48,7 +48,7 @@ _GIT_READONLY = frozenset({
     "branch", "tag", "remote", "config", "stash", "worktree",
 })
 _GIT_BRANCH_LIST = frozenset({"-a", "-r", "-v", "-vv", "--all", "--remotes", "--no-color"})
-_GIT_REMOTE_LIST = frozenset({"-v", "-v"})
+_GIT_REMOTE_LIST = frozenset({"-v"})
 
 
 def _args_ok(binary: str, args: list[str]) -> tuple[bool, str]:

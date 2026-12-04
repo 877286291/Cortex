@@ -525,6 +525,20 @@ def _skill_dir_files(d: Path) -> list[tuple[str, bytes]]:
     return out
 
 
+def _dir_signature(d: Path) -> tuple | None:
+    """(count, total_size, sorted (relpath, mtime_ns, size) tuples) of a skill
+    dir's files (meta excluded); None on any stat/read failure."""
+    try:
+        entries = []
+        for f in sorted(d.rglob("*")):
+            if f.is_file() and f.name != SHARED_META_FILE:
+                st = f.stat()
+                entries.append((f.relative_to(d).as_posix(), st.st_mtime_ns, st.st_size))
+        return (len(entries), sum(e[2] for e in entries), tuple(entries))
+    except OSError:
+        return None
+
+
 def has_skill_update(uid: str, name: str) -> bool:
     """True when the user's INSTALLED copy differs from the current published
     version (content-based) — i.e. the owner re-published after the install."""
@@ -532,6 +546,13 @@ def has_skill_update(uid: str, name: str) -> bool:
     src = shared_dir() / n
     dst = installed_root(uid) / n
     if not (src / "SKILL.md").is_file() or not (dst / "SKILL.md").is_file():
+        return False
+    # Fast path: stat metadata only (mtime/size per file). A re-publish is a
+    # fresh copy with new mtimes, so a metadata match means an identical
+    # copy; only on a mismatch fall back to the full byte comparison. This
+    # runs for EVERY installed skill on each GET /agent/skills — which the
+    # composer re-fetches on mount and after every finished run.
+    if _dir_signature(src) == _dir_signature(dst):
         return False
     return _skill_dir_files(src) != _skill_dir_files(dst)
 

@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import OrderedDict
-from typing import AsyncIterator, Optional
+from typing import AsyncIterator
 
 from fastapi import APIRouter, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -277,14 +277,31 @@ _CONTENT_TYPES = {"REASONING_CONTENT", "TEXT_MESSAGE_CONTENT"}
 
 
 def _record_frame(recorded: list[dict], ev: dict) -> None:
-    """Append one event to the replay buffer, coalescing same-message content deltas."""
+    """Append one event to the replay buffer, coalescing same-message content deltas.
+
+    Coalesced deltas accumulate in a private ``_dparts`` LIST (O(1) per token
+    — a long reasoning block is thousands of tiny deltas, and string
+    concatenation per token would be O(n²)); ``_materialize_recorded`` joins
+    them back into ``delta`` before any frame leaves this module.
+    """
     t = ev.get("type")
     if t in _CONTENT_TYPES and recorded:
         last = recorded[-1]
         if last.get("type") == t and last.get("messageId") == ev.get("messageId"):
-            last["delta"] = str(last.get("delta", "")) + str(ev.get("delta", ""))
+            parts = last.get("_dparts")
+            if parts is None:
+                parts = last["_dparts"] = [str(last.get("delta", ""))]
+            parts.append(str(ev.get("delta", "")))
             return
     recorded.append(ev)
+
+
+def _materialize_recorded(frames: list[dict]) -> None:
+    """Join any accumulated ``_dparts`` back into ``delta`` (in place)."""
+    for f in frames:
+        parts = f.pop("_dparts", None)
+        if parts is not None:
+            f["delta"] = "".join(parts)
 
 
 async def _run_stream(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str]:
@@ -307,6 +324,7 @@ async def _run_stream(thread_id: str, run_id: str, run_input: dict) -> AsyncIter
         # new ones are complete (a failed regenerate leaves the old reply
         # intact).
         HISTORY.drop_last_run(thread_id)
+    _materialize_recorded(recorded)
     HISTORY.append(thread_id, recorded)
 
 
@@ -367,7 +385,7 @@ async def copilotkit(request: Request):
     # The frontend proxies /copilotkit same-origin; resolve the acting user from the
     # session cookie so the agent's tools + conversation record scope to the right
     # workspace. Login is mandatory — unauthenticated requests are rejected with 401.
-    ident = resolve_identity(request)
+    ident = await resolve_identity(request)
     if ident is None:
         return JSONResponse({"error": "authentication_required",
                              "message": "登录已过期或未登录，请先登录"}, status_code=401)
@@ -430,7 +448,7 @@ async def tool_approval(request: Request):
     Body: {threadId, toolCallId, approved}. Resolves the pending entry so the
     blocked tool resumes (or returns a rejection result to the model).
     """
-    ident = resolve_identity(request)
+    ident = await resolve_identity(request)
     if ident is None:
         return JSONResponse({"error": "authentication_required",
                              "message": "登录已过期或未登录，请先登录"}, status_code=401)
@@ -455,7 +473,7 @@ async def tool_question(request: Request):
     Empty `selected` means the user skipped/dismissed — the blocked tool
     resumes with an "unanswered" result.
     """
-    ident = resolve_identity(request)
+    ident = await resolve_identity(request)
     if ident is None:
         return JSONResponse({"error": "authentication_required",
                              "message": "登录已过期或未登录，请先登录"}, status_code=401)
@@ -517,7 +535,7 @@ async def skills_list(request: Request):
     The frontend refreshes it on mount and after each finished run (the agent
     may have created a new skill during the run).
     """
-    ident = resolve_identity(request)
+    ident = await resolve_identity(request)
     if ident is None:
         return _unauthorized()
     uid, uname, authed = ident
@@ -546,7 +564,7 @@ async def _skill_mutation(fn, uid: str, name: str, *args):
 @router.post("/agent/skills/{name}/publish")
 async def skill_publish(name: str, request: Request):
     """Publish the user's workspace skill into the shared library (all users)."""
-    ident = resolve_identity(request)
+    ident = await resolve_identity(request)
     if ident is None:
         return _unauthorized()
     uid, uname, authed = ident
@@ -557,7 +575,7 @@ async def skill_publish(name: str, request: Request):
 @router.delete("/agent/skills/{name}/publish")
 async def skill_unpublish(name: str, request: Request):
     """Unpublish a shared skill (publisher only)."""
-    ident = resolve_identity(request)
+    ident = await resolve_identity(request)
     if ident is None:
         return _unauthorized()
     uid, uname, authed = ident
@@ -568,7 +586,7 @@ async def skill_unpublish(name: str, request: Request):
 @router.post("/agent/skills/{name}/install")
 async def skill_install(name: str, request: Request):
     """Install a shared skill for the user (hidden install dir; then invocable)."""
-    ident = resolve_identity(request)
+    ident = await resolve_identity(request)
     if ident is None:
         return _unauthorized()
     uid, uname, authed = ident
@@ -579,7 +597,7 @@ async def skill_install(name: str, request: Request):
 @router.delete("/agent/skills/{name}/install")
 async def skill_uninstall(name: str, request: Request):
     """Remove the user's installed copy of a skill (hidden install dir)."""
-    ident = resolve_identity(request)
+    ident = await resolve_identity(request)
     if ident is None:
         return _unauthorized()
     uid, uname, authed = ident
@@ -591,7 +609,7 @@ async def skill_uninstall(name: str, request: Request):
 async def skill_restore(name: str, request: Request):
     """Copy the published version of a shared skill back into the publisher's
     workspace (取回工作区) so it can be edited and re-published."""
-    ident = resolve_identity(request)
+    ident = await resolve_identity(request)
     if ident is None:
         return _unauthorized()
     uid, uname, authed = ident
@@ -602,7 +620,7 @@ async def skill_restore(name: str, request: Request):
 @router.post("/agent/skills/{name}/update")
 async def skill_update(name: str, request: Request):
     """Re-copy the current published version over the user's installed copy."""
-    ident = resolve_identity(request)
+    ident = await resolve_identity(request)
     if ident is None:
         return _unauthorized()
     uid, uname, authed = ident
@@ -613,7 +631,7 @@ async def skill_update(name: str, request: Request):
 @router.delete("/agent/skills/{name}")
 async def skill_delete(name: str, request: Request):
     """Delete the user's own copy of a skill (hidden skill store)."""
-    ident = resolve_identity(request)
+    ident = await resolve_identity(request)
     if ident is None:
         return _unauthorized()
     uid, uname, authed = ident
@@ -624,7 +642,7 @@ async def skill_delete(name: str, request: Request):
 @router.get("/agent/skills/{name}")
 async def skill_get(name: str, request: Request):
     """Full editable content of the user's own skill (Explore 编辑)."""
-    ident = resolve_identity(request)
+    ident = await resolve_identity(request)
     if ident is None:
         return _unauthorized()
     uid, uname, authed = ident
@@ -641,7 +659,7 @@ async def skill_get(name: str, request: Request):
 @router.put("/agent/skills/{name}")
 async def skill_edit(name: str, request: Request):
     """Edit the user's own skill: rename (body `name`) + description/category/body."""
-    ident = resolve_identity(request)
+    ident = await resolve_identity(request)
     if ident is None:
         return _unauthorized()
     uid, uname, authed = ident
@@ -674,7 +692,7 @@ async def skill_upload(
     Multipart form: ``name`` field + repeated ``files`` parts whose filenames may
     carry a relative path (folder uploads preserve the structure).
     """
-    ident = resolve_identity(request)
+    ident = await resolve_identity(request)
     if ident is None:
         return _unauthorized()
     uid, uname, authed = ident

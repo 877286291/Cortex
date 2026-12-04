@@ -24,7 +24,7 @@ import time
 import uuid
 
 _log = logging.getLogger("cortex.coordinator")
-from typing import AsyncIterator, Any, Optional
+from typing import AsyncIterator, Any
 
 from langchain_core.messages import (AIMessage, BaseMessage, HumanMessage, SystemMessage,
                                      ToolMessage)
@@ -38,6 +38,10 @@ from .prompts import build_prompt
 
 PROTO_VERSION = "1.0"
 RECURSION_LIMIT = 60
+
+# Candidate = text after an @ up to the next @ or line break (see
+# _resolve_ref_candidate for how a real path may contain spaces).
+_REF_RE = re.compile(r"@([^\n@]+)")
 
 # Sent when the model ends a turn with thinking only (no text, no tool
 # calls) — a recurring failure mode of thinking models in long agent
@@ -271,10 +275,15 @@ def _file_reference_note(lc_msgs: list[BaseMessage]) -> str:
     uid = user_id()
     if not uid or not lc_msgs:
         return ""
-    # Candidate = text after an @ up to the next @ or line break. The real
-    # path may contain spaces (folder names), so it is resolved against the
-    # workspace in _resolve_ref_candidate instead of a character-class regex.
-    ref_re = re.compile(r"@([^\n@]+)")
+    # Collect @ref candidates first: when the user's messages contain no @ at
+    # all there is nothing to inline and the workspace-tree walk below can be
+    # skipped entirely (it runs on every run, most messages have no refs).
+    cands: list[str] = []
+    for m in lc_msgs:
+        if isinstance(m, HumanMessage) and isinstance(m.content, str) and "@" in m.content:
+            cands.extend(_REF_RE.findall(m.content))
+    if not cands:
+        return ""
     try:
         root = workspace_root(uid).resolve()
     except Exception:
@@ -285,13 +294,11 @@ def _file_reference_note(lc_msgs: list[BaseMessage]) -> str:
             norm_index.setdefault("".join(rel.split()), rel)
     refs: list[str] = []
     seen: set[str] = set()
-    for m in lc_msgs:
-        if isinstance(m, HumanMessage) and isinstance(m.content, str):
-            for cand in ref_re.findall(m.content):
-                ref = _resolve_ref_candidate(uid, cand, norm_index, root)
-                if ref and ref not in seen:
-                    seen.add(ref)
-                    refs.append(ref)
+    for cand in cands:
+        ref = _resolve_ref_candidate(uid, cand, norm_index, root)
+        if ref and ref not in seen:
+            seen.add(ref)
+            refs.append(ref)
     if not refs:
         return ""
     blocks = []
@@ -365,9 +372,15 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
     # Fold any @-referenced workspace files and an active skill command into the
     # system prompt (the model requires the system message at the very front —
     # so we append here, not after).
-    ref_note = await asyncio.to_thread(_file_reference_note, lc_msgs)
-    skill_note = await asyncio.to_thread(_skill_note, lc_msgs)
-    system = SystemMessage(content=build_prompt() + ref_note + skill_note)
+    # build_prompt reads USER.md and scans the skill dirs — run all three
+    # disk-bound prompt pieces in parallel worker threads instead of
+    # sequentially on the event loop.
+    ref_note, skill_note, base_prompt = await asyncio.gather(
+        asyncio.to_thread(_file_reference_note, lc_msgs),
+        asyncio.to_thread(_skill_note, lc_msgs),
+        asyncio.to_thread(build_prompt),
+    )
+    system = SystemMessage(content=base_prompt + ref_note + skill_note)
     full = [system, *lc_msgs]
     compacted = await compact_messages(full, thread_id)
 

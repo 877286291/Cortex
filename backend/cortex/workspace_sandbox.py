@@ -314,12 +314,17 @@ async def _rebuild_if_stale(name: str, directory: Path, target: str) -> bool:
 async def _ensure_run(key: str) -> None:
     name = container_name(key)
     directory = host_dir(key)
-    (directory / "uploads").mkdir(parents=True, exist_ok=True)
-    try:
-        subprocess.run(["chown", "-R", f"{WS_UID}:{WS_UID}", str(directory)],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
-    except Exception:
-        pass
+    # The recursive chown can take up to 30s on a large workspace — run it in
+    # a worker thread or it stalls the whole event loop (every SSE stream)
+    # during the user's first request after a backend restart.
+    async def _prep_dir() -> None:
+        (directory / "uploads").mkdir(parents=True, exist_ok=True)
+        try:
+            subprocess.run(["chown", "-R", f"{WS_UID}:{WS_UID}", str(directory)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+        except Exception:
+            pass
+    await asyncio.to_thread(_prep_dir)
     exists = await _docker(["inspect", name])
     if exists["exit"] != 0:
         await _ensure_image()
@@ -698,29 +703,33 @@ async def upload_files(user_id: str, entries: list[tuple[str, bytes]], dest_dir:
         written.append(f"{dest}/{clean}" if dest else clean)
     # Host-side writes are root-owned; hand the written files and any new
     # directories to the workspace user so the agent (which runs as wsuser
-    # inside the container) can edit them.
+    # inside the container) can edit them. (chown on many files can take
+    # seconds — keep it off the event loop.)
     if targets:
         chown_args = [str(p) for p in sorted(new_dirs)] + [str(t) for t in targets]
-        try:
-            subprocess.run(["chown", f"{WS_UID}:{WS_UID}", *chown_args],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
-        except Exception:
-            pass
+
+        def _chown() -> None:
+            try:
+                subprocess.run(["chown", f"{WS_UID}:{WS_UID}", *chown_args],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+            except Exception:
+                pass
+        await asyncio.to_thread(_chown)
     return {"paths": written, "bytes": total}
 
 
 async def list_files(user_id: str) -> list[dict]:
     key = sanitize_user_id(user_id)
     up = host_dir(key) / "uploads"
-    try:
-        entries = sorted(up.iterdir())
-    except OSError:
-        return []
-    out = []
-    for e in entries:
-        if e.is_file():
-            out.append({"name": e.name, "size": e.stat().st_size})
-    return out
+
+    def _list() -> list[dict]:
+        try:
+            entries = sorted(up.iterdir())
+        except OSError:
+            return []
+        return [{"name": e.name, "size": e.stat().st_size} for e in entries if e.is_file()]
+
+    return await asyncio.to_thread(_list)
 
 
 TREE_MAX_DEPTH = 4
@@ -737,12 +746,16 @@ def _skip_dir(name: str) -> bool:
 async def list_tree(user_id: str, depth: int = TREE_MAX_DEPTH) -> dict:
     key = sanitize_user_id(user_id)
     root = host_dir(key)
-    (root / "uploads").mkdir(parents=True, exist_ok=True)
     depth = min(depth or TREE_MAX_DEPTH, 8)
-    return {"dir": "/", "tree": await _walk_tree(root, depth)}
+    # The frontend polls this every 15s while the panel is open; a recursive
+    # walk of a large workspace is real I/O — keep it off the event loop.
+    def _walk() -> dict:
+        (root / "uploads").mkdir(parents=True, exist_ok=True)
+        return {"dir": "/", "tree": _walk_tree_sync(root, depth)}
+    return await asyncio.to_thread(_walk)
 
 
-async def _walk_tree(abs_dir: Path, depth: int) -> list[dict]:
+def _walk_tree_sync(abs_dir: Path, depth: int) -> list[dict]:
     try:
         entries = sorted(abs_dir.iterdir(), key=lambda e: e.name)
     except OSError:
@@ -754,7 +767,7 @@ async def _walk_tree(abs_dir: Path, depth: int) -> list[dict]:
         if e.is_dir():
             if _skip_dir(e.name):
                 continue
-            children = await _walk_tree(e, depth - 1) if depth > 1 else []
+            children = _walk_tree_sync(e, depth - 1) if depth > 1 else []
             out.append({"name": e.name, "type": "dir",
                         "expanded": depth > 1 and bool(children), "children": children})
         elif e.is_file():
@@ -766,22 +779,27 @@ async def read_workspace_file(user_id: str, rel_path: str) -> dict:
     key = sanitize_user_id(user_id)
     root = host_dir(key)
     rel = rel_path or ""
-    abs_path = (root / rel.lstrip("/")).resolve()
-    if abs_path != root.resolve() and root.resolve() not in abs_path.parents:
-        raise WorkspaceError("bad path")
-    if not abs_path.is_file():
-        raise WorkspaceError("not found")
-    size = abs_path.stat().st_size
-    if size > FILE_READ_MAX:
-        return {"path": rel_path, "size": size, "notice": f"文件较大（{size} 字节），暂不预览"}
-    data = abs_path.read_bytes()
-    # Preview only supports text: reject binaries (null bytes) and anything
-    # that is not valid UTF-8 (catches null-free binaries like some
-    # compressed/archived payloads, which would otherwise render as mojibake).
-    if b"\x00" in data:
-        return {"path": rel_path, "size": size, "notice": "二进制文件，暂不预览"}
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError:
-        return {"path": rel_path, "size": size, "notice": "二进制文件，暂不预览"}
-    return {"path": rel_path, "size": size, "content": text}
+
+    def _read() -> dict:
+        abs_path = (root / rel.lstrip("/")).resolve()
+        if abs_path != root.resolve() and root.resolve() not in abs_path.parents:
+            raise WorkspaceError("bad path")
+        if not abs_path.is_file():
+            raise WorkspaceError("not found")
+        size = abs_path.stat().st_size
+        if size > FILE_READ_MAX:
+            return {"path": rel_path, "size": size, "notice": f"文件较大（{size} 字节），暂不预览"}
+        data = abs_path.read_bytes()
+        # Preview only supports text: reject binaries (null bytes) and anything
+        # that is not valid UTF-8 (catches null-free binaries like some
+        # compressed/archived payloads, which would otherwise render as mojibake).
+        if b"\x00" in data:
+            return {"path": rel_path, "size": size, "notice": "二进制文件，暂不预览"}
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            return {"path": rel_path, "size": size, "notice": "二进制文件，暂不预览"}
+        return {"path": rel_path, "size": size, "content": text}
+
+    # Up to 200KB of read_bytes + decode — off the event loop.
+    return await asyncio.to_thread(_read)

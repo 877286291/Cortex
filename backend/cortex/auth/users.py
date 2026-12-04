@@ -8,20 +8,19 @@
 """
 from __future__ import annotations
 
+import datetime
 import hashlib
 import hmac
-import os
+import re
 import secrets
 import sqlite3
 import time
 from contextlib import contextmanager
-from pathlib import Path
 
 from .. import config
 
 DB_PATH = config.AUTH_DB
 SESSION_TTL_S = config.SESSION_TTL_S
-COOKIE_NAME = config.AUTH_COOKIE_NAME
 
 
 class AuthError(Exception):
@@ -85,12 +84,10 @@ def assert_valid_password(password: str) -> None:
 
 
 def _re_match(pattern: str, s: str) -> bool:
-    import re
     return re.fullmatch(pattern, s) is not None
 
 
 def _now_iso() -> str:
-    import datetime
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 

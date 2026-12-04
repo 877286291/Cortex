@@ -12,8 +12,10 @@ import re
 import time
 from pathlib import Path
 
+import threading
+
 from . import config
-from .workspace_sandbox import sanitize_user_id
+from .workspace_sandbox import WorkspaceError, sanitize_user_id
 
 # ── TODO list (TODO.md) ─────────────────────────────────────────────────────
 _TODO_FILE = "TODO.md"
@@ -255,6 +257,21 @@ def _conv_path(user_id: str) -> Path:
     return config.WORKSPACE_BASE / sanitize_user_id(user_id) / _CONV_FILE
 
 
+# Per-user locks serializing the conversation file's read-modify-write paths
+# (record / delete_thread / clear_threads). The file is append-only, so a lone
+# append is safe, but delete/clear rewrite the WHOLE file — without the lock a
+# concurrent turn being recorded during the rewrite window would be lost.
+_conv_locks: dict[str, threading.Lock] = {}
+
+
+def _conv_lock(user_id: str) -> threading.Lock:
+    try:
+        key = sanitize_user_id(user_id)
+    except WorkspaceError:
+        key = (user_id or "").strip().lower()
+    return _conv_locks.setdefault(key, threading.Lock())
+
+
 def _should_record(user_id: str, text: str) -> bool:
     key = f"{user_id}:{hashlib.sha1(text.encode()).hexdigest()[:16]}"
     now = time.time()
@@ -314,8 +331,9 @@ def record_conversation(user_id: str, thread_id=None, user_text=None, assistant_
     try:
         # No size-based eviction: the file grows with usage and old turns are
         # kept verbatim (replay must not lose early history).
-        with p.open("a", encoding="utf8") as f:
-            f.write("\n".join(lines) + "\n")
+        with _conv_lock(user_id):
+            with p.open("a", encoding="utf8") as f:
+                f.write("\n".join(lines) + "\n")
     except Exception:
         pass
 
@@ -326,6 +344,12 @@ def thread_turns(user_id: str, thread_id: str, limit: int = 400) -> list[dict]:
     Used by ``agent/connect`` to replay a thread's history after the in-memory
     frame buffer is gone (e.g. after a container restart) — the durable source
     of truth is this JSONL, so the sidebar's conversation list never goes empty.
+
+    Records are appended chronologically and only the LAST ``limit`` turns are
+    ever returned, so the scan walks the file from the TAIL in 1MB chunks and
+    stops as soon as enough matching turns are collected: replaying a hot
+    thread thousands of times no longer re-reads the user's whole (growing)
+    history every page load.
     """
     tid = (thread_id or "").strip()
     if not tid:
@@ -334,31 +358,47 @@ def thread_turns(user_id: str, thread_id: str, limit: int = 400) -> list[dict]:
         p = _conv_path(user_id)
         if not p.exists():
             return []
-        turns = []
-        with p.open("r", encoding="utf8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    e = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if e.get("threadId") != tid:
-                    continue
-                role = e.get("role")
-                text = e.get("text") or ""
-                reasoning = e.get("reasoning") or ""
-                if role not in ("user", "assistant"):
-                    continue
-                if not text and not (role == "assistant" and reasoning):
-                    continue
-                turns.append({"role": role, "text": text, "t": e.get("t") or 0,
-                              "reasoning": reasoning,
-                              "reasoningStartedAt": e.get("reasoningStartedAt") or 0,
-                              "reasoningEndedAt": e.get("reasoningEndedAt") or 0,
-                              "reasoningSegments": e.get("reasoningSegments") or []})
-        return turns[-limit:]
+        turns: list[dict] = []
+        CHUNK = 1 << 20
+        with p.open("rb") as f:
+            size = f.seek(0, 2)
+            head = b""  # leading partial line carried over from the next chunk out
+            pos = size
+            while pos > 0 and len(turns) < limit:
+                read_from = max(0, pos - CHUNK)
+                f.seek(read_from)
+                data = f.read(pos - read_from) + head
+                pos = read_from
+                parts = data.split(b"\n")
+                if pos == 0:
+                    head = b""
+                    lines = reversed(parts)
+                else:
+                    head = parts[0]
+                    lines = reversed(parts[1:])
+                for raw in lines:
+                    line = raw.decode("utf8", "replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        e = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if e.get("threadId") != tid:
+                        continue
+                    role = e.get("role")
+                    text = e.get("text") or ""
+                    reasoning = e.get("reasoning") or ""
+                    if role not in ("user", "assistant"):
+                        continue
+                    if not text and not (role == "assistant" and reasoning):
+                        continue
+                    turns.append({"role": role, "text": text, "t": e.get("t") or 0,
+                                  "reasoning": reasoning,
+                                  "reasoningStartedAt": e.get("reasoningStartedAt") or 0,
+                                  "reasoningEndedAt": e.get("reasoningEndedAt") or 0,
+                                  "reasoningSegments": e.get("reasoningSegments") or []})
+        return list(reversed(turns))
     except Exception:
         return []
 
@@ -411,22 +451,23 @@ def delete_thread(user_id: str, thread_id: str) -> int:
         p = _conv_path(user_id)
         if not p.exists():
             return 0
-        raw = p.read_text(encoding="utf8").split("\n")
-        kept, removed = [], 0
-        for line in raw:
-            if not line:
-                continue
-            try:
-                e = json.loads(line)
-            except json.JSONDecodeError:
-                kept.append(line)
-                continue
-            if e.get("threadId") == tid:
-                removed += 1
-            else:
-                kept.append(line)
-        if removed:
-            p.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf8")
+        with _conv_lock(user_id):  # full-file read-rewrite: atomic vs. recorders
+            raw = p.read_text(encoding="utf8").split("\n")
+            kept, removed = [], 0
+            for line in raw:
+                if not line:
+                    continue
+                try:
+                    e = json.loads(line)
+                except json.JSONDecodeError:
+                    kept.append(line)
+                    continue
+                if e.get("threadId") == tid:
+                    removed += 1
+                else:
+                    kept.append(line)
+            if removed:
+                p.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf8")
         return removed
     except Exception:
         return 0
@@ -438,8 +479,9 @@ def clear_threads(user_id: str) -> int:
         p = _conv_path(user_id)
         if not p.exists():
             return 0
-        n = sum(1 for line in p.read_text(encoding="utf8").split("\n") if line)
-        p.unlink()
+        with _conv_lock(user_id):  # a turn recorded during the unlink window
+            n = sum(1 for line in p.read_text(encoding="utf8").split("\n") if line)
+            p.unlink()
         return n
     except Exception:
         return 0
