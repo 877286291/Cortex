@@ -556,7 +556,7 @@ def test_list_skills_order_builtin_custom_installed_shared(shared_env):
 def test_publish_rejects_oversized_dir(shared_env, monkeypatch):
     _, ws, _, ms = shared_env
     _seed(ms["u1"], "big-skill", helper=("refs/blob.md", "x" * 300))
-    monkeypatch.setattr(S, "MAX_SHARED_SKILL_BYTES", 100)
+    monkeypatch.setattr(S.model, "MAX_SHARED_SKILL_BYTES", 100)
     with pytest.raises(ValueError):
         S.publish_skill("u1", "big-skill", "张三")
 
@@ -726,7 +726,7 @@ def test_sync_builtin_skill_helpers(tmp_path, monkeypatch):
     (builtin / "deep-research" / "SKILL.md").write_text(
         _skill_md("deep-research", "调研", "步骤"), encoding="utf-8")
     (builtin / "deep-research" / "scripts" / "run.py").write_text("print(1)\n", encoding="utf-8")
-    monkeypatch.setattr(S, "BUILTIN_DIR", builtin)
+    monkeypatch.setattr(S.model, "BUILTIN_DIR", builtin)
     monkeypatch.setattr(S.files, "workspace_root", lambda uid: tmp_path / "ws")
     monkeypatch.setattr(S.config, "MY_SKILLS_DIR", tmp_path / "myskills")
     S.clear_cache()
