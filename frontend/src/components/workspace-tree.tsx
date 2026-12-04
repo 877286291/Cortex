@@ -760,7 +760,13 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
     width: number;
     height: number;
   } | null>(null);
-  const dirsPanelRef = useRef<HTMLDivElement>(null);
+  // The 目录 tab panel UNMOUNTS its content while another tab is active
+  // (react-aria-components' TabPanel renders null when not selected), so after
+  // 预览 → 切回目录 a FRESH node is mounted. Mirror the node into state: the
+  // native-listener effects below depend on it and re-bind to the new node
+  // (a plain useRef would keep the listeners on the detached old node,
+  // silently killing dblclick / folder-toggle / drag-drop).
+  const [dirsPanelEl, setDirsPanelEl] = useState<HTMLDivElement | null>(null);
 
   const byId = useMemo(() => {
     const map = new Map<string, WsNode>();
@@ -834,7 +840,7 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
   }, [allExpanded, allDirKeys, setExpandedKeys]);
 
   useEffect(() => {
-    const el = dirsPanelRef.current;
+    const el = dirsPanelEl;
     if (!el) return;
     const hasFiles = (e: DragEvent) =>
       Array.from(e.dataTransfer?.types ?? []).includes("Files");
@@ -927,7 +933,7 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
       el.removeEventListener("dragleave", onDragLeave, true);
       el.removeEventListener("drop", onDrop, true);
     };
-  }, [byId, uploadFilesTo]);
+  }, [dirsPanelEl, byId, uploadFilesTo]);
 
   // Wrap the workspace contents in a synthetic 家目录 root so the tree
   // shows the full hierarchy (家目录 → top-level entries), like an OS
@@ -964,11 +970,15 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
   // opens our own context menu (TreeContextMenu). Both are bound as native
   // listeners (not React onClick) so they work even when React's delegated
   // event dispatch is unavailable for this subtree.
-  const treeWrapRef = useRef<HTMLDivElement>(null);
   /** Open context menu: right-clicked node id (null = blank area) + cursor point. */
   const [menu, setMenu] = useState<{key: string | null; x: number; y: number} | null>(null);
+  // The tree wrapper only exists while the tree renders (loading / empty /
+  // error swap it out), AND the whole 目录 panel remounts on tab switches —
+  // mirror the node into state so the native listeners below re-bind to a
+  // fresh node instead of dangling on the old one (see dirsPanelEl).
+  const [treeWrapEl, setTreeWrapEl] = useState<HTMLDivElement | null>(null);
   useEffect(() => {
-    const el = treeWrapRef.current;
+    const el = treeWrapEl;
     if (!el) return;
     const onClick = (e: MouseEvent) => {
       // Ctrl/Cmd/Shift+click is building a multi-selection — react-aria's
@@ -1052,7 +1062,7 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
       el.removeEventListener("dblclick", onDblClick);
       el.removeEventListener("keydown", onKeyDown);
     };
-  }, [byId, setExpandedKeys, setSelectedKeys, toggleAllExpanded, requestDeleteFor, openPreview, pathname]);
+  }, [treeWrapEl, byId, setExpandedKeys, setSelectedKeys, toggleAllExpanded, requestDeleteFor, openPreview, pathname]);
 
   // Context-menu targets: the right-clicked node (or the home root for blank
   // space) and the folder that would receive a new file/folder.
@@ -1269,7 +1279,7 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
             h-full — the scrollbar only appears once the content exceeds the
             panel. (Terminal/preview panels keep their own internal scrollers.) */}
         <Tabs.Panel className="flex min-h-0 flex-1 flex-col overflow-y-auto" id="dirs">
-          <div ref={dirsPanelRef} className="relative flex flex-1 flex-col">
+          <div ref={setDirsPanelEl} className="relative flex flex-1 flex-col">
           {dndNotice ? (
             <div
               role="status"
@@ -1314,7 +1324,7 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
             // (right-clicks on the blank area below the rows land on the
             // wrapper and get the root-level menu) yet grows with a long tree
             // so the panel's overflow-y-auto kicks in with a scrollbar.
-            <div ref={treeWrapRef} className="flex-1">
+            <div ref={setTreeWrapEl} className="flex-1">
               <FileTree
                 aria-label="工作区目录"
                 dragAndDropHooks={dragAndDropHooks}
