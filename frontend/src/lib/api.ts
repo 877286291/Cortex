@@ -88,6 +88,16 @@ export interface RunInput {
   /** Composer "自动授权" toggle: when true the backend runs gated tools
    *  (exec) without the in-chat approval card for this run. */
   autoApprove?: boolean;
+  /** Model pinned by the composer's picker (backend registry id); the backend
+   *  uses it for the whole run and falls back to the deployment default when
+   *  absent. */
+  model?: string;
+  /** Composer thinking picker: enable the model's reasoning (chat
+   *  template's enable_thinking). */
+  enableThinking?: boolean;
+  /** Composer thinking picker: reasoning strength (backend registry:
+   *  low/medium/xhigh). Sent only when enableThinking is true. */
+  thinkingEffort?: string;
   /**
    * Re-run of an existing turn (Regenerate button): the backend replaces the
    * previous reply in the replay history instead of recording a duplicate

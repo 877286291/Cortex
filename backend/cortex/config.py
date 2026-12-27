@@ -27,6 +27,24 @@ MODEL_BASE_URL = os.environ.get(
 MODEL_API_KEY = os.environ.get("MODEL_API_KEY", "cortex")
 DEFAULT_MODEL = os.environ.get("MODEL_NAME", os.environ.get("OLLAMA_MODEL", "qwen3.8-27b"))
 
+# Models selectable in the composer's picker (frontend CHAT_MODELS must mirror
+# this). Every choice is served by the same OpenAI-compatible endpoint
+# (MODEL_BASE_URL / MODEL_API_KEY) — choices differ ONLY in the model id sent
+# to the provider. DEFAULT_MODEL (env MODEL_NAME) is always included and is
+# the fallback for runs that don't request a model.
+EXTRA_MODEL_CHOICES = ()
+MODEL_CHOICES = tuple(dict.fromkeys([DEFAULT_MODEL, *EXTRA_MODEL_CHOICES]))
+
+# Thinking controls for the composer's picker. Two knobs, sent per run:
+#   enableThinking (bool)  -> chat_template_kwargs={"enable_thinking": bool}
+#                             (Qwen3 hybrid mode; sglang honours it)
+#   thinkingEffort (str)   -> the OpenAI-compatible `reasoning_effort` field
+# sglang rejects unknown efforts with a 400 — its valid set is low/medium/
+# xhigh (xhigh is the provider default). The frontend picker sends these wire
+# values directly (its middle tier is "medium"/中, the default); an "off"
+# choice disables thinking entirely and sends no effort.
+THINKING_EFFORT_CHOICES = ("low", "medium", "xhigh")
+
 # ── Per-user workspace (host bind dir backing the Docker containers) ──────
 WORKSPACE_BASE = Path(
     os.environ.get("CORTEX_WORKSPACE_DIR", os.path.join(os.path.expanduser("~"), ".cortex", "workspaces"))

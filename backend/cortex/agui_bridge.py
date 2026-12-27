@@ -16,7 +16,7 @@ from typing import AsyncIterator
 from fastapi import APIRouter, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from . import approval, identity, skills, stores
+from . import approval, config, identity, skills, stores
 from .acting import resolve_identity
 from .agents.coordinator import frame, request_stop, run as run_agent
 from .thread_history import ThreadHistory  # noqa: F401 (re-exported for tests)
@@ -176,6 +176,28 @@ async def copilotkit(request: Request):
         run_input = body
         thread_id = run_input.get("threadId") or ""
         run_id = run_input.get("runId") or ""
+        model = run_input.get("model")
+        if model is not None and (
+            not isinstance(model, str) or model not in config.MODEL_CHOICES
+        ):
+            # Reject before streaming — an SSE stream can't carry a clean HTTP
+            # error. The frontend surfaces the message as a run error.
+            return JSONResponse(
+                {"error": "invalid_model", "message": f"未知模型：{model}"},
+                status_code=400,
+            )
+        enable_thinking = run_input.get("enableThinking")
+        if enable_thinking is not None and not isinstance(enable_thinking, bool):
+            return JSONResponse(
+                {"error": "invalid_param", "message": "enableThinking 必须是布尔值"},
+                status_code=400,
+            )
+        effort = run_input.get("thinkingEffort")
+        if effort is not None and effort not in config.THINKING_EFFORT_CHOICES:
+            return JSONResponse(
+                {"error": "invalid_param", "message": f"未知的思考力度：{effort}"},
+                status_code=400,
+            )
         return _sse_response(_run_stream(thread_id, run_id, run_input))
 
     if method == "agent/connect":

@@ -149,8 +149,43 @@ export const CHAT_NAV_ITEMS: readonly ChatNavItem[] = [
   {href: "/explore", icon: Compass, id: "explore", label: "探索"},
 ] as const;
 
-// The backend serves one configured model (see /opt/Cortex/.env MODEL_NAME).
-export const CHAT_MODELS: readonly ChatModel[] = [{id: "cortex", label: "qwen3.8-27b"}] as const;
+// Models selectable in the composer — must mirror the backend registry
+// (cortex/config.py MODEL_CHOICES); the id is sent to the backend as the
+// run's `model`. First entry = the deployment default (backend env MODEL_NAME).
+export const CHAT_MODELS: readonly ChatModel[] = [
+  {id: "qwen3.8-27b", label: "qwen3.8-27b"},
+] as const;
+
+/**
+ * Provider thinking-effort levels (must mirror the backend registry
+ * cortex/config.py THINKING_EFFORT_CHOICES). These are the WIRE values sent
+ * as the run's `thinkingEffort` when thinking is on. sglang accepts
+ * low/medium/xhigh and rejects anything else with a 400.
+ */
+export type ThinkingEffort = "low" | "medium" | "xhigh";
+
+/**
+ * The composer's thinking picker ids: the provider's three effort levels plus
+ * "off" (disables reasoning via enableThinking=false). The ids ARE the wire
+ * effort values — no translation needed.
+ */
+export type ThinkingMode = "off" | ThinkingEffort;
+
+export type ChatThinkingMode = {
+  id: ThinkingMode;
+  label: string;
+  /** One-line guidance shown under the label in the dropdown. */
+  description: string;
+};
+
+// Labels/descriptions are display-only; the ids are the wire effort values
+// sent to the backend ("off" disables thinking instead of sending an effort).
+export const CHAT_THINKING_MODES: readonly ChatThinkingMode[] = [
+  {id: "xhigh", label: "超高", description: "适用于质量至关重要的复杂任务"},
+  {id: "medium", label: "中", description: "适用于常见任务（默认）"},
+  {id: "low", label: "低", description: "适用于需要快速响应且思考量极少的场景"},
+  {id: "off", label: "关闭", description: "完全禁用思考"},
+] as const;
 
 export const SUGGESTED_PROMPTS: readonly string[] = [
   "把本周的产品与设计进展总结成一份可直接发给团队的周报。",

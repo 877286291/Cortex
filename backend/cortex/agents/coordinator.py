@@ -368,6 +368,14 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
     # "自动授权" toggle from the composer: when on, gated tools (exec) run
     # without the in-chat approval card for this run.
     identity.set_auto_approve(bool(run_input.get("autoApprove")))
+    # Model pinned by the composer's picker (route-validated against
+    # config.MODEL_CHOICES); unset falls back to the deployment default.
+    llm.set_run_model(run_input.get("model") or None)
+    # Thinking controls from the composer's picker (route-validated against
+    # config.THINKING_EFFORT_CHOICES): enableThinking (bool) + thinkingEffort.
+    # Absent/None → no bind → provider default (current behaviour preserved).
+    llm.set_run_thinking(run_input.get("enableThinking"),
+                         run_input.get("thinkingEffort") or None)
     lc_msgs = to_langchain_messages(run_input.get("messages") or [])
     # Fold any @-referenced workspace files and an active skill command into the
     # system prompt (the model requires the system message at the very front —

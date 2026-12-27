@@ -5,6 +5,7 @@ import type {ChatStatus} from "@heroui-pro/react";
 import type {ChangeEvent} from "react";
 
 import {
+  Bulb,
   File as FileIcon,
   Folder as FolderIcon,
   Globe,
@@ -17,9 +18,11 @@ import {ListBox, Select} from "@heroui/react";
 import {PromptInput, TokenFieldValue, usePromptInputTokens} from "@heroui-pro/react";
 import {useCallback, useEffect, useRef, useState, type ClipboardEvent, type DragEvent} from "react";
 
-import {CHAT_MODELS} from "../data/chat";
+import {CHAT_MODELS, CHAT_THINKING_MODES, type ThinkingMode} from "../data/chat";
 import {chatStrings} from "../i18n/strings";
 import {getAutoApprove, setAutoApprove} from "../lib/auto-approve";
+import {getModelChoice, setModelChoice} from "../lib/model-choice";
+import {getThinkingMode, setThinkingMode} from "../lib/thinking-choice";
 import {
   WORKSPACE_REF_MIME,
   WORKSPACE_TREE_CHANGED_EVENT,
@@ -172,7 +175,6 @@ function findCompleteInlineToken(
 
 export interface ChatComposerProps {
   className?: string;
-  modelId?: string;
   placeholder?: string;
   /** Composer lifecycle, driven by the chat run. */
   status: ChatStatus;
@@ -187,7 +189,6 @@ export interface ChatComposerProps {
 
 export function ChatComposer({
   className,
-  modelId = CHAT_MODELS[0]?.id ?? "cortex",
   placeholder = chatStrings.composer.placeholder,
   prefill = null,
   prefillSeq = 0,
@@ -210,6 +211,28 @@ export function ChatComposer({
       setAutoApprove(!prev);
       return !prev;
     });
+  }, []);
+  // Model picker: the selected model id rides along with every run — the chat
+  // hook reads the same store at send time (see lib/model-choice). Hydrated
+  // after mount (SSR-safe), like the auto-approve toggle.
+  const [model, setModel] = useState(CHAT_MODELS[0]?.id ?? "");
+  useEffect(() => {
+    setModel(getModelChoice());
+  }, []);
+  const changeModel = useCallback((id: string) => {
+    setModel(id);
+    setModelChoice(id);
+  }, []);
+  // Thinking picker: "off" or an effort level. Rides along with every run
+  // (the chat hook reads the same store at send time, see lib/thinking-choice).
+  // Hydrated after mount (SSR-safe), like the model picker.
+  const [thinking, setThinking] = useState<ThinkingMode>("medium");
+  useEffect(() => {
+    setThinking(getThinkingMode());
+  }, []);
+  const changeThinking = useCallback((mode: ThinkingMode) => {
+    setThinking(mode);
+    setThinkingMode(mode);
   }, []);
   // Slash menus: `/` = skills, `@` = workspace files. Fetched lists + the
   // token-field state that tracks the active trigger, query, and inserts chips.
@@ -703,29 +726,70 @@ export function ChatComposer({
               >
                 <Paperclip className="size-4" />
               </PromptInput.Action>
-              <Select
-                aria-label={chatStrings.composer.model}
-                defaultValue={modelId}
-                isDisabled={isGenerating || disabled}
-                placeholder="选择模型"
-                variant="secondary"
-              >
-                <Select.Trigger className="flex items-center gap-2">
-                  <Globe className="size-4 shrink-0" />
-                  <Select.Value />
-                  <Select.Indicator />
-                </Select.Trigger>
-                <Select.Popover>
-                  <ListBox>
-                    {CHAT_MODELS.map((model) => (
-                      <ListBox.Item key={model.id} id={model.id} textValue={model.label}>
-                        {model.label}
-                        <ListBox.ItemIndicator />
-                      </ListBox.Item>
-                    ))}
-                  </ListBox>
-                </Select.Popover>
-              </Select>
+              {/* Model + thinking pickers share a hover group: the thinking
+                  picker reveals right after the model picker on hover. It stays
+                  mounted (display:none never unmounts) and reveals while either
+                  Select inside the group is open (RAC sets data-open on the
+                  Select root only while its popover is up) — group-has covers
+                  the model picker, whose dropdown is a portal: moving the
+                  pointer onto its items leaves the group's hover, and without
+                  this the thinking trigger would vanish mid-interaction. */}
+              <div className="group/model flex items-center gap-2">
+                <Select
+                  aria-label={chatStrings.composer.model}
+                  selectedKey={model}
+                  onSelectionChange={(key) => changeModel(String(key))}
+                  isDisabled={isGenerating || disabled}
+                  placeholder="选择模型"
+                  variant="secondary"
+                >
+                  <Select.Trigger className="flex items-center gap-2">
+                    <Globe className="size-4 shrink-0" />
+                    <Select.Value />
+                    <Select.Indicator />
+                  </Select.Trigger>
+                  <Select.Popover>
+                    <ListBox>
+                      {CHAT_MODELS.map((model) => (
+                        <ListBox.Item key={model.id} id={model.id} textValue={model.label}>
+                          {model.label}
+                          <ListBox.ItemIndicator />
+                        </ListBox.Item>
+                      ))}
+                    </ListBox>
+                  </Select.Popover>
+                </Select>
+                <div className="hidden group-hover/model:flex group-has-[[data-open]]/model:flex">
+                  <Select
+                    aria-label={chatStrings.composer.thinking}
+                    selectedKey={thinking}
+                    onSelectionChange={(key) => changeThinking(String(key) as ThinkingMode)}
+                    isDisabled={isGenerating || disabled}
+                    variant="secondary"
+                  >
+                    <Select.Trigger className="flex items-center gap-2">
+                      <Bulb className="size-4 shrink-0" />
+                      <Select.Value />
+                      <Select.Indicator />
+                    </Select.Trigger>
+                    {/* min-w-64: the trigger is narrow (icon + value); the
+                        popover must be wide enough for the option descriptions. */}
+                    <Select.Popover className="min-w-64">
+                      <ListBox>
+                        {CHAT_THINKING_MODES.map((mode) => (
+                          <ListBox.Item key={mode.id} id={mode.id} textValue={mode.label}>
+                            <span className="min-w-0 flex-1">
+                              <span className="block">{mode.label}</span>
+                              <span className="text-muted block truncate text-xs">{mode.description}</span>
+                            </span>
+                            <ListBox.ItemIndicator />
+                          </ListBox.Item>
+                        ))}
+                      </ListBox>
+                    </Select.Popover>
+                  </Select>
+                </div>
+              </div>
               <PromptInput.Action
                 aria-label={autoApprove ? chatStrings.composer.autoApproveOn : chatStrings.composer.autoApprove}
                 // Red while ON: auto-approve lets side-effect commands run

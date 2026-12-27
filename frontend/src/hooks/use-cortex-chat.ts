@@ -15,6 +15,8 @@ import {
   toAguiHistory,
 } from "../lib/agui-chat";
 import {getAutoApprove} from "../lib/auto-approve";
+import {getModelChoice} from "../lib/model-choice";
+import {thinkingRunFields} from "../lib/thinking-choice";
 import {useCortex} from "../lib/cortex-context";
 import {takePendingChat} from "../lib/pending-chat";
 import {useCallback, useEffect, useRef, useState} from "react";
@@ -183,6 +185,12 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
           runId: newId("run"),
           messages: history,
           autoApprove: getAutoApprove(),
+          // Model pinned by the composer's picker at send time.
+          model: getModelChoice(),
+          // Thinking controls from the composer's picker at send time: "off"
+          // disables the model's reasoning; an effort level turns it on at
+          // that strength (the effort is only sent when thinking is on).
+          ...thinkingRunFields(),
           regenerate: opts.regenerate,
         },
         (ev) => {
