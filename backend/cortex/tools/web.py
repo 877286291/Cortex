@@ -172,31 +172,51 @@ async def fetchWeb(url: str, maxChars: int = MAX_TEXT) -> dict:
         maxChars: Max characters of text to return (default 12000, max 30000).
     """
     cap = min(maxChars, MAX_TEXT)
+    # Only http(s): a model-supplied "file://" or "http://user:pass@host" must
+    # never reach the client.
+    if urlparse(url).scheme not in ("http", "https"):
+        return {"url": url, "finalUrl": url, "ok": False,
+                "note": "只支持 http/https 链接", "content": ""}
     referer = url
     try:
         referer = f"https://{urlparse(url).host}/"
     except Exception:
         pass
+    final_url = url
     try:
         async with httpx.AsyncClient(
             headers={"user-agent": UA,
                      "accept": "text/plain, text/html;q=0.9, */*;q=0.8",
                      "accept-language": "zh-CN,zh;q=0.9,en;q=0.8", "referer": referer},
             timeout=TIMEOUT_MS / 1000, follow_redirects=True) as client:
-            res = await client.get(url)
-            ct = res.headers.get("content-type", "")
-            if res.status_code >= 400:
-                return {"url": url, "finalUrl": str(res.url) or url, "ok": False,
-                        "note": f"HTTP {res.status_code}", "content": ""}
-            raw = res.content[:MAX_DOWNLOAD].decode("utf8", "replace")
+            # STREAMED, not `await client.get()`: the plain call buffers the
+            # whole body in memory BEFORE MAX_DOWNLOAD is applied, so one
+            # hostile/misconfigured server answering with a multi-GB body takes
+            # the backend down. Reading chunk-by-chunk stops at the cap.
+            chunks: list[bytes] = []
+            total = 0
+            async with client.stream("GET", url) as res:
+                final_url = str(res.url) or url
+                if res.status_code >= 400:
+                    return {"url": url, "finalUrl": final_url, "ok": False,
+                            "note": f"HTTP {res.status_code}", "content": ""}
+                ct = res.headers.get("content-type", "")
+                async for chunk in res.aiter_bytes():
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total >= MAX_DOWNLOAD:
+                        break
+            raw = b"".join(chunks)[:MAX_DOWNLOAD].decode("utf8", "replace")
     except Exception as e:
-        return {"url": url, "finalUrl": url, "ok": False, "note": f"fetch failed: {e}", "content": ""}
+        return {"url": url, "finalUrl": final_url, "ok": False,
+                "note": f"fetch failed: {e}", "content": ""}
     if not _is_useful(raw):
-        return {"url": url, "finalUrl": url, "ok": False,
-                "note": "page unreachable or blocked (too small / no readable text)", "content": raw[:300]}
+        return {"url": url, "finalUrl": final_url, "ok": False,
+                "note": "page unreachable or blocked (too small / no readable text)",
+                "content": raw[:300]}
     text = _html_to_text(raw) if (_looks_like_html(raw) or "html" in ct) else raw
     truncated = len(text) > cap
-    out = {"url": url, "finalUrl": url, "ok": True, "content": text[:cap]}
+    out = {"url": url, "finalUrl": final_url, "ok": True, "content": text[:cap]}
     if truncated:
         out["note"] = f"content truncated to {cap} chars"
     return out

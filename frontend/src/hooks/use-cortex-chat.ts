@@ -168,6 +168,15 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
     };
   }, [threadId, update]);
 
+  // Abort an in-flight run when the page unmounts. Without this the SSE keeps
+  // being read (and update()/setStatus() keep firing) until the BACKEND run
+  // finishes — which for an approval-waiting or long skill task can be many
+  // minutes of wasted traffic on a component that no longer exists.
+  useEffect(() => () => {
+    runAbortRef.current?.abort();
+    runAbortRef.current = null;
+  }, []);
+
   // ── Stream one run into the working buffer (shared by send/regenerate) ───
   const startRun = useCallback(
     (history: AguiMessage[], opts: {regenerate?: boolean} = {}) => {
@@ -296,27 +305,29 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
   );
 
   // Regenerate: re-run the thread's last turn, replacing the trailing
-  // assistant reply in place. The history sent ends at the user's message
-  // (the reply being replaced is left out, so the model answers it fresh);
-  // `regenerate: true` tells the backend to drop that reply's frames from the
-  // replay history instead of appending a duplicate user turn.
+  // assistant reply in place. A turn's reply spans MULTIPLE assistant
+  // messages — the reasoning "activity" block, any tool preambles, and the
+  // answer bubble — so the cut is made AFTER THE LAST USER MESSAGE:
+  // truncating at the last assistant would orphan the turn's earlier
+  // activity blocks, stacking one "思考了 N 秒" card per regenerate click.
+  // The history sent ends at the user's message (the reply being replaced
+  // is left out, so the model answers it fresh); `regenerate: true` tells
+  // the backend to drop that reply's frames from the replay history instead
+  // of appending a duplicate user turn.
   const regenerate = useCallback(async () => {
     if (status !== "ready") return;
     const all = messagesRef.current;
-    let asstIdx = -1;
+    let userIdx = -1;
     for (let i = all.length - 1; i >= 0; i--) {
-      if (all[i].role === "assistant") {
-        asstIdx = i;
+      if (all[i].role === "user") {
+        userIdx = i;
         break;
       }
     }
-    if (asstIdx === -1) return;
-    const base = all.slice(0, asstIdx);
+    // No user turn yet, or the last turn is still unanswered: nothing to redo.
+    if (userIdx === -1 || userIdx === all.length - 1) return;
+    const base = all.slice(0, userIdx + 1);
     const history = toAguiHistory(base);
-    // The turn's user message must be the history's tail (a run with no
-    // user prompt has nothing to regenerate).
-    const tail = history[history.length - 1];
-    if (!tail || tail.role !== "user") return;
     const thinking: LiveMessage = {
       id: newId("assistant"),
       role: "assistant",

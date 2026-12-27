@@ -22,25 +22,37 @@ def _validate_name(name: str) -> str:
     return n
 
 
+def _skill_files(d: Path):
+    """Regular files of a skill dir, sorted — meta files and SYMLINKS excluded.
+
+    A symlink is skipped on purpose: ``is_file()``/``copy2``/``read_bytes`` all
+    FOLLOW it, so a published skill carrying ``data -> /etc/passwd`` (or a link
+    into another user's workspace) would be copied into every installer's
+    directory and then mirrored into their workspace by
+    :func:`skills.prompt.sync_skill_to_workspace` — an arbitrary-read channel.
+    """
+    for f in sorted(d.rglob("*")):
+        if f.is_symlink() or f.name == model.SHARED_META_FILE:
+            continue
+        if f.is_file():
+            yield f
+
+
 def _copy_skill_dir(src: Path, dst: Path) -> None:
     """Replace ``dst`` with a copy of ``src`` (helper files included, size-capped).
 
     The publisher meta file is never carried over in either direction.
     """
-    total = 0
-    for f in src.rglob("*"):
-        if f.is_file() and f.name != model.SHARED_META_FILE:
-            total += f.stat().st_size
+    total = sum(f.stat().st_size for f in _skill_files(src))
     if total > model.MAX_SHARED_SKILL_BYTES:
         raise ValueError("技能文件总大小超过 5MB 上限，无法发布")
     if dst.exists():
         shutil.rmtree(dst, ignore_errors=True)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    for f in sorted(src.rglob("*")):
-        if f.is_file() and f.name != model.SHARED_META_FILE:
-            target = dst / f.relative_to(src)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(f, target)
+    for f in _skill_files(src):
+        target = dst / f.relative_to(src)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(f, target)
 
 
 def publish_skill(uid: str, name: str, owner_name: str) -> model.Skill:
@@ -85,15 +97,28 @@ def publish_skill(uid: str, name: str, owner_name: str) -> model.Skill:
     return store.shared_skills().get(n) or skill
 
 
+def _assert_owner(shared_dir: Path, uid: str, action: str) -> None:
+    """Publisher-only guard for 下架 / 取回.
+
+    A MISSING owner is rejected too, not waved through: ``_read_publish_meta``
+    returns ``{}`` for an absent/corrupt meta file, and the old
+    ``if owner and owner != uid`` check therefore let ANY user delete or
+    re-claim somebody else's shared skill just because the metadata was gone.
+    """
+    owner = store._read_publish_meta(shared_dir).get("owner_uid")
+    if not owner:
+        raise PermissionError(f"该共享技能缺少发布人信息，无法{action}（请联系部署管理员）")
+    if owner != uid:
+        raise PermissionError(f"只有发布人可以{action}该技能")
+
+
 def unpublish_skill(uid: str, name: str) -> None:
     """Remove a shared skill from the library (publisher only)."""
     n = _validate_name(name)
     dst = store.shared_dir() / n
     if not dst.is_dir() or not (dst / "SKILL.md").is_file():
         raise FileNotFoundError(f"共享技能 /{n} 不存在")
-    owner = store._read_publish_meta(dst).get("owner_uid")
-    if owner and owner != uid:
-        raise PermissionError("只有发布人可以下架该技能")
+    _assert_owner(dst, uid, "下架")
     shutil.rmtree(dst, ignore_errors=True)
 
 
@@ -126,12 +151,12 @@ def uninstall_skill(uid: str, name: str) -> None:
 
 
 def _skill_dir_files(d: Path) -> list[tuple[str, bytes]]:
-    """All files of a skill dir as (relpath, bytes), sorted — meta files excluded."""
+    """All files of a skill dir as (relpath, bytes), sorted — meta files and
+    symlinks excluded (see :func:`_skill_files`)."""
     out: list[tuple[str, bytes]] = []
     try:
-        for f in sorted(d.rglob("*")):
-            if f.is_file() and f.name != model.SHARED_META_FILE:
-                out.append((str(f.relative_to(d)), f.read_bytes()))
+        for f in _skill_files(d):
+            out.append((str(f.relative_to(d)), f.read_bytes()))
     except OSError:
         pass
     return out
@@ -139,13 +164,12 @@ def _skill_dir_files(d: Path) -> list[tuple[str, bytes]]:
 
 def _dir_signature(d: Path) -> tuple | None:
     """(count, total_size, sorted (relpath, mtime_ns, size) tuples) of a skill
-    dir's files (meta excluded); None on any stat/read failure."""
+    dir's files (meta and symlinks excluded); None on any stat/read failure."""
     try:
         entries = []
-        for f in sorted(d.rglob("*")):
-            if f.is_file() and f.name != model.SHARED_META_FILE:
-                st = f.stat()
-                entries.append((f.relative_to(d).as_posix(), st.st_mtime_ns, st.st_size))
+        for f in _skill_files(d):
+            st = f.stat()
+            entries.append((f.relative_to(d).as_posix(), st.st_mtime_ns, st.st_size))
         return (len(entries), sum(e[2] for e in entries), tuple(entries))
     except OSError:
         return None
@@ -194,9 +218,7 @@ def restore_skill(uid: str, name: str) -> Optional[model.Skill]:
     src = store.shared_dir() / n
     if not src.is_dir() or not (src / "SKILL.md").is_file():
         raise FileNotFoundError(f"共享技能 /{n} 不存在")
-    owner = store._read_publish_meta(src).get("owner_uid")
-    if owner and owner != uid:
-        raise PermissionError("只有发布人可以取回该技能")
+    _assert_owner(src, uid, "取回")
     dst = store.my_skills_root(uid) / n
     _copy_skill_dir(src, dst)
     return store.user_skills(uid).get(n)

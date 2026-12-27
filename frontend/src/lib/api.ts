@@ -146,14 +146,30 @@ export async function streamEnvelope(
 ): Promise<void> {
   const ctrl = new AbortController();
   const onOuterAbort = () => ctrl.abort();
-  if (signal) signal.addEventListener("abort", onOuterAbort, {once: true});
+  if (signal) {
+    // An ALREADY-aborted signal never fires "abort" again — without this the
+    // inner controller is never cancelled and the SSE stream is read forever
+    // (e.g. the user switches threads so fast that the old connect is aborted
+    // before this call even starts).
+    if (signal.aborted) ctrl.abort();
+    else signal.addEventListener("abort", onOuterAbort, {once: true});
+  }
 
-  const res = await fetch("/copilotkit", {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({method, body}),
-    signal: ctrl.signal,
-  });
+  let res: Response;
+  try {
+    res = await fetch("/copilotkit", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({method, body}),
+      signal: ctrl.signal,
+    });
+  } catch (err) {
+    // Both throws below happen before the read loop's try/finally, so the
+    // outer listener has to come off here or it stays attached for the
+    // signal's whole (long-lived) lifetime.
+    if (signal) signal.removeEventListener("abort", onOuterAbort);
+    throw err;
+  }
 
   if (!res.ok || !res.body) {
     let detail = "";
@@ -162,6 +178,7 @@ export async function streamEnvelope(
     } catch {
       /* ignore */
     }
+    if (signal) signal.removeEventListener("abort", onOuterAbort);
     throw new Error(`后端请求失败 (${res.status})${detail ? `：${detail}` : ""}`);
   }
 

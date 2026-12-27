@@ -5,6 +5,13 @@ every segment of it is a recognized read-only operation — no file writes, no
 network, no code execution, no process control. Anything unrecognized,
 ambiguous, or with side effects requires the user's approval in chat.
 
+"inert syntax" is recognized so that it never masks a real command: fd-dups
+(`2>&1`), device redirects (`2>/dev/null`, `&>>/dev/null`), loop/branch
+scaffolding (`for …; do …; done`, `if …; then …; fi`, `( … )`, `{ …; }`) and
+negation (`!`) are stripped and what remains is classified — so
+`for f in *.md; do wc -l $f; done` auto-runs while `for f in *.md; do rm $f; done`
+still gates.
+
 Two call sites must agree:
 
 * ``agents/coordinator.py`` — decides whether to emit the
@@ -37,7 +44,36 @@ _READ_ONLY_ALWAYS = frozenset({
     # side effects. Agent commands very often start with `cd <dir> && ...`, so
     # an unknown-binary gate here would ask the user for EVERYTHING.
     "cd",
+    # ── second wave: still strictly read-only, added after auditing the
+    # production approval log (every one of these was gating a harmless
+    # command). Escape hatches are handled in _args_ok below.
+    "sleep", "wait", "jobs", "history", "locale", "getent", "lsof", "ss",
+    "netstat", "ip", "ifconfig", "lsblk", "lsusb", "lscpu", "hostnamectl",
+    "read", "export", "set", "shopt", "ulimit", "umask",
+    # text/binary inspection
+    "xxd", "od", "hexdump", "strings", "base64", "b2sum", "sha384sum",
+    "sha512sum", "rev", "numfmt", "fmt", "fold", "expand", "unexpand",
+    # stream filters that cannot touch the filesystem
+    "jq", "awk", "gawk", "mawk",
+    # archive LISTING only — _args_ok rejects every create/extract flag
+    "tar", "unzip", "zipinfo",
 })
+
+# Shell scaffolding. A command line is split on `;` `|` `&&` …, so a
+# loop/branch shows up as several segments and the keywords land as segment
+# headers — `for f in *.md`, ` do wc -l $f`, ` done`. Recognizing them is
+# what lets `for f in *.md; do wc -l $f; done` auto-run while a `rm` in the
+# body still gates: every opener re-classifies the commands that follow it on
+# the same segment, and only true CLOSERS are inert.
+_CLOSE_KEYWORDS = frozenset({"done", "fi", "esac", "in", "}", ")"})
+# `do CMD` / `then CMD` / `else CMD` / `elif CMD` / `if CMD` / `while CMD` /
+# `until CMD` / `{ CMD` / `( CMD`: the keyword opens a block whose commands
+# share this segment — strip it and classify the rest.
+_OPEN_KEYWORDS = frozenset({"do", "then", "else", "elif", "if", "while", "until"})
+# `for NAME [in WORDS]` / `select NAME [in WORDS]`: the header itself only
+# expands words (any $(…) inside was already classified recursively).
+_LOOP_HEADER = frozenset({"for", "select"})
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 # git subcommands that never write (argument rules below restrict the ones
 # that CAN write, e.g. `git branch <name>` creates a ref).
@@ -46,6 +82,9 @@ _GIT_READONLY = frozenset({
     "describe", "blame", "reflog", "shortlog", "cat-file", "count-objects",
     "show-ref", "name-rev", "fsck", "help", "version",
     "branch", "tag", "remote", "config", "stash", "worktree",
+    # read-only object/tree inspection (no ref, index or worktree change)
+    "ls-tree", "grep", "merge-base", "diff-tree", "diff-index", "for-each-ref",
+    "check-ignore", "check-attr", "rev-list", "shortlog",
 })
 _GIT_BRANCH_LIST = frozenset({"-a", "-r", "-v", "-vv", "--all", "--remotes", "--no-color"})
 _GIT_REMOTE_LIST = frozenset({"-v"})
@@ -94,6 +133,37 @@ def _args_ok(binary: str, args: list[str]) -> tuple[bool, str]:
         elif sub in ("stash", "worktree"):
             if not rest or rest[0] != "list":
                 return False, f"git {sub} (modifies state)"
+    elif binary in ("awk", "gawk", "mawk"):
+        # An awk program can shell out (system()), stream into a command
+        # (`cmd | getline`) or write a file (`print > "f"` — caught earlier by
+        # the redirect scan). Any of those means "not a filter".
+        for a in args:
+            if a.startswith("-"):
+                continue
+            if "system(" in a or "system (" in a:
+                return False, "awk system()"
+            if "getline" in a or "|" in a:
+                return False, "awk piping to/from a command"
+    elif binary == "tar":
+        # Only listing (-t / --list) is safe; -c/-x/-r/-u/-A write to disk.
+        for a in args:
+            if a.startswith("--"):
+                if a.lower() in ("--extract", "--create", "--append",
+                                 "--update", "--get"):
+                    return False, "tar (writes files)"
+                continue
+            if a.startswith("-") and any(c in a for c in "cxruA"):
+                return False, f"tar {a} (writes files)"
+    elif binary == "unzip":
+        # `unzip file.zip` EXTRACTS (writes) — only the listing flags pass,
+        # and no flag may carry an extraction letter.
+        listing = {"-l", "-Z", "-v", "--list"}
+        flags = [a for a in args if a.startswith("-")]
+        if not any(f in listing for f in flags):
+            return False, "unzip (extracts files)"
+        for f in flags:
+            if f not in listing and any(c in f for c in "adfxo"):
+                return False, f"unzip {f} (extracts files)"
     return True, ""
 
 
@@ -127,24 +197,39 @@ def _strip_quotes(s: str) -> str:
     return "".join(out)
 
 
+# Redirects that touch no file: an fd duplicate (2>&1, >&2) and a write to a
+# character device (/dev/null & friends). Both are pure noise for the risk
+# model — and `2>/dev/null` is THE most common shell idiom in agent commands,
+# so treating it as "file redirect" gated practically every command.
+_FD_DUP_RE = re.compile(r"\d*>&\d+")
+_BARE_FD_DUP_RE = re.compile(r"(?<!\S)>&\d+")
+_DEV_TARGET = r"(?:null|zero|stdout|stderr|tty|fd/\d+)"
+_DEV_REDIRECT_RE = re.compile(rf"&?\d?>{{1,2}}\s*/dev/{_DEV_TARGET}\b")
+
+
+def _neutralize_harmless(s: str) -> str:
+    """Blank out redirects that write nothing, so the '>' scan below only sees
+    real file redirects. Callers pass an already quote-stripped string."""
+    s = _FD_DUP_RE.sub(" ", s)
+    s = _BARE_FD_DUP_RE.sub(" ", s)
+    return _DEV_REDIRECT_RE.sub(" ", s)
+
+
 def _scan_metachars(segment: str) -> str | None:
     """Dangerous shell constructs in one segment (quotes already stripped).
     Returns a reason string or None if the segment is clean."""
     if "`" in segment:
         return "command substitution in backticks"
-    if ">>" in segment:
+    neutralized = _neutralize_harmless(segment)
+    if ">>" in neutralized:
         return "file append (>>)"
-    if ">(" in segment or "<(" in segment:
+    if ">(" in neutralized or "<(" in neutralized:
         return "process substitution"
-    if "<<" in segment:
+    if "<<" in neutralized:
         return "here-document (can feed code to an interpreter)"
-    # Neutralize harmless fd-dups (2>&1, >&2); any remaining '>' writes a file.
-    neutralized = re.sub(r"\d*>&\d+", " ", segment)
-    neutralized = re.sub(r"(?<!\S)>&\d+", " ", neutralized)
+    # Any remaining '>' writes a file.
     if ">" in neutralized:
         return "file redirect (>)"
-    if "&>" in segment:
-        return "bash combined redirect (&>)"
     return None
 
 
@@ -195,6 +280,52 @@ def _classify_segment(segment: str) -> str | None:
     if i >= len(tokens):
         return None
     tokens = tokens[i:]
+    # ── shell scaffolding ──────────────────────────────────────────────
+    # A loop/branch arrives split on `;`/newline, so its keywords land as
+    # segments of their own or as a segment header. The inert ones close a
+    # block; the ones that OPEN a block re-classify what follows, so the real
+    # commands inside are still classified (a `rm` in a loop body gates).
+    # Group / subshell delimiters HUG the command: `(cd /tmp && pwd)` splits on
+    # `&&` into "(cd /tmp " and " pwd)", so "(" is not always its own token.
+    # Peel "(" / "{" off the first token and ")" / "}" off the last, then
+    # classify the body — never treat a group as "nothing happened", or
+    # `(rm -rf /)` / `{ rm -rf /; }` would slip through.
+    if tokens[0][:1] in ("(", "{") or tokens[-1][-1:] in (")", "}"):
+        peeled = list(tokens)
+        if peeled[0][:1] in ("(", "{"):
+            peeled[0] = peeled[0][1:].strip()
+        if peeled[-1][-1:] in (")", "}"):
+            peeled[-1] = peeled[-1][:-1].strip()
+        peeled = [t for t in peeled if t]
+        if not peeled:
+            return None
+        tokens = peeled
+        i = 0
+    if tokens[0] in _CLOSE_KEYWORDS:
+        return None
+    head = tokens[0]
+    if head == "!":
+        # Negation changes the exit status only, never the side effects.
+        rest = tokens[1:]
+        if not rest:
+            return "negation with no command"
+        tokens = rest
+        head = tokens[0]
+    if head in _LOOP_HEADER:
+        # `for NAME [in WORDS]` — the word list is literal/glob text; any
+        # $(…) inside was classified above.
+        if len(tokens) < 2 or not _IDENT_RE.match(tokens[1]):
+            return f"malformed {head} loop header"
+        if tokens[2:] and tokens[2] != "in":
+            return f"malformed {head} loop header"
+        return None
+    if head in _OPEN_KEYWORDS:
+        # `do CMD` / `then CMD` / `if CMD` / … — the block's commands share
+        # this segment, so classify everything after the keyword.
+        rest = segment.strip()[len(head):].strip()
+        if not rest:
+            return None
+        return _classify_segment(rest)
     # Unwrap `timeout 30 CMD ...`, `nice -n 5 CMD ...`, `nohup CMD`, etc.
     while tokens[0] in _WRAPPERS:
         wrapper = tokens[0]
@@ -317,10 +448,10 @@ def _full_classify(command: str) -> tuple[bool, str]:
                 return True, f"backtick substitution contains: {reason}"
             clean = clean[:s] + " " * (e - s + 1) + clean[e + 1:]
         clean = clean.replace("`", " ")
-    # Neutralize harmless fd-dups (2>&1, >&2) BEFORE splitting on '&' —
-    # otherwise "2>&1" gets chopped into "2>" and looks like a file redirect.
-    clean = re.sub(r"\d*>&\d+", " ", clean)
-    clean = re.sub(r"(?<!\S)>&\d+", " ", clean)
+    # Neutralize harmless redirects (2>&1, >&2, 2>/dev/null, &>>/dev/null)
+    # BEFORE splitting on '&' — otherwise "2>&1" gets chopped into "2>" and
+    # "2>/dev/null" reads as a file redirect.
+    clean = _neutralize_harmless(clean)
     # Split into segments on && / || / ; / | / & / newlines.
     segments = _split_segments(clean)
     for seg in segments:

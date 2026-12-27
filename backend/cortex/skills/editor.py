@@ -110,25 +110,28 @@ def upload_my_skill(uid: str, name: str, entries: list[tuple[str, bytes]]) -> mo
     total = sum(len(data) for _, data in rels)
     if total > model.MAX_SHARED_SKILL_BYTES:
         raise ValueError("技能文件总大小超过 5MB 上限")
+    # Validate the incoming SKILL.md BEFORE touching the store. The old order
+    # deleted the user's existing skill first and only then noticed the upload
+    # was missing SKILL.md / malformed / mis-named — so a rejected import
+    # destroyed the skill it was meant to replace.
+    md_bytes = next((data for rel, data in rels if rel == "SKILL.md"), None)
+    if md_bytes is None:
+        raise ValueError("缺少 SKILL.md，无法导入")
+    try:
+        text = md_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        text = ""
+    s = model.parse_skill_md(text, source="custom") if text else None
+    if s is None:
+        raise ValueError("SKILL.md 格式不正确（需要 name/description 头部和正文）")
+    if s.name != n:
+        raise ValueError(f"SKILL.md 内的名称是 {s.name}，与上传名称 {n} 不一致")
     d = store.my_skills_root(uid) / n
     if d.exists():
         shutil.rmtree(d, ignore_errors=True)
     d.mkdir(parents=True, exist_ok=True)
-    saw_skill_md = False
     for rel, data in rels:
         target = d / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
-        if rel == "SKILL.md":
-            saw_skill_md = True
-    if not saw_skill_md:
-        shutil.rmtree(d, ignore_errors=True)
-        raise ValueError("缺少 SKILL.md，无法导入")
-    s = model.parse_skill_md((d / "SKILL.md").read_text(encoding="utf-8", errors="strict"), source="custom")
-    if s is None:
-        shutil.rmtree(d, ignore_errors=True)
-        raise ValueError("SKILL.md 格式不正确（需要 name/description 头部和正文）")
-    if s.name != n:
-        shutil.rmtree(d, ignore_errors=True)
-        raise ValueError(f"SKILL.md 内的名称是 {s.name}，与上传名称 {n} 不一致")
     return s

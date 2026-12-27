@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -16,6 +17,30 @@ import threading
 
 from . import config
 from .workspace_sandbox import WorkspaceError, sanitize_user_id
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write ``text`` to ``path`` atomically (same-dir temp file + ``os.replace``).
+
+    ``Path.write_text`` TRUNCATES and then writes, so a crash in between (OOM,
+    container kill, power loss) leaves the file half-written — and for
+    conversations.jsonl / USER.md / TODO.md that is the user's whole history.
+    ``os.replace`` is atomic on POSIX, so a reader always sees either the old
+    or the new complete file. The temp name carries the thread id: two threads
+    rewriting different files never collide, and the same thread reusing the
+    name is fine because each write finishes before the next starts.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp-{threading.get_ident()}")
+    try:
+        with open(tmp, "w", encoding="utf8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
 
 # ── TODO list (TODO.md) ─────────────────────────────────────────────────────
 _TODO_FILE = "TODO.md"
@@ -61,8 +86,7 @@ def read_todos(user_id: str) -> list[dict]:
 
 def write_todos(user_id: str, todos: list[dict]) -> Path:
     p = _todo_path(user_id)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(render_todos(todos), encoding="utf8")
+    _atomic_write_text(p, render_todos(todos))
     return p
 
 
@@ -214,8 +238,7 @@ def save_fact(user_id: str, key: str, value: str, replace: bool = True) -> dict:
     else:
         facts.append(row)
     content = _render(facts, foreign)
-    cur["path"] and _profile_path(user_id).parent.mkdir(parents=True, exist_ok=True)
-    _profile_path(user_id).write_text(content, encoding="utf8")
+    _atomic_write_text(_profile_path(user_id), content)
     return {"key": k, "value": v, "changed": True, "content": content}
 
 
@@ -227,8 +250,7 @@ def delete_fact(user_id: str, key: str) -> dict:
     foreign = _foreign_lines(cur["content"], cur["exists"])
     facts = [f for f in cur["facts"] if f["key"] != k]
     content = _render(facts, foreign)
-    _profile_path(user_id).parent.mkdir(parents=True, exist_ok=True)
-    _profile_path(user_id).write_text(content, encoding="utf8")
+    _atomic_write_text(_profile_path(user_id), content)
     return {"key": k, "changed": True, "content": content}
 
 
@@ -384,6 +406,8 @@ def thread_turns(user_id: str, thread_id: str, limit: int = 400) -> list[dict]:
                         e = json.loads(line)
                     except json.JSONDecodeError:
                         continue
+                    if not isinstance(e, dict):
+                        continue
                     if e.get("threadId") != tid:
                         continue
                     role = e.get("role")
@@ -430,9 +454,11 @@ def recent_user_texts(user_id: str, days: int = 14, max_msgs: int = 25,
                 e = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(e, dict):
+                continue
             if e.get("role") != "user" or (e.get("t") or 0) < cutoff:
                 continue
-            text = (e.get("text") or "").strip()
+            text = (e.get("text") if isinstance(e.get("text"), str) else "").strip()
             if text:
                 out.append(text)
             if len(out) >= max_msgs:
@@ -462,12 +488,18 @@ def delete_thread(user_id: str, thread_id: str) -> int:
                 except json.JSONDecodeError:
                     kept.append(line)
                     continue
+                if not isinstance(e, dict):
+                    kept.append(line)
+                    continue
                 if e.get("threadId") == tid:
                     removed += 1
                 else:
                     kept.append(line)
             if removed:
-                p.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf8")
+                # Atomic replace: `write_text` truncates then writes, so a
+                # crash mid-rewrite would leave the user's WHOLE conversation
+                # history truncated to a partial file.
+                _atomic_write_text(p, "\n".join(kept) + ("\n" if kept else ""))
         return removed
     except Exception:
         return 0
@@ -515,16 +547,24 @@ def search_conversation(user_id: str, query: str, limit: int = 20, threads=None)
             e = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if thread_set and e.get("threadId") and e["threadId"] not in thread_set:
+        # Dirty records happen in the wild (a crashed turn wrote a line whose
+        # "text" is null, or the payload is not an object at all). Search is a
+        # best-effort read over a file the user also edits by hand — one bad
+        # line must not take the whole search down.
+        if not isinstance(e, dict):
             continue
-        occ = e.get("text", "").lower().count(q)
+        tid = e.get("threadId")
+        if thread_set and tid and tid not in thread_set:
+            continue
+        text = e.get("text") if isinstance(e.get("text"), str) else ""
+        occ = text.lower().count(q)
         if occ <= 0:
             continue
         if len(scored) >= 200:
             truncated = True
             continue
-        scored.append({"score": occ, "hit": {"threadId": e.get("threadId"), "time": e.get("t"),
-                                             "role": e.get("role"), "text": e.get("text", "")}})
+        scored.append({"score": occ, "hit": {"threadId": tid, "time": e.get("t") or 0,
+                                             "role": e.get("role"), "text": text}})
     scored.sort(key=lambda s: (-s["score"], -s["hit"]["time"]))
     hits = [s["hit"] for s in scored[:limit]]
     return {"query": query, "count": len(hits), "truncated": truncated, "hits": hits}

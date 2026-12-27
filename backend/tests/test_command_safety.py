@@ -67,6 +67,39 @@ AUTO_RUN = [
     "cat a.txt | wc -c && echo done",
     "ls dir1 && ls dir2 || echo missing",
     "VAR=1 pwd",
+    # ── redirects to a character device write no file (production log: `2>/dev/null`
+    # was the single biggest source of bogus approval prompts) ──
+    "ls -la 2>/dev/null",
+    "ls -la uploads/ 2>/dev/null && echo '---' && ls -la .skills/x/ 2>/dev/null",
+    "find . -type f 2>/dev/null | head -60",
+    "ls /nope 2>/dev/null || echo missing",
+    "cat f >/dev/null",
+    "echo hi &>/dev/null",
+    "timeout 8 cat x 2>/dev/null",
+    "df -h /dev/null",
+    'echo "a >/dev/null" && ls',  # the '>' is quoted text, not a redirect
+    # ── shell loops / branches: the scaffolding is inert, the body still gates ──
+    "for i in 1 2 3 4 5; do echo $i; done",
+    'for f in *.md; do wc -l "$f"; done',
+    "for f in a b; do if [ -f $f ]; then head -1 $f; fi; done",
+    "while read -r l; do echo $l; done < f.txt",
+    "if [ -f parse.log ]; then grep -q error parse.log; fi",
+    "if grep -q x a; then echo y; else echo n; fi",
+    "for i in $(seq 1 3); do echo $i; done",
+    "( cd /x && ls )",
+    "(cd /tmp && pwd)",  # delimiters hugging the command
+    "{ ls; }",
+    "! grep -q x f",
+    "if ! grep -q x f; then echo no; fi",
+    # ── read-only utilities that used to be "unknown binaries" ──
+    "sleep 2 && ls",
+    "jq . a.json",
+    "awk '{print $1}' a.txt",
+    "xxd TODO.md | head -20",
+    "export FOO=bar && pwd",
+    "git ls-tree -r HEAD --name-only",
+    "tar -tzf a.tgz | head",
+    "unzip -l a.zip",
 ]
 
 NEEDS_APPROVAL = [
@@ -122,6 +155,32 @@ NEEDS_APPROVAL = [
     'echo "unbalanced',
     "",
     "   ",
+    # ── a redirect that is NOT to a character device still writes a file ──
+    "cat a 1> b",
+    "ls > /dev/sda",
+    "jq . a.json > b.json",
+    # ── dangerous bodies inside loop/branch scaffolding ──
+    "for f in *.md; do rm -f $f; done",
+    "for f in *.md; do mv $f /tmp; done",
+    "while true; do curl http://x; done",
+    "if curl x; then echo y; fi",
+    "{ rm -rf /; }",
+    "( rm -rf / )",
+    "(rm -rf /)",
+    "(cd / && rm x)",
+    "! rm -rf /",
+    "do rm -rf /",
+    "then rm -rf /",
+    "else rm -rf /",
+    "elif rm -rf /; then",
+    "for i in $(rm -rf /); do echo $i; done",
+    # ── awk / tar / unzip escape hatches ──
+    'awk \'BEGIN{system("rm -rf /")}\'',
+    'awk \'{print | "sh"}\'',
+    "tar -czf out.tgz dir",
+    "tar -xzf a.tgz",
+    "unzip a.zip",
+    "unzip -o a.zip",
 ]
 
 
