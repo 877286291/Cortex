@@ -25,7 +25,7 @@ function rendersVisible(message: ChatMessage): boolean {
     return false;
   }
   if (
-    message.role === "assistant" && message.status === "complete" &&
+    message.role === "assistant" && message.status === "complete" && message.runStartedAt == null &&
     !message.text?.trim() && !message.markdown?.trim() &&
     !message.reasoning && !message.sourceGroup
   ) {

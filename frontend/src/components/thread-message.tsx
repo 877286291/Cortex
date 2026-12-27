@@ -1,6 +1,6 @@
 "use client";
 
-import {File as FileIcon, Folder as FolderIcon, MagicWand} from "@gravity-ui/icons";
+import {Clock, File as FileIcon, Folder as FolderIcon, MagicWand} from "@gravity-ui/icons";
 
 import {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from "react";
 
@@ -17,8 +17,9 @@ import {
 } from "@heroui-pro/react";
 import {Markdown} from "./chat-markdown";
 
-import {chatStrings} from "../i18n/strings";
+import {chatStrings, formatDuration} from "../i18n/strings";
 import {ensureWorkspaceEntries, resolveFileRef, useWorkspaceEntries, type FileRef} from "../lib/workspace-refs";
+import {useOpenWorkspacePreview} from "../lib/workspace-preview";
 
 import {ChatAttachmentList} from "./chat-attachment-list";
 import {MessageActions} from "./message-actions";
@@ -240,6 +241,41 @@ function ReasoningContent({
 }
 
 /**
+ * The run's elapsed time — the whole task, from the first model token to the
+ * last tool result (backend wall clock, so it is right on replay too).
+ *
+ * Ticks once a second while `endedAt` is unset (the run is still going) and
+ * freezes on the backend's end stamp afterwards. Only the reply's tail row
+ * carries it, so at most one interval runs per conversation.
+ */
+function RunTiming({startedAt, endedAt}: {startedAt: number; endedAt?: number}) {
+  // Only the RUNNING case needs a clock of its own: once `endedAt` arrives the
+  // duration is derived from the props, so a finished row never re-renders.
+  const [now, setNow] = useState(startedAt);
+
+  useEffect(() => {
+    if (endedAt != null) return;
+    // Immediate first tick (so the label isn't "0 秒" for a whole second) +
+    // one per second after that. Both fire from a timer callback, never
+    // synchronously in the effect body.
+    const kick = setTimeout(() => setNow(Date.now()), 0);
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => {
+      clearTimeout(kick);
+      clearInterval(id);
+    };
+  }, [endedAt]);
+
+  const label = formatDuration(Math.max(0, (endedAt ?? now) - startedAt));
+  return (
+    <div className="text-muted mt-1.5 flex items-center gap-1.5 text-xs tabular-nums">
+      <Clock className="size-3.5 shrink-0" />
+      <span>{endedAt == null ? chatStrings.run.running(label) : chatStrings.run.elapsed(label)}</span>
+    </div>
+  );
+}
+
+/**
  * Sample `text` to at most one value per `intervalMs` (trailing edge, so the
  * final state is always exact). Re-parsing a growing document on every
  * streaming delta would peg the main thread on long replies.
@@ -325,6 +361,10 @@ function ThreadMessageInner({message, onRegenerate, onEdit, tight}: ThreadMessag
     [completedText],
   );
 
+  // Clicking a file in this reply's generated-file list opens it in the
+  // preview aside (provided by ChatShell; null outside the chat shell).
+  const openPreview = useOpenWorkspacePreview();
+
   // A streaming block that has produced no visible content yet (a
   // whitespace-only preamble turn between tool calls) and is not the tail
   // "live" message would render as a zero-height ghost — skip it entirely so
@@ -336,11 +376,13 @@ function ThreadMessageInner({message, onRegenerate, onEdit, tight}: ThreadMessag
     return null;
   }
   // A finalized assistant block whose only content was tool calls (hidden from
-  // the UI) would otherwise paint an empty avatar row — drop it.
+  // the UI) would otherwise paint an empty avatar row — drop it. A row that
+  // still carries the run's 耗时 is the exception: that number is the only
+  // thing it has to show.
   if (
-    message.role === "assistant" && message.status === "complete" &&
+    message.role === "assistant" && message.status === "complete" && message.runStartedAt == null &&
     !message.text?.trim() && !message.markdown?.trim() &&
-    !message.reasoning && !message.sourceGroup
+    !message.reasoning && !message.sourceGroup && !message.fileGroup
   ) {
     return null;
   }
@@ -368,6 +410,10 @@ function ThreadMessageInner({message, onRegenerate, onEdit, tight}: ThreadMessag
   }
 
   const reasoning = message.reasoning;
+  // The run's elapsed time (ticking while the task runs, frozen once it ends).
+  const runTiming = message.runStartedAt == null ? null : (
+    <RunTiming startedAt={message.runStartedAt} endedAt={message.runEndedAt} />
+  );
 
   // Off-screen FINALIZED rows opt out of layout/paint (browser-native
   // content-visibility); the intrinsic-size hint remembers each row's real
@@ -453,6 +499,7 @@ function ThreadMessageInner({message, onRegenerate, onEdit, tight}: ThreadMessag
             {/* One "working" indicator per reply: only the tail streaming
                 message shows the dots (see toUiMessages `live`). */}
             {message.live ? <ChatLoader.Dots /> : null}
+            {runTiming}
           </>
         ) : null}
 
@@ -477,6 +524,28 @@ function ThreadMessageInner({message, onRegenerate, onEdit, tight}: ThreadMessag
                 </ChatSources.Content>
               </ChatSources>
             ) : null}
+
+            {message.fileGroup && message.fileGroup.files.length > 0 ? (
+              <div className="mt-3">
+                <div className="text-muted mb-1.5 text-xs">{message.fileGroup.label}</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {message.fileGroup.files.map((file) => (
+                    <button
+                      key={file.path}
+                      type="button"
+                      title={file.path}
+                      onClick={() => openPreview?.(file.path)}
+                      className="bg-[var(--success-soft)] text-[var(--success-soft-foreground)] inline-flex max-w-full cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 transition-opacity hover:opacity-80"
+                    >
+                      <FileIcon className="size-3.5 shrink-0" />
+                      <span className="truncate font-mono text-sm">{file.name}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
+            {runTiming}
 
             {message.actions ? (
               <MessageActions

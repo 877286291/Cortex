@@ -52,12 +52,21 @@ export const chatStrings = {
     stepLabel: "思考",
     thoughtFor: (seconds: number) => `思考了 ${seconds} 秒`,
   },
+  run: {
+    /** Ticks while the task (model turns + tool calls) is still running. */
+    running: (label: string) => `已运行 ${label}`,
+    /** Final duration, shown once the run finished. */
+    elapsed: (label: string) => `耗时 ${label}`,
+  },
   preamble: {
     trigger: "意图说明",
     step: (n: number) => `步骤 ${n}`,
   },
   source: {
     sources: (count: number) => `${count} 个来源`,
+  },
+  file: {
+    label: "生成的文件",
   },
   taskPanel: {
     allDone: "全部任务已完成",
@@ -96,3 +105,20 @@ export const chatStrings = {
 } as const;
 
 export type ChatStrings = typeof chatStrings;
+
+/**
+ * Human duration for the run timer: "45 秒" / "3 分 12 秒" / "1 小时 05 分".
+ * Seconds are kept under a minute so "已运行 59 秒" never reads as "1 分".
+ */
+export function formatDuration(ms: number): string {
+  const total = Math.max(0, Math.round(ms / 1000));
+  if (total < 60) return `${total} 秒`;
+  const minutes = Math.floor(total / 60);
+  if (minutes < 60) {
+    const seconds = total % 60;
+    return seconds ? `${minutes} 分 ${seconds} 秒` : `${minutes} 分`;
+  }
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return rest ? `${hours} 小时 ${String(rest).padStart(2, "0")} 分` : `${hours} 小时`;
+}

@@ -403,8 +403,16 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
 
     cancel_flag = register_cancel(thread_id)  # shared with request_stop()
 
+    # Wall-clock start of the whole run (model turns + tool calls + any
+    # approval wait). Stamped on RUN_STARTED and echoed in RUN_FINISHED /
+    # RUN_ERROR so the client can show a live "已运行 N 秒" and a final
+    # "耗时 N 秒" — and so agent/connect replay restores the real duration
+    # instead of timing the instant of the replay.
+    run_started_ms = int(time.time() * 1000)
+
     yield frame({"type": "RUN_STARTED", "threadId": thread_id, "runId": run_id,
-                 "protocolVersion": PROTO_VERSION, "input": run_input})
+                 "protocolVersion": PROTO_VERSION, "input": run_input,
+                 "metadata": {"runStartedAt": run_started_ms}})
 
     state = {
         "text_id": None, "last_text_id": None, "reasoning_id": None, "final_text": "",
@@ -469,6 +477,10 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
         # Runs that had REASONING_* frames already closed their timer, so the
         # client ignores this for them.
         md["reasoningEndedAt"] = int(time.time() * 1000)
+        # Whole-run timing (see run_started_ms): the client's "耗时" indicator.
+        md["runStartedAt"] = run_started_ms
+        md["runEndedAt"] = md["reasoningEndedAt"]
+        md["runDurationMs"] = max(0, md["runEndedAt"] - run_started_ms)
         ev = {"type": "RUN_FINISHED", "threadId": thread_id, "runId": run_id,
               "metadata": md}
         if outcome == "cancelled":
@@ -689,8 +701,12 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
         # Same wall-clock close as _finish: an errored narration-only run would
         # otherwise replay with its thinking timer collapsing to the replay
         # instant ("思考了 1 秒").
+        _err_ended = int(time.time() * 1000)
         yield frame({"type": "RUN_ERROR", "message": str(e),
-                     "metadata": {"reasoningEndedAt": int(time.time() * 1000)}})
+                     "metadata": {"reasoningEndedAt": _err_ended,
+                                  "runStartedAt": run_started_ms,
+                                  "runEndedAt": _err_ended,
+                                  "runDurationMs": max(0, _err_ended - run_started_ms)}})
     finally:
         # release the cancel slot on every exit path (finish / error / client abort)
         release_cancel(thread_id, cancel_flag)

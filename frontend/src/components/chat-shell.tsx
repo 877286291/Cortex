@@ -16,6 +16,7 @@ import {
 
 import {CHAT_NAV_ITEMS, resolveChatActivePage} from "../data/chat";
 import {useCortex} from "../lib/cortex-context";
+import {WorkspacePreviewContext} from "../lib/workspace-preview";
 
 import {ChatNavbar} from "./chat-navbar";
 import {ChatSearchDialog} from "./chat-search-dialog";
@@ -128,6 +129,18 @@ function ChatShellInner({
   // Workspace panel state, owned here (above AppLayout) so aside remounts
   // on responsive breakpoint changes don't lose tabs/terminal/preview state.
   const ws = useWorkspace();
+  // Bridge the workspace preview panel into the routed page content: chat
+  // messages render a clickable list of the files a reply wrote/edited, and
+  // clicking one opens it in the preview aside. ChatShell owns the workspace
+  // state, so the opener travels via context instead of prop-drilling through
+  // the page. `chat` scopes the preview to the current route (the workspace
+  // hook closes it when the route changes).
+  const pathname = usePathname();
+  const wsOpenPreview = ws.openPreview;
+  const openWorkspacePreview = useCallback(
+    (path: string) => wsOpenPreview(path, pathname),
+    [wsOpenPreview, pathname],
+  );
   // The saved width must NOT be used during SSR or the hydration render: RAC
   // renders defaultSize as inline `flex-basis` before group init, so a
   // client-only value would mismatch the server HTML (hydration error).
@@ -273,7 +286,9 @@ function ChatShellInner({
         </Suspense>
       }
     >
-      {children}
+      <WorkspacePreviewContext.Provider value={openWorkspacePreview}>
+        {children}
+      </WorkspacePreviewContext.Provider>
       <ChatSearchDialog
         isOpen={isSearchOpen}
         threads={threads}

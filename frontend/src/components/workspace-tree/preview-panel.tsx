@@ -310,11 +310,19 @@ function PdfPreview({name, nonce, url}: {name: string; nonce: number; url: strin
 
   useEffect(() => {
     let cancelled = false;
-    let doc: pdfjsLib.PDFDocumentProxy | null = null;
+    // The LOADING TASK (not the document proxy) owns the worker: pdf.js v6
+    // only exposes cleanup() on PDFDocumentProxy, which frees cached bitmaps
+    // but keeps the document + worker alive — so every file switch used to
+    // leak a whole loaded PDF.
+    let task: pdfjsLib.PDFDocumentLoadingTask | null = null;
+    // Abandon the download when the user switches files/nonce mid-flight:
+    // without it, rapidly clicking through documents keeps every previous
+    // fetch alive to completion.
+    const ctrl = new AbortController();
     setPdf(null);
     setNumPages(0);
     setError("");
-    fetch(url, {cache: "no-store"})
+    fetch(url, {cache: "no-store", signal: ctrl.signal})
       .then(async (res) => {
         if (!res.ok) throw new Error(`PDF 加载失败 (${res.status})`);
         const data = await res.arrayBuffer();
@@ -322,23 +330,26 @@ function PdfPreview({name, nonce, url}: {name: string; nonce: number; url: strin
           throw new Error("未获取到 PDF 内容（响应为空），请点击「下载」查看");
         return data;
       })
-      .then((data) => pdfjsLib.getDocument({data}).promise)
+      .then((data) => {
+        task = pdfjsLib.getDocument({data});
+        return task.promise;
+      })
       .then((loaded) => {
         if (cancelled) {
-          loaded.cleanup();
+          task?.destroy().catch(() => {});
           return;
         }
-        doc = loaded;
         setPdf(loaded);
         setNumPages(loaded.numPages);
       })
       .catch((e: unknown) => {
-        if (cancelled) return;
+        if (cancelled || ctrl.signal.aborted) return;
         setError(e instanceof Error ? e.message : "PDF 解析失败");
       });
     return () => {
       cancelled = true;
-      doc?.cleanup();
+      ctrl.abort();
+      task?.destroy().catch(() => {});
     };
   }, [url, nonce]);
 
@@ -358,7 +369,9 @@ function PdfPreview({name, nonce, url}: {name: string; nonce: number; url: strin
       {pdf && width > 0 && (
         <div className="h-full overflow-y-auto px-1 py-1">
           {Array.from({length: Math.min(numPages, PDF_MAX_PAGES)}, (_, i) => (
-            <PdfPage key={i} pdf={pdf} pageNum={i + 1} width={width - 12} />
+            // Math.max: the guard above only checks width > 0, and a collapsed
+            // panel (width <= 12) would hand PdfPage a zero/negative scale.
+            <PdfPage key={i} pdf={pdf} pageNum={i + 1} width={Math.max(64, width - 12)} />
           ))}
           {numPages > PDF_MAX_PAGES ? (
             <div className="text-muted py-2 text-center text-xs">

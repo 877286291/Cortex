@@ -83,6 +83,24 @@ export type ChatMessageSourceGroup = {
   sources: readonly ChatMessageSource[];
 };
 
+/** A workspace file the assistant created or modified during a reply. */
+export type ChatMessageFile = {
+  /** Display name — the base name of the path. */
+  name: string;
+  /** Workspace-relative path; clicking opens it in the preview panel. */
+  path: string;
+};
+
+/**
+ * Files touched by a reply, shown as a clickable list beneath the answer
+ * (mirrors ChatMessageSourceGroup). Collected across the whole run's tool
+ * calls (write/edit), like sources are.
+ */
+export type ChatMessageFileGroup = {
+  label: string;
+  files: readonly ChatMessageFile[];
+};
+
 export type ChatMessageAttachment = {
   mimeType?: string;
   name: string;
@@ -112,8 +130,18 @@ export type ChatMessage = {
   reasoning?: ChatMessageReasoning;
   showAvatar?: boolean;
   sourceGroup?: ChatMessageSourceGroup;
+  fileGroup?: ChatMessageFileGroup;
   status?: ChatAssistantStatus;
   text?: string;
+  /**
+   * Wall-clock bounds (epoch ms) of the RUN this block belongs to — the whole
+   * task, from the first model token to the last tool result. An unset
+   * `runEndedAt` means the run is still going (the row ticks live). Plain
+   * numbers, not an object: `toUiMessages`' entry reuse compares fields by
+   * reference on every streaming token.
+   */
+  runStartedAt?: number;
+  runEndedAt?: number;
 };
 
 export type ChatThread = {

@@ -4,6 +4,8 @@ import type {AguiEvent, AguiMessage, TodoItem} from "./api";
 import type {
   ChatMessage,
   ChatMessageAttachment,
+  ChatMessageFile,
+  ChatMessageFileGroup,
   ChatMessageReasoning,
   ChatMessageReasoningStep,
   ChatMessageSource,
@@ -95,6 +97,15 @@ export interface LiveMessage {
   todos?: TodoItem[];
   /** Id of the run this activity block was established for (see `ensureActivity`). */
   runId?: string;
+  /**
+   * Wall-clock bounds (epoch ms) of the RUN this activity block belongs to —
+   * the whole task (model turns + tool calls + approval waits), not just the
+   * thinking. `runEndedAt` is unset while the run streams, which is what makes
+   * the "已运行 N 秒" indicator tick live; both come from the backend's
+   * RUN_STARTED / RUN_FINISHED metadata so a replay shows the real duration.
+   */
+  runStartedAt?: number;
+  runEndedAt?: number;
   status: "streaming" | "complete" | "error";
   error?: string;
 }
@@ -106,6 +117,20 @@ function blankAssistant(id: string): LiveMessage {
 /** True when the message carries rendered thinking content (raw text). */
 function hasThinking(m: LiveMessage): boolean {
   return m.reasoningPhases.some((p) => p.text.trim() !== "");
+}
+
+/**
+ * Does this assistant row paint anything at all? Mirrors ThreadMessage's two
+ * early returns (streaming row without text/thinking and not the tail → null;
+ * finalized row with no body → null) so the run timer can be parked on a row
+ * that is actually visible instead of on one that renders nothing.
+ */
+function paintsRow(m: LiveMessage, isTail: boolean): boolean {
+  if (m.role !== "assistant") return false;
+  if (m.status === "streaming") {
+    return isTail || Boolean(m.text?.trim()) || hasThinking(m);
+  }
+  return Boolean(m.text?.trim()) || hasThinking(m);
 }
 
 /** Id for defensively created messages (reducer has no caller-provided id). */
@@ -157,11 +182,14 @@ function ensureActivity(
     !last.text.trim() && last.tools.length === 0 && !last.reasoningPhases.length
   ) {
     const next = msgs.slice();
-    next[msgs.length - 1] = {...last, runId: currentRunId ?? undefined};
+    next[msgs.length - 1] = {
+      ...last, runId: currentRunId ?? undefined, runStartedAt: currentRunStartedAt ?? undefined,
+    };
     return {next, idx: msgs.length - 1};
   }
   const created = blankAssistant(id);
   created.runId = currentRunId ?? undefined;
+  created.runStartedAt = currentRunStartedAt ?? undefined;
   const next = [...msgs, created];
   return {next, idx: next.length - 1};
 }
@@ -182,11 +210,30 @@ let runActivityIndex = -1;
  * previous one (that bug rendered "思考了 N 天" spanning multiple runs).
  */
 let currentRunId: string | null = null;
+/**
+ * Wall-clock start of the CURRENT run (epoch ms), taken from RUN_STARTED's
+ * metadata. Null when the frame carries none (a recording made before run
+ * timing existed) — the client never invents a start, because on a replay
+ * `Date.now()` would be the replay instant, not the run.
+ */
+let currentRunStartedAt: number | null = null;
+
+/** Stamp the current run's timing onto its activity message (RUN_FINISHED/ERROR). */
+function stampRunTiming(msgs: LiveMessage[], endedAt: number | null): LiveMessage[] {
+  if (currentRunStartedAt == null) return msgs;
+  if (runActivityIndex < 0 || runActivityIndex >= msgs.length) return msgs;
+  const m = msgs[runActivityIndex];
+  if (m.runStartedAt === currentRunStartedAt && m.runEndedAt === endedAt) return msgs;
+  const next = msgs.slice();
+  next[runActivityIndex] = {...m, runStartedAt: currentRunStartedAt, runEndedAt: endedAt ?? undefined};
+  return next;
+}
 
 /** Drop the run-scoped reducer state (call when the conversation buffer resets). */
 export function resetRunState(): void {
   runActivityIndex = -1;
   currentRunId = null;
+  currentRunStartedAt = null;
   sourceCache.clear();
   // toUiMessages' reference-stable caches: the previous thread's entries must
   // not be handed out as "unchanged" for the fresh buffer.
@@ -206,6 +253,7 @@ export function applyAguiEvent(msgs: LiveMessage[], ev: AguiEvent): LiveMessage[
     case "RUN_STARTED": {
       runActivityIndex = -1;
       currentRunId = ev.runId || null;
+      currentRunStartedAt = ev.metadata?.runStartedAt ?? null;
       return msgs;
     }
 
@@ -434,12 +482,17 @@ export function applyAguiEvent(msgs: LiveMessage[], ev: AguiEvent): LiveMessage[
       // run gets finalized with Date.now() ≈ timer start and renders
       // "思考了 1 秒".
       const endedAt = ev.metadata?.reasoningEndedAt;
-      return finalizeAll(endedAt ? closeOpenTimers(msgs, endedAt) : msgs);
+      const base = endedAt ? closeOpenTimers(msgs, endedAt) : msgs;
+      // Freeze the task timer at the run's real end (see stampRunTiming).
+      return finalizeAll(stampRunTiming(base, ev.metadata?.runEndedAt ?? null));
     }
 
     case "RUN_ERROR": {
       const endedAt = ev.metadata?.reasoningEndedAt;
-      const base = endedAt ? closeOpenTimers(msgs, endedAt) : msgs;
+      const base = stampRunTiming(
+        endedAt ? closeOpenTimers(msgs, endedAt) : msgs,
+        ev.metadata?.runEndedAt ?? null,
+      );
       const next = base.slice();
       for (let i = next.length - 1; i >= 0; i--) {
         if (next[i].status !== "streaming") continue;
@@ -496,6 +549,13 @@ export function finalizeAll(msgs: LiveMessage[]): LiveMessage[] {
             p.startAt && !p.endAt ? {...p, endAt: Date.now()} : p,
           ),
         };
+      }
+      // Same for the run timer: a stream that ends without RUN_FINISHED (the
+      // user pressed stop, the transport died) would otherwise leave "已运行"
+      // counting forever on a row that is already complete.
+      if (m.runStartedAt != null && m.runEndedAt == null) {
+        changed = true;
+        m = {...m, runEndedAt: Date.now()};
       }
       return m;
     })
@@ -649,6 +709,47 @@ function extractSources(tools: readonly ToolCallState[]): ChatMessageSource[] {
   return out;
 }
 
+/**
+ * Workspace-file tools whose result carries the touched file's path. The
+ * model's `write` (create/overwrite) and `edit` (replace) tools return
+ * {path, ...} — so, mirroring how web tools yield citation sources, the
+ * clickable file list under a reply is built from these results.
+ */
+const FILE_TOOLS = new Set(["write", "edit"]);
+
+// toolCallId -> the file parsed from that tool's output (null when the output
+// is not parseable). A tool's output is written once and never mutated, so
+// caching by id keeps toUiMessages from re-parsing on every streaming frame.
+const fileCache = new Map<string, ChatMessageFile | null>();
+
+function parseToolFile(output: string): ChatMessageFile | null {
+  let data: unknown;
+  try {
+    data = JSON.parse(output);
+  } catch {
+    return null;
+  }
+  if (!data || typeof data !== "object") return null;
+  const path = (data as {path?: unknown}).path;
+  if (typeof path !== "string" || !path) return null;
+  const slash = path.lastIndexOf("/");
+  return {name: slash === -1 ? path : path.slice(slash + 1), path};
+}
+
+function extractFiles(tools: readonly ToolCallState[]): ChatMessageFile[] {
+  const out: ChatMessageFile[] = [];
+  for (const t of tools) {
+    if (!FILE_TOOLS.has(t.name) || !t.output) continue;
+    let parsed = fileCache.get(t.id);
+    if (parsed === undefined) {
+      parsed = parseToolFile(t.output);
+      fileCache.set(t.id, parsed);
+    }
+    if (parsed) out.push(parsed);
+  }
+  return out;
+}
+
 const MAX_SOURCES = 8;
 
 /**
@@ -697,6 +798,64 @@ function segmentSourceGroups(
         sources.push(s);
       }
     }
+    if (activityId === null && (m.text.trim() || m.tools.length > 0 || hasThinking(m))) {
+      activityId = m.id;
+    }
+    if (m.text.trim()) answerId = m.id;
+  }
+  flush();
+  return groups;
+}
+
+/**
+ * Mirror of segmentSourceGroups for workspace files: a segment's write/edit
+ * results are collected across the whole run (the tools may fire in later
+ * ReAct turns) and attached to the segment's answer message — falling back to
+ * the opening activity block when the run produced no text answer. Paths are
+ * deduped, keeping the first occurrence.
+ */
+function segmentFileGroups(
+  msgs: readonly LiveMessage[],
+  prevGroups: Map<string, ChatMessageFileGroup> | null,
+): Map<string, ChatMessageFileGroup> {
+  const groups = new Map<string, ChatMessageFileGroup>();
+  let files: ChatMessageFile[] = [];
+  let activityId: string | null = null;
+  let answerId: string | null = null;
+  const flush = () => {
+    const uniq: ChatMessageFile[] = [];
+    const seen = new Set<string>();
+    for (const f of files) {
+      if (seen.has(f.path)) continue;
+      seen.add(f.path);
+      uniq.push(f);
+    }
+    if (uniq.length) {
+      const target = answerId ?? activityId;
+      if (target) {
+        const label = chatStrings.file.label;
+        // Reference-stable group (see segmentSourceGroups): an unchanged
+        // segment hands back the previous object so toUiMessages' entry reuse
+        // (which compares fields by reference) keeps holding.
+        const prev = prevGroups?.get(target);
+        const same =
+          prev !== undefined &&
+          prev.label === label &&
+          prev.files.length === uniq.length &&
+          prev.files.every((f, i) => f.path === uniq[i].path);
+        groups.set(target, same ? prev : {label, files: uniq});
+      }
+    }
+    files = [];
+    activityId = null;
+    answerId = null;
+  };
+  for (const m of msgs) {
+    if (m.role === "user") {
+      flush();
+      continue;
+    }
+    files.push(...extractFiles(m.tools));
     if (activityId === null && (m.text.trim() || m.tools.length > 0 || hasThinking(m))) {
       activityId = m.id;
     }
@@ -849,6 +1008,7 @@ function liveMessageId(msgs: readonly LiveMessage[]): string | null {
 let prevUiIn: readonly LiveMessage[] | null = null;
 let prevUiOut: ChatMessage[] | null = null;
 let prevGroups: Map<string, ChatMessageSourceGroup> | null = null;
+let prevFileGroups: Map<string, ChatMessageFileGroup> | null = null;
 
 /**
  * Convert live state into the template's `ChatMessage` render shape.
@@ -871,6 +1031,7 @@ export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
   if (msgs === prevUiIn && prevUiOut) return prevUiOut;
   const avatarIds = avatarMessageIds(msgs);
   const sourceGroups = segmentSourceGroups(msgs, prevGroups);
+  const fileGroups = segmentFileGroups(msgs, prevFileGroups);
   const liveId = liveMessageId(msgs);
 
   // A run's turn preambles merge into ONE card: group them per user-
@@ -885,7 +1046,15 @@ export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
   // card keeps one more step landing per ReAct turn while its segment
   // streams, so its content box can follow the tail.
   const segStreaming = new Map<number, boolean>();
-  for (const m of msgs) {
+  // The run timer (RUN_STARTED → RUN_FINISHED wall clock) lives on the ACTIVITY
+  // block — the reply's FIRST assistant row — but reads best at the END of the
+  // reply, under the answer next to 复制/重新生成. Resolve "the last assistant
+  // row of this segment that actually paints something" once per call.
+  const segRunStart = new Map<number, number>();
+  const segRunEnd = new Map<number, number>();
+  const segTailId = new Map<number, string>();
+  for (let i = 0; i < msgs.length; i++) {
+    const m = msgs[i];
     if (m.role === "user") { seg += 1; continue; }
     if (m.status === "streaming") segStreaming.set(seg, true);
     if (m.preamble && m.text.trim()) {
@@ -894,6 +1063,15 @@ export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
       arr.push(m.text.trim());
       segPreambles.set(seg, arr);
     }
+    if (m.runStartedAt != null && !segRunStart.has(seg)) segRunStart.set(seg, m.runStartedAt);
+    if (m.runEndedAt != null && !segRunEnd.has(seg)) segRunEnd.set(seg, m.runEndedAt);
+    if (paintsRow(m, i === msgs.length - 1)) segTailId.set(seg, m.id);
+  }
+  // messageId -> the segment's run bounds (only set on the tail row).
+  const segRunTiming = new Map<string, {startedAt: number; endedAt?: number}>();
+  for (const [s, id] of segTailId) {
+    const startedAt = segRunStart.get(s);
+    if (startedAt != null) segRunTiming.set(id, {startedAt, endedAt: segRunEnd.get(s)});
   }
   const preambleFirst = new Set<string>();
   {
@@ -937,6 +1115,8 @@ export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
     // nothing. Its text is complete by the time it is marked (the backend
     // closes the message before the turn's first TOOL_CALL_START), so the
     // card renders complete — no shimmer/spinner.
+    // The segment's run timer, parked on this row when it is the reply's tail.
+    const timing = segRunTiming.get(m.id);
     if (m.preamble && m.text.trim()) {
       if (!preambleFirst.has(m.id)) continue;
       const pseg = preambleSeg.get(m.id)!;
@@ -949,6 +1129,8 @@ export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
           segStreaming.get(pseg) === true,
         ),
         showAvatar: avatarIds.has(m.id),
+        runStartedAt: timing?.startedAt,
+        runEndedAt: timing?.endedAt,
         status: "complete" as const,
       }));
       continue;
@@ -964,7 +1146,10 @@ export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
         // so it doesn't duplicate content.
         text: m.text || (hasThinking(m) ? undefined : chatStrings.loading.thinking),
         sourceGroup: sourceGroups.get(m.id),
+        fileGroup: fileGroups.get(m.id),
         reasoning: toUiReasoning(m),
+        runStartedAt: timing?.startedAt,
+        runEndedAt: timing?.endedAt,
         status: "streaming" as const,
       }));
       continue;
@@ -980,14 +1165,18 @@ export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
       role: "assistant",
       markdown: m.text || undefined,
       sourceGroup: sourceGroups.get(m.id),
+      fileGroup: fileGroups.get(m.id),
       reasoning: toUiReasoning(m),
       showAvatar: avatarIds.has(m.id),
+      runStartedAt: timing?.startedAt,
+      runEndedAt: timing?.endedAt,
       actions: hasText ? ("full" as const) : undefined,
     }));
   }
   prevUiIn = msgs;
   prevUiOut = out;
   prevGroups = sourceGroups;
+  prevFileGroups = fileGroups;
   return out;
 }
 

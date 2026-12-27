@@ -24,6 +24,9 @@ export type AguiEvent =
       runId: string;
       protocolVersion?: string;
       input?: unknown;
+      /** Wall-clock start of the whole run (epoch ms) — drives the live
+       *  "已运行 N 秒" indicator and survives replay. */
+      metadata?: {runStartedAt?: number};
     }
   | {type: "TEXT_MESSAGE_START"; messageId: string; role: "user" | "assistant"}
   | {type: "TEXT_MESSAGE_CONTENT"; messageId: string; delta: string}
@@ -66,9 +69,25 @@ export type AguiEvent =
       /** Wall-clock end of the run's thinking activity — closes the
        *  "思考了 N 秒" timer with the real time on replay. Ignored when the
        *  timer is already closed. */
-      metadata?: {mastra?: {finishReason?: string}; reasoningEndedAt?: number};
+      metadata?: {
+        mastra?: {finishReason?: string};
+        reasoningEndedAt?: number;
+        /** Whole-run bounds (epoch ms) — the "耗时" indicator. */
+        runStartedAt?: number;
+        runEndedAt?: number;
+        runDurationMs?: number;
+      };
     }
-  | {type: "RUN_ERROR"; message: string; metadata?: {reasoningEndedAt?: number}};
+  | {
+      type: "RUN_ERROR";
+      message: string;
+      metadata?: {
+        reasoningEndedAt?: number;
+        runStartedAt?: number;
+        runEndedAt?: number;
+        runDurationMs?: number;
+      };
+    };
 
 /** A message in the AG-UI history sent back to the backend on each run. */
 export type AguiMessage =

@@ -38,7 +38,21 @@ def _assistant_turn_frames(message_id: str, turn: dict, thread_id: str = "") -> 
     matches a live run.
     """
     run_id = f"{message_id}-run"
-    frames: list[dict] = [{"type": "RUN_STARTED", "threadId": thread_id, "runId": run_id}]
+    # Whole-run wall-clock bounds reconstructed from the persisted thinking
+    # bounds (the record stores no separate run timestamps): first segment
+    # start -> last segment end. Powers the client's "耗时" indicator on the
+    # durable fallback path, so a replayed turn still shows a real duration
+    # instead of 0s. Non-dict entries are skipped: a hand-edited / half-written
+    # conversation record must not take the whole thread's replay down.
+    _segs = [s for s in (turn.get("reasoningSegments") or []) if isinstance(s, dict)]
+    _starts = [s["startedAt"] for s in _segs if s.get("startedAt")]
+    _ends = [s["endedAt"] for s in _segs if s.get("endedAt")]
+    run_started = int(_starts[0]) if _starts else int(turn.get("reasoningStartedAt") or 0)
+    run_ended = int(_ends[-1]) if _ends else int(turn.get("reasoningEndedAt") or 0)
+    frames: list[dict] = [{
+        "type": "RUN_STARTED", "threadId": thread_id, "runId": run_id,
+        **({"metadata": {"runStartedAt": run_started}} if run_started else {}),
+    }]
     # One REASONING block per model turn (reasoningSegments, persisted by
     # the coordinator) so the client renders one thinking card per round.
     # Legacy records without segments fall back to the single blob.
@@ -46,7 +60,7 @@ def _assistant_turn_frames(message_id: str, turn: dict, thread_id: str = "") -> 
         {"text": (seg.get("text") or "").strip(),
          "startedAt": seg.get("startedAt") or 0,
          "endedAt": seg.get("endedAt") or 0}
-        for seg in (turn.get("reasoningSegments") or [])
+        for seg in _segs
         if (seg.get("text") or "").strip()
     ]
     if segments:
@@ -91,11 +105,18 @@ def _assistant_turn_frames(message_id: str, turn: dict, thread_id: str = "") -> 
     if (turn.get("text") or "").strip():
         frames.extend(_text_message_frames(message_id, "assistant", turn["text"]))
     fin: dict = {"type": "RUN_FINISHED", "threadId": thread_id, "runId": run_id}
-    ended = turn.get("reasoningEndedAt") or 0
+    ended = run_ended or int(turn.get("reasoningEndedAt") or 0)
+    fin_md: dict = {}
     if ended:
         # Closes the block's timer with the real wall-clock end (narration-
         # only turns without REASONING_END still get a correct duration).
-        fin["metadata"] = {"reasoningEndedAt": int(ended)}
+        fin_md["reasoningEndedAt"] = ended
+        if run_started:
+            fin_md["runStartedAt"] = run_started
+            fin_md["runEndedAt"] = ended
+            fin_md["runDurationMs"] = max(0, ended - run_started)
+    if fin_md:
+        fin["metadata"] = fin_md
     frames.append(fin)
     return frames
 
