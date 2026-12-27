@@ -23,7 +23,10 @@ WORKER_INSTRUCTIONS = (
     "self-contained answer. Verify facts with tools before stating them. Answer in the same "
     "language as the sub-task. Be concise. Do NOT ask the user anything. "
     "Your file tools (read/write/edit/glob/grep) address the user's workspace by relative "
-    "path; your exec tool runs bash in that workspace (working dir /home/workspace)."
+    "path; your exec tool runs bash in that workspace (working dir /home/workspace). "
+    "The workspace root holds only the user's files: put every scratch file you create "
+    "(scripts, logs, downloads, intermediates) under the hidden `.tmp/` dir, never at the "
+    "root — and say so in your answer when the user needs to see the result."
 )
 
 # Tools available to every sub-agent (researchTask / subtasks workers).

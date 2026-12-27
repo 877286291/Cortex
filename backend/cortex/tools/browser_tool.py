@@ -2,7 +2,7 @@
 
 Lets the agent open, screenshot, click, type, eval and read console output of
 web pages — to verify the pages it writes. Screenshots are returned to the
-model as images (the model is a VLM) AND saved under ``shots/`` in the user's
+model as images (the model is a VLM) AND saved under ``.tmp/shots/`` in the user's
 workspace so the user can open them too.
 """
 from __future__ import annotations
@@ -59,11 +59,17 @@ def _js(s: str) -> str:
 
 
 def _save_shot(uid: str, data: bytes) -> str:
-    d = config.WORKSPACE_BASE / uid / "shots"
+    # Under the hidden scratch dir: a screenshot is a verification artefact, not
+    # a deliverable, and `shots/` at the workspace root piled up one file per
+    # retry. The returned path is still workspace-relative, so present_files /
+    # the preview panel open it exactly as before.
+    d = config.WORKSPACE_BASE / uid / config.WS_TMP_DIRNAME / "shots"
     d.mkdir(parents=True, exist_ok=True)
-    rel = f"shots/shot-{int(time.time() * 1000)}.jpg"
-    (d / f"shot-{int(time.time() * 1000)}.jpg").write_bytes(data)
-    return rel
+    # ONE timestamp: computing it twice could return a path to a file that was
+    # never written when the millisecond ticked between the two calls.
+    name = f"shot-{int(time.time() * 1000)}.jpg"
+    (d / name).write_bytes(data)
+    return f"{config.WS_TMP_DIRNAME}/shots/{name}"
 
 
 @tool
@@ -85,7 +91,7 @@ async def browser(
     Actions:
       open       — navigate to `url` (http/https; use http://localhost:<port> for workspace servers)
       screenshot — capture the rendered page as an image; YOU CAN SEE THE IMAGE (returned to you).
-                   A copy is saved under shots/ in the workspace — present_files it to show the user.
+                   A copy is saved under .tmp/shots/ in the workspace — present_files it to show the user.
       click      — click the first element matching CSS `selector`
       type       — set the input/textarea at CSS `selector` to `text` (React-safe input events)
       snapshot   — the rendered text the user actually sees (whole page, or `selector` if given)

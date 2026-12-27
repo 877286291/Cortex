@@ -11,6 +11,7 @@ import asyncio
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import time
 import uuid
@@ -311,6 +312,36 @@ async def _rebuild_if_stale(name: str, directory: Path, target: str) -> bool:
     return True
 
 
+def prune_tmp_dir(directory: Path, max_age_s: float | None = None) -> int:
+    """Delete entries in ``<directory>/.tmp`` untouched for more than a week.
+
+    The scratch dir is only "hidden" — without a sweep it grows without bound
+    and still eats the user's storage cap. Age is measured on the entry's own
+    mtime, so a task still writing to a file keeps it alive; 7 days is far
+    beyond any run. Returns the number of entries removed.
+    """
+    tmp = directory / config.WS_TMP_DIRNAME
+    try:
+        if not tmp.is_dir():
+            return 0
+        cutoff = time.time() - (config.WS_TMP_MAX_AGE_S if max_age_s is None else max_age_s)
+        removed = 0
+        for e in list(tmp.iterdir()):
+            try:
+                if e.stat().st_mtime >= cutoff:
+                    continue
+                if e.is_dir() and not e.is_symlink():
+                    shutil.rmtree(e, ignore_errors=True)
+                else:
+                    e.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                continue
+        return removed
+    except OSError:
+        return 0
+
+
 async def _ensure_run(key: str) -> None:
     name = container_name(key)
     directory = host_dir(key)
@@ -319,6 +350,10 @@ async def _ensure_run(key: str) -> None:
     # during the user's first request after a backend restart.
     async def _prep_dir() -> None:
         (directory / "uploads").mkdir(parents=True, exist_ok=True)
+        # Scratch space exists from the first run so the agent's `> .tmp/x.log`
+        # never fails on a missing dir; stale leftovers are swept here.
+        (directory / config.WS_TMP_DIRNAME).mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(prune_tmp_dir, directory)
         try:
             subprocess.run(["chown", "-R", f"{WS_UID}:{WS_UID}", str(directory)],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
@@ -506,9 +541,22 @@ class _ShellSession:
             sentinel = "__cortex_end_" + uuid.uuid4().hex[:12] + "__"
             # Child: run the command, then record its final cwd + exported env
             # so the session can adopt them (skipped if the child is killed).
+            # `CORTEX_TMP` is the workspace's hidden scratch dir — created here
+            # (not just at ensure time) because the container can be recreated
+            # and because a command may run before any host-side ensure. The
+            # path is ABSOLUTE on purpose: the session adopts the previous
+            # command's `cd`, so `$PWD` could be a subdirectory, and a relative
+            # mkdir would scatter a `.tmp` into every directory the agent visits.
+            # `exit $__cortex_cmd_rc` matters: without it `bash -c` returns the
+            # status of the LAST statement — the state-recording tail — so every
+            # command reported exitCode 0, and the model could not tell a failed
+            # build/test from a passing one.
             child_script = (
-                f"{command}; pwd > {_STATE_CWD_FILE} 2>/dev/null; "
-                f"export -p > {_STATE_ENV_TMP} 2>/dev/null && mv {_STATE_ENV_TMP} {_STATE_ENV_FILE} 2>/dev/null"
+                f'mkdir -p "{WORKDIR}/{config.WS_TMP_DIRNAME}" 2>/dev/null; '
+                f'export CORTEX_TMP="{WORKDIR}/{config.WS_TMP_DIRNAME}"; '
+                f"{command}; __cortex_cmd_rc=$?; pwd > {_STATE_CWD_FILE} 2>/dev/null; "
+                f"export -p > {_STATE_ENV_TMP} 2>/dev/null && mv {_STATE_ENV_TMP} {_STATE_ENV_FILE} 2>/dev/null; "
+                f"exit $__cortex_cmd_rc"
             )
             # Session: capture rc, adopt the child's state, clean up, echo sentinel.
             wrapper = (
@@ -519,12 +567,23 @@ class _ShellSession:
                 f"rm -f {_STATE_CWD_FILE} {_STATE_ENV_FILE} 2>/dev/null; "
                 f"echo {sentinel}:${{__cortex_rc}}"
             )
-            self.proc.stdin.write(wrapper.encode("utf-8", "replace") + b"\n")
-            await self.proc.stdin.drain()
+            try:
+                self.proc.stdin.write(wrapper.encode("utf-8", "replace") + b"\n")
+                await self.proc.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError) as e:
+                # The session died between _spawn() and the write (docker exec
+                # dropped, container restarted). Route it through _SessionLost
+                # so the caller reports "工作区会话中断" instead of leaking a
+                # raw BrokenPipeError into the model's tool result.
+                await self._teardown()
+                raise _SessionLost() from e
 
             out = bytearray()
             deadline = loop.time() + secs + 15
-            rc = 124
+            # Neutral default: the wrapper ALWAYS reports the command's own exit
+            # code (124 included, from `timeout` itself), so an unparseable
+            # sentinel tail must not masquerade as a timeout.
+            rc = 0
             while True:
                 remaining = deadline - loop.time()
                 if remaining <= 0:
@@ -638,6 +697,21 @@ def sanitize_filename(name: str) -> str:
     return clean
 
 
+def _chown_ws(paths: list[Path]) -> None:
+    """Hand workspace files/dirs to the container's wsuser (best-effort).
+
+    Host-side writes are root-owned; the agent runs as wsuser inside the
+    container, so without this an uploaded file cannot be edited or deleted by
+    the very tools that are supposed to work on it. Blocking — call via
+    ``asyncio.to_thread`` (chown over many files can take seconds).
+    """
+    try:
+        subprocess.run(["chown", f"{WS_UID}:{WS_UID}", *[str(p) for p in paths]],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+    except Exception:
+        pass
+
+
 async def upload_file(user_id: str, filename: str, data: bytes) -> dict:
     key = sanitize_user_id(user_id)
     await ensure_workspace(key)
@@ -646,6 +720,10 @@ async def upload_file(user_id: str, filename: str, data: bytes) -> dict:
     dest = host_dir(key) / "uploads" / safe
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(data)
+    # Same ownership hand-over as upload_files: this single-file endpoint used
+    # to leave the upload root-owned, so the agent could read but not modify
+    # (or delete) a file the user had just uploaded through the UI.
+    await asyncio.to_thread(_chown_ws, [dest.parent, dest])
     return {"path": f"uploads/{safe}"}
 
 
@@ -706,15 +784,7 @@ async def upload_files(user_id: str, entries: list[tuple[str, bytes]], dest_dir:
     # inside the container) can edit them. (chown on many files can take
     # seconds — keep it off the event loop.)
     if targets:
-        chown_args = [str(p) for p in sorted(new_dirs)] + [str(t) for t in targets]
-
-        def _chown() -> None:
-            try:
-                subprocess.run(["chown", f"{WS_UID}:{WS_UID}", *chown_args],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
-            except Exception:
-                pass
-        await asyncio.to_thread(_chown)
+        await asyncio.to_thread(_chown_ws, sorted(new_dirs) + targets)
     return {"paths": written, "bytes": total}
 
 
@@ -740,7 +810,10 @@ FILE_READ_MAX = 200 * 1024
 def _skip_dir(name: str) -> bool:
     # .skills: mirrored skill helper files (see skills.sync_skill_to_workspace) —
     # kept out of the tree so it stays user-files-only.
-    return name in {"node_modules", ".git", ".cache", ".npm", ".local", ".skills"}
+    # .tmp: the agent's scratch space (config.WS_TMP_DIRNAME) — helper scripts,
+    # logs, downloads and browser shots. Never a deliverable, so it never shows.
+    return name in {"node_modules", ".git", ".cache", ".npm", ".local", ".skills",
+                    config.WS_TMP_DIRNAME}
 
 
 async def list_tree(user_id: str, depth: int = TREE_MAX_DEPTH) -> dict:

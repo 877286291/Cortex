@@ -21,6 +21,9 @@ MAX_LINE_LEN = 400
 SKIP_DIRS = {
     "node_modules", ".git", ".cache", ".npm", ".local",
     "__pycache__", ".venv", "venv", ".next", "dist", "build",
+    # The agent's own scratch space (config.WS_TMP_DIRNAME) — never a
+    # deliverable, so it stays out of glob/grep/@-mention results.
+    ".tmp", ".skills",
 }
 
 
@@ -52,6 +55,30 @@ def to_rel_path(root: Path, abs_path: Path) -> str:
     return abs_path.relative_to(root).as_posix()
 
 
+def _stays_inside(root: Path, path: Path) -> bool:
+    """True when ``path`` (following symlinks) still resolves inside ``root``.
+
+    The walks below use ``is_dir()``/``is_file()``, which FOLLOW symlinks: one
+    link pointing at ``/etc`` or at another user's workspace would otherwise
+    pull foreign filenames into a listing — and, via ``grep``, foreign file
+    CONTENTS — past the containment check ``resolve_in_workspace`` does for
+    explicit paths.
+    """
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return False
+    root_res = root.resolve()
+    return resolved == root_res or root_res in resolved.parents
+
+
+def _visible(root: Path, entry: Path) -> bool:
+    """Skip an entry only when it is a symlink escaping the workspace."""
+    if not entry.is_symlink():
+        return True
+    return _stays_inside(root, entry)
+
+
 # ── read ────────────────────────────────────────────────────────────────────
 def read_text_file(user_id: str, rel_path: str, offset: int = 1, limit: int = 2000):
     abs_path = resolve_in_workspace(user_id, rel_path)
@@ -59,7 +86,8 @@ def read_text_file(user_id: str, rel_path: str, offset: int = 1, limit: int = 20
         raise FileNotFoundError("not found (not a file)")
     size = abs_path.stat().st_size
     if size > MAX_READ_BYTES:
-        data = abs_path.open("rb").read(MAX_READ_BYTES)
+        with abs_path.open("rb") as fh:
+            data = fh.read(MAX_READ_BYTES)
         if b"\x00" in data:
             return {"path": rel_path, "size": size, "totalLines": -1, "startLine": 1,
                     "content": "", "truncated": True, "notice": "二进制文件，未读取"}
@@ -76,6 +104,15 @@ def _page(rel_path, text, size, offset, limit, is_head):
     lines = text.split("\n")
     total = len(lines)
     start = max(1, offset)
+    # A big file is only read up to MAX_READ_BYTES, so `offset` can ask for a
+    # line BEYOND that window. Paging there used to return an empty body with
+    # no explanation (start > total -> an empty slice, truncated=False), which
+    # the model read as "the file is empty" — say so instead.
+    if is_head and start > total:
+        return {"path": rel_path, "size": size, "totalLines": total, "startLine": start,
+                "content": "", "truncated": True,
+                "notice": (f"文件超过单次读取上限，仅读取了前 {total} 行；"
+                           f"offset={start} 超出该范围。更大的文件请用 exec（sed/awk）处理。")}
     end = min(total, start + limit - 1)
     numbered = "\n".join(f"{start + i}| {l}" for i, l in enumerate(lines[start - 1:end]))
     truncated = end < total
@@ -83,7 +120,7 @@ def _page(rel_path, text, size, offset, limit, is_head):
     if truncated:
         notice = f"已显示第 {start}–{end} 行，共 {total} 行"
         if is_head:
-            notice += "（文件超过单次读取上限，可用 offset/limit 翻页）"
+            notice += "（文件超过单次读取上限，只读取了前若干行）"
     return {"path": rel_path, "size": size, "totalLines": total, "startLine": start,
             "content": numbered, "truncated": truncated, "notice": notice}
 
@@ -109,6 +146,8 @@ def list_workspace_dir(user_id: str, rel_path: str, max_entries: int = 200) -> l
         for e in entries:
             if len(out) >= max_entries:
                 return
+            if not _visible(root, e):
+                continue
             if e.is_dir():
                 if e.name in SKIP_DIRS:
                     continue
@@ -145,6 +184,8 @@ def list_workspace_rel_paths(user_id: str, max_entries: int = 2000) -> list[str]
         for e in entries:
             if len(out) >= max_entries:
                 return
+            if not _visible(root, e):
+                continue
             r = f"{rel}/{e.name}" if rel else e.name
             if e.is_dir():
                 if e.name in SKIP_DIRS:
@@ -239,6 +280,8 @@ def _walk_files(root: Path, limit=WALK_LIMIT):
             if len(out) >= limit:
                 truncated = True
                 return
+            if not _visible(root, e):
+                continue
             rel = f"{rel_dir}/{e.name}" if rel_dir else e.name
             if e.is_dir():
                 if e.name in SKIP_DIRS:
@@ -271,16 +314,28 @@ def grep_files(user_id, pattern, dir=None, include=None, case_sensitive=True, ma
         raise ValueError(f"invalid regex: {e}")
     include_rx = _glob_to_regex(include) if include else None
     cap = max(1, min(max_matches or MAX_GREP_MATCHES, MAX_GREP_MATCHES))
-    all_files, walk_trunc = _walk_files(root)
+    # `dir` narrows the search to one subdirectory — walking the whole
+    # workspace instead made a scoped grep slow AND returned matches from
+    # directories the caller explicitly excluded.
+    scan_root = resolve_in_workspace(user_id, dir) if (dir or "").strip() else root
+    if not scan_root.is_dir():
+        raise FileNotFoundError("not found (not a directory)")
+    all_files, walk_trunc = _walk_files(scan_root)
     matches = []
     file_trunc = False
-    for rel in all_files:
+    for sub in all_files:
         if len(matches) >= cap:
             file_trunc = True
             break
+        # Reported (and glob-filtered) as a WORKSPACE-relative path, whatever
+        # subdirectory the scan started from.
+        abs_path = scan_root / sub
+        try:
+            rel = to_rel_path(root, abs_path)
+        except ValueError:
+            continue
         if include_rx and not include_rx.match(rel):
             continue
-        abs_path = root / rel
         try:
             st = abs_path.stat()
         except OSError:

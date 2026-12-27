@@ -68,6 +68,14 @@ INSTALLED_SKILLS_DIR = Path(
 MY_SKILLS_DIR = Path(
     os.environ.get("CORTEX_MY_SKILLS_DIR", os.path.join(os.path.expanduser("~"), ".cortex", "skills"))
 )
+# Hidden scratch directory inside each workspace (``<workspace>/.tmp``). Everything
+# a task produces that is NOT a deliverable — helper scripts, logs, downloaded
+# payloads, intermediate conversions, browser screenshots — belongs here instead
+# of the workspace root, which is the user's own file space. Dot-prefixed so it
+# stays out of the file tree (workspace_sandbox._skip_dir) and out of the
+# @-mention index (files.SKIP_DIRS), and pruned after WS_TMP_MAX_AGE_S.
+WS_TMP_DIRNAME = os.environ.get("CORTEX_WS_TMP_DIRNAME", ".tmp")
+WS_TMP_MAX_AGE_S = _int("CORTEX_WS_TMP_MAX_AGE_DAYS", 7) * 86400
 WS_IMAGE_VERSION = os.environ.get("CORTEX_WS_IMAGE_VERSION", "v3")
 WS_IMAGE = os.environ.get("CORTEX_WS_IMAGE", f"cortex-workspace:{WS_IMAGE_VERSION}")
 WS_WORKDIR = "/home/workspace"

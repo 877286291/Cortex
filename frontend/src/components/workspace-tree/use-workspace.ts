@@ -51,6 +51,8 @@ export function useWorkspace() {
   const [previewResult, setPreviewResult] = useState<PreviewResult | null>(null);
   const [termEntries, setTermEntries] = useState<TermEntry[]>([]);
   const [termRunning, setTermRunning] = useState(false);
+  /** Mirror of `termRunning` for the same-tick guard in `runCommand`. */
+  const termRunningRef = useRef(false);
   /** Right-click "new file / new folder" naming dialog (null = closed). */
   const [createDraft, setCreateDraft] = useState<WsCreateDraft | null>(null);
   const requestId = useRef(0);
@@ -66,7 +68,6 @@ export function useWorkspace() {
     try {
       const nodes = toWsNodes(await workspaceApi.tree());
       if (id !== requestId.current) return;
-      setTree(nodes);
       setError(null);
       // Tell other views (the composer's @ menu) when the content actually
       // changed — polls that see no change stay silent.
@@ -74,6 +75,11 @@ export function useWorkspace() {
       if (json !== lastTreeJson.current) {
         lastTreeJson.current = json;
         window.dispatchEvent(new Event(WORKSPACE_TREE_CHANGED_EVENT));
+        // Only write state when the content actually moved. `nodes` is a fresh
+        // array on every 15s poll, so an unconditional setTree invalidated
+        // every downstream useMemo AND made the panel re-bind its native
+        // click / dblclick / contextmenu / keydown listeners each poll.
+        setTree(nodes);
       }
       // First successful load of a workspace: seed expansion from the server
       // hint. Polls and manual refreshes keep the user's current expansion.
@@ -142,12 +148,16 @@ export function useWorkspace() {
   const runCommand = useCallback(
     async (command: string) => {
       const cmd = command.trim();
-      if (!cmd || termRunning) return;
+      // Ref, not state: the input stays enabled while a command runs, so two
+      // Enters in the same tick both saw termRunning === false and launched
+      // two execs into the same persistent shell.
+      if (!cmd || termRunningRef.current) return;
       if (termHistory.current[termHistory.current.length - 1] !== cmd) {
         termHistory.current = [...termHistory.current.slice(-49), cmd];
       }
       termHistIdx.current = -1;
       const id = ++termSeq.current;
+      termRunningRef.current = true;
       setTermRunning(true);
       setTermEntries((prev) => [
         ...prev,
@@ -194,10 +204,11 @@ export function useWorkspace() {
           prev.map((en) => (en.id === id ? {...en, error: message, pending: false} : en)),
         );
       } finally {
+        termRunningRef.current = false;
         setTermRunning(false);
       }
     },
-    [load, termRunning],
+    [load],
   );
 
   /** ArrowUp/Down command history; returns the input to show (null = no change). */
