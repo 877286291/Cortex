@@ -36,3 +36,65 @@ def resolve_thinking(enable: bool | None, effort: str | None, text: str,
         if _ROUTINE.search(text) and not _REASON.search(text.replace("不要执行", "")):
             return False, None
     return True, "low"
+
+
+def post_tool_budget(messages, text):
+    """Reduce only successful, bounded follow-ups. Return None to retain the initial effort."""
+    import json
+    from langchain_core.messages import ToolMessage
+
+    batch = []
+    for msg in reversed(messages):
+        if not isinstance(msg, ToolMessage):
+            break
+        if msg.status == "error" or not isinstance(msg.content, str):
+            return None
+        try:
+            data = json.loads(msg.content)
+        except (ValueError, RecursionError):
+            return None
+        if (not isinstance(data, dict) or data.get("error") or data.get("ok") is False
+                or data.get("rejected") or data.get("degraded") or data.get("notice")):
+            return None
+        batch.append((msg.name, data))
+    if not batch or re.search(r"深入|详细推导|证明|逐步解释|审计|复杂|debug|in depth", text, re.I):
+        return None
+    names = {name for name, _ in batch}
+    # Bound the formatting pass only when every explicitly named JSON field
+    # already has a tool value. Leave deductions and partial calculations alone.
+    if (names == {"calculator"} and len(batch) == 1 and re.search(r"返回\s*JSON", text, re.I)
+            and not re.search(r"说明|解释|过程|推导|分析|证明", text)):
+        fields = re.findall(r"\b([a-zA-Z_]\w*?)\s+为", text)
+        results = batch[0][1].get("results")
+        if len(fields) >= 2 and isinstance(results, dict) and all(k in results for k in fields):
+            return "off"
+    if names == {"project_search"} and all(d.get("allIndexedText") and d.get("hits") for _, d in batch):
+        if re.search(r"计算|推理|分析|对比|选择|合并|calculate|analy[sz]e|compare", text, re.I):
+            return None
+        # Short complete primary texts fit in one extraction pass, including citations.
+        hits = [h for _, d in batch for h in d["hits"]]
+        if (len(hits) <= 4 and all(isinstance(h, dict) and h.get("url") and h.get("text") for h in hits)
+                and sum(len(h["text"]) for h in hits) <= 1600):
+            return "off"
+        return "low"
+    if names <= {"present_files", "todo", "write", "edit"}:
+        for name, data in batch:
+            if name == "present_files" and (not data.get("items") or any(
+                    item.get("archiveError") for item in data["items"])):
+                return None
+            if name in {"write", "edit"} and not data.get("path"):
+                return None
+            if name == "todo" and not data.get("ok"):
+                return None
+        if not re.search(r"解释|分析|对比|比较|原因|计算|证明|推理|analy[sz]e|compare|explain", text, re.I):
+            return "off"
+    if names == {"read"} and any(d.get("groupSum") for _, d in batch):
+        return "off"
+    if names <= {"fetchWeb", "read"} and "fetchWeb" in names and all(
+            d.get("content") and not d.get("truncated") for _, d in batch):
+        if not re.search(r"计算|推理|分析|规则|对比|选择|合并|calculate|analy[sz]e|compare|rules?", text, re.I):
+            if (re.search(r"标题|作者|日期|发布年月|创建时间|created|author|status", text, re.I)
+                    and sum(len(d["content"]) for _, d in batch) <= 8000):
+                return "off"
+            return "low"
+    return None

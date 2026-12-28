@@ -245,3 +245,109 @@ def test_report_from_context_prefers_write_but_can_reload_sources():
     messages.append(ToolMessage(name="load_tools", tool_call_id="expand", content="files"))
     assert {"read","write","present_files"} <= select({"messages":messages}, None)
     assert "read" in {t.name for t in registry}
+
+
+def test_complete_project_evidence_skips_retrieval_until_explicit_expansion():
+    class Capture:
+        def bind_tools(self, tools):
+            return {s["function"]["name"] for s in tools}
+
+    from cortex.tools import project_search
+    select, _ = routed_model(Capture(), [*coordinator_tools(), project_search],
+                             "项目资料中核实原文", carry={"read"})
+    for complete in (False, True):
+        payload = {"hits":[{"text":"original"}], "allIndexedText":complete}
+        msg = ToolMessage(name="project_search", tool_call_id="a", content=json.dumps(payload))
+        visible = select({"messages":[msg]}, None)
+        assert ("project_search" not in visible) == complete
+        assert ("read" not in visible) == complete
+        assert "load_tools" in visible
+    more = ToolMessage(name="load_tools", tool_call_id="b", content="state")
+    assert "project_search" in select({"messages":[msg,more]}, None)
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_budget_change_is_local_to_successful_batch(automatic):
+    from cortex import llm
+    original = llm._model("example", True, "medium")
+    select, _ = routed_model(original, coordinator_tools(), "修改 a.txt", auto_budget=automatic)
+    request = HumanMessage(content="修改 a.txt")
+    done = ToolMessage(name="edit", content='{"path":"a.txt"}', tool_call_id="1")
+    failed = done.model_copy(update={"status":"error"})
+    for messages in [[request], [request,done], [request,done,failed]]:
+        bound = select({"messages":messages},None).bound
+        reduced = automatic and messages[-1] is done
+        assert bound.reasoning_effort == (None if reduced else "medium")
+        assert bound.extra_body["chat_template_kwargs"]["enable_thinking"] == (not reduced)
+    assert original.reasoning_effort == "medium"
+    assert select.budget_changes == int(automatic)
+
+
+@pytest.mark.parametrize("request_text,verify", [
+    ("更新设置，保留其他字段", False),
+    ("更新设置，之后重新读取并核对", True),
+    ("edit a.txt and verify", True),
+    ("更新设置并备份", True),
+])
+def test_confirmed_edit_reduces_discovery_unless_needed(request_text, verify):
+    from cortex.agents.tool_context import _confirmed_edit
+    done = ToolMessage(name="edit", tool_call_id="edit1", content=json.dumps(
+        {"path":"a.txt", "artifactId":18, "replacements":1}))
+    history = [HumanMessage(content=request_text), AIMessage(content=""), done]
+    assert _confirmed_edit(history, request_text) == (not verify)
+    assert not _confirmed_edit([*history,done], request_text)
+    assert not _confirmed_edit([*history[:-1],done.model_copy(update={"status":"error"})], request_text)
+    assert not _confirmed_edit([*history[:-1],done.model_copy(update={"content":"{}"})], request_text)
+
+
+def test_automatic_post_tool_budgets_and_fallbacks():
+    from cortex.agents.thinking import post_tool_budget
+
+    def budget(tool, result, question):
+        msg = ToolMessage(name=tool, content=json.dumps(result), tool_call_id="1")
+        return post_tool_budget([HumanMessage(content=question),msg],question)
+
+    complete = {"allIndexedText":True, "hits":[{"url":"/a","text":"reference"}]}
+    assert budget("project_search",complete,"按通知给出上限") == "off"
+    assert budget("project_search",complete,"计算上限") is None
+    assert budget("project_search",dict(complete,degraded=True),"上限") is None
+    assert budget("project_search",{"hits":complete["hits"]},"上限") is None
+    assert budget("project_search",dict(complete,hits=complete["hits"]*6),"上限") == "low"
+    page = {"ok":True, "content":"document"}
+    assert budget("fetchWeb",page,"列出作者和日期") == "off"
+    assert budget("fetchWeb",page,"分析作者用的规则") is None
+    assert budget("fetchWeb",dict(page,ok=False),"列出作者") is None
+    assert budget("calculator",{"result":"4"},"复杂计算") is None
+    assert budget("present_files",{"items":[{"archiveError":"error"}]},"交付") is None
+
+
+def test_delivery_receipt_requires_the_same_archived_revision_and_all_mutations():
+    from cortex.agents.tool_context import _delivery_receipt
+
+    def result(name, **data):
+        return ToolMessage(name=name, content=json.dumps(data), tool_call_id=name)
+
+    report = {"kind": "file", "target": "report.txt", "artifactId": 12}
+    card = result("present_files", items=[report])
+    request = "更新 log.csv 和 report.txt 并用文件卡片交付结果"
+    messages = [HumanMessage(content=request), result("edit", path="log.csv", artifactId=11),
+                result("write", path="report.txt", artifactId=12), card]
+    assert "report.txt" in _delivery_receipt(messages, request, None)
+    assert not _delivery_receipt(messages[2:], request, None)
+    assert not _delivery_receipt(messages, request + "并解释原因", None)
+    assert not _delivery_receipt([card], "把这份发给我", {"report.txt": 9})
+    assert _delivery_receipt([card], "把这份发给我", {"report.txt": 12})
+    for invalid in (dict(archiveError="missing"), dict(artifactId=13), dict(kind="link")):
+        wrong = result("present_files", items=[{**report, **invalid}])
+        assert not _delivery_receipt([*messages[:-1], wrong], request, None)
+
+
+def test_post_calculator_budget_preserves_incomplete_results():
+    from cortex.agents.thinking import post_tool_budget
+
+    prompt = "返回 JSON，base 为原价，total 为总额。"
+    message = ToolMessage(name="calculator", content='{"results":{"base":"2","total":"3"}}', tool_call_id="n")
+    assert post_tool_budget([message], prompt) == "off"
+    assert post_tool_budget([message], prompt + "解释过程") is None
+    assert post_tool_budget([message.model_copy(update={"content": '{"results":{"base":"2"}}'})], prompt) is None
+    assert post_tool_budget([message.model_copy(update={"status": "error"})], prompt) is None

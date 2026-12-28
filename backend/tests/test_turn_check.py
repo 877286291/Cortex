@@ -515,3 +515,42 @@ def test_group_sum_never_guesses_missing_rows_or_overwrites_changed_sources():
         assert calc.corrected == 0
 
     asyncio.run(exercise())
+
+
+def test_previous_output_checks_last_turn_current_bytes_and_delivery_scope():
+    from cortex import files
+    from cortex.tools.reuse import previous_output
+    record = files.write_text_file("tester", "config.txt", "port=1211")
+    stores.record_conversation("tester", "cfg", "生成配置", "ok",
+                               deliveries=[dict(name="write",content=json.dumps(record))], used_tools=["write"])
+    outputs = {}
+    assert recent_tools("tester","other","复制 config.txt",outputs) == set()
+    assert outputs == {}
+    assert "write" in recent_tools("tester","cfg","复制 config.txt",outputs)
+    assert previous_output("tester",outputs,"修改 config.txt") == {"config.txt":"1| port=1211"}
+    assert not previous_output("tester",outputs,"重新读取 config.txt")
+    assert not previous_output("tester",outputs,"修改 other-config.txt")
+    assert not previous_output("tester",outputs,"刚才的文件")
+    assert "port" not in previous_output("tester",outputs,"交付刚才的成果",delivery=True)["config.txt"]
+    (config.WORKSPACE_BASE/"tester"/"config.txt").write_text("port=2222")
+    assert not previous_output("tester",outputs,"修改 config.txt")
+    stores.record_conversation("tester","cfg","other","done")
+    later = {}
+    recent_tools("tester","cfg","修改 config.txt",later)
+    assert not later
+
+
+def test_exact_numeric_edit_emits_only_the_committed_result(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "WORKSPACE_BASE", tmp_path / "ws")
+    path = config.WORKSPACE_BASE / "tester" / "live.ini"
+    path.parent.mkdir(parents=True)
+    path.write_text("count=4\n")
+    monkeypatch.setattr(config, "ARTIFACT_DB", tmp_path / "artifacts.db")
+    md = {}
+    reply, _ = invoke(monkeypatch, [
+        call("read", path="live.ini"),
+        call("edit", path="live.ini", old_string="count=4", new_string="count=9"),
+        AIMessage(content="Unexpected call"),
+    ], "把 live.ini 的次数改为 9，其余不变，以磁盘现状为准。", metadata=md)
+    assert md["editComplete"] and "count=9" in reply and "Unexpected" not in reply
+    assert path.read_text() == "count=9\n"

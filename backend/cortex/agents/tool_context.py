@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import re
+import json
 from functools import lru_cache
 from typing import Literal
 
-from langchain_core.messages import HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.runnables import RunnableLambda
 from langchain_core.tools import tool
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
+from .thinking import post_tool_budget
 from .tool_loop import finish_without_tools, stop_reason
 
 
@@ -165,27 +168,127 @@ def compact_schema(t):
                                              "parameters": _compact(function["parameters"])}}
 
 
-def routed_model(model, tools: list, text: str, skill_note: str = "", *, carry=(), report_from_context=False):
+def _confirmed_edit(messages, text):
+    """One successful exact edit already checked its original bytes before committing."""
+    if (len(messages) < 2 or not isinstance(messages[-1], ToolMessage)
+            or messages[-1].name != "edit" or messages[-1].status == "error"
+            or isinstance(messages[-2], ToolMessage)
+            or re.search(r"验证|校验|复核|确认|重读|再读|检查|核对|查看|备份|交付|下载|另存|"
+                         r"读取|多个|逐个|批量|verify|check|read|inspect|backup|compare", text, re.I)):
+        return False
+    try:
+        result = json.loads(messages[-1].content)
+    except (TypeError, ValueError, RecursionError):
+        return False
+    return (isinstance(result, dict) and bool(result.get("artifactId")) and bool(result.get("path"))
+            and result.get("replacements") == 1 and not result.get("error") and result.get("ok") is not False)
+
+
+def _setting_done(messages, text):
+    """Only end tool use for a single numeric setting with a committed exact replacement."""
+    match = re.fullmatch(
+        r"(?:请)?(?:把|将)?[^，。；、,;\n]{1,36}?(?:调到|改为|改成|设为|设置为)\s*(\d+)"
+        r"(?:[，,](?:其他|其余)(?:不变|保持原样|保持不变))?(?:[，,]以磁盘现状为准)?[。.]?", text.strip())
+    if not match or re.search(r"并|再|后|然后|同时|分别|和|以及|所有|全部|先|运行|执行|重启|如果|若|仅当|两处", text):
+        return False
+    calls = getattr(messages[-2], "tool_calls", [])
+    if len(calls) != 1 or calls[0]["id"] != messages[-1].tool_call_id or calls[0]["name"] != "edit":
+        return False
+    args = calls[0]["args"]
+    before = re.fullmatch(r"([\w.-]+\s*[:=]\s*)\d+", args.get("old_string", ""))
+    if "磁盘现状" in text:
+        if len(messages) < 3 or not isinstance(messages[-3], ToolMessage) or messages[-3].name != "read":
+            return False
+        try:
+            page = json.loads(messages[-3].content)
+        except (TypeError, ValueError, RecursionError):
+            return False
+        if (messages[-3].status == "error" or not isinstance(page, dict)
+                or page.get("path") != args.get("path") or not page.get("content")):
+            return False
+    if (before and args.get("new_string") == before[1] + match[1]
+            and args.get("path") == json.loads(messages[-1].content)["path"]):
+        return f"已更新 `{args['path']}`，将 `{args['old_string']}` 改为 `{args['new_string']}`。"
+    return False
+
+
+def _delivery_receipt(messages, text, previous):
+    """Close a single file handoff only for the exact archived revision."""
+    if (not messages or not isinstance(messages[-1], ToolMessage) or messages[-1].name != "present_files"
+            or re.search(r"解释|分析|总结|列出|告诉|说明|报告|原因|回复|检查|核对|验证|展示|对比|另外|然后|格式|多少|几项", text)):
+        return
+    writes = {}
+    item = None
+    try:
+        for msg in reversed(messages):
+            if isinstance(msg, HumanMessage):
+                break
+            if not isinstance(msg, ToolMessage):
+                continue
+            if msg.status == "error":
+                return
+            if msg.name not in {"write", "edit", "present_files"}:
+                continue
+            data = json.loads(msg.content)
+            if data.get("error") or data.get("ok") is False or data.get("rejected"):
+                return
+            if msg.name == "present_files":
+                if item or len(data["items"]) != 1:
+                    return
+                item = data["items"][0]
+            elif msg is not messages[-1]:
+                if data["path"] in writes:
+                    return
+                writes[data["path"]] = data["artifactId"]
+        if not item or item.get("archiveError") or item["kind"] != "file" or not item.get("artifactId"):
+            return
+        target = item["target"]
+        if (isinstance(previous, dict) and previous.get(target) == item["artifactId"] and not writes
+                and re.search(r"下载|发给我|附件", text)):
+            return f"已交付 `{target}`。"
+        if not re.search(r"并用文件卡片交付|并以附件交付", text):
+            return
+        paths = set(re.findall(r"[a-zA-Z0-9_./-]+\.[a-zA-Z0-9]+", text))
+        if paths == writes.keys() and writes.get(target) == item["artifactId"]:
+            return "已更新 " + "、".join(f"`{path}`" for path in sorted(paths)) + f"，并交付 `{target}`。"
+    except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
+        return
+
+
+def routed_model(model, tools: list, text: str, skill_note: str = "", *, carry=(), report_from_context=False,
+                 auto_budget=False, project_context=False, delivery_context=False, derived=None):
     """Return a LangGraph model selector and its matching, permission-scoped executor list."""
     names = selected_names(text, tools, skill_note)
     available = {t.name for t in tools}
     if _RESEARCH.search(text) and not _WRITE.search(_route_text(text)):
         carry = set(carry) - {"write", "edit", "present_files"}
     names.update(available.intersection(carry))
+    if derived and not derived.target and len(derived.paths) == 1 and "read" in available:
+        names = {"read"}
     if report_from_context and "write" in available:
         # This is an initial schema preference only. Expansion can still recover
         # missing sources or give the user a requested attachment.
         names = {"write"}
+    if delivery_context and "present_files" in available:
+        names = {"present_files"}
+    if project_context:
+        names = names.intersection({"calculator", "date", "unit"})
     registry = list(tools)
     if names != available:
         registry.append(load_tools)
 
     @lru_cache(maxsize=8)
-    def bind(visible):
+    def bind(visible, budget=None):
+        active = model
+        if budget:
+            active = model.model_copy(update={
+                "reasoning_effort": None if budget == "off" else budget,
+                "extra_body": {**(model.extra_body or {}), "chat_template_kwargs": {"enable_thinking": budget != "off"}},
+            })
         schemas = [compact_schema(t) for t in tools if t.name in visible]
         if visible != available:
             schemas.append(compact_schema(load_tools))
-        return model.bind_tools(schemas) if schemas else model
+        return active.bind_tools(schemas) if schemas else active
 
     def select(state, runtime):
         if select.final_only:
@@ -196,6 +299,37 @@ def routed_model(model, tools: list, text: str, skill_note: str = "", *, carry=(
             select.loop_stopped = True
             return finish_without_tools(model, reason)
         visible = names.copy()
+        last = state["messages"][-1] if state["messages"] else None
+        if (names != available and isinstance(last, ToolMessage) and last.name == "project_search"
+                and last.status != "error" and isinstance(last.content, str)
+                and not skill_note and not _OPEN_SEARCH.search(text) and not _WRITE.search(text)
+                and not _URL.search(text) and not _named_sources(text)):
+            try:
+                evidence = json.loads(last.content)
+            except (ValueError, RecursionError):
+                evidence = None
+            if isinstance(evidence, dict) and evidence.get("allIndexedText") and evidence.get("hits"):
+                visible.difference_update({"read", "glob", "grep", "project_search"})
+                select.complete_hits += 1
+        if not skill_note:
+            select.delivery_reply = _delivery_receipt(state["messages"], text, delivery_context)
+            if select.delivery_reply:
+                return RunnableLambda(lambda _: AIMessage(content=select.delivery_reply))
+        edited = names != available and not skill_note and _confirmed_edit(state["messages"], text)
+        if edited:
+            select.setting_reply = _setting_done(state["messages"], text)
+            if select.setting_reply:
+                return RunnableLambda(lambda _: AIMessage(content=select.setting_reply))
+            visible.difference_update({"read", "glob", "grep"})
+        if derived and (derived.saved or (derived.verified and not derived.target)):
+            return RunnableLambda(lambda _: AIMessage(content=derived.saved or derived.verified))
+        budget = None
+        if auto_budget and getattr(model, "reasoning_effort", None) in ("medium", "low"):
+            budget = post_tool_budget(state["messages"], text)
+            if budget == model.reasoning_effort:
+                budget = None
+            if budget:
+                select.budget_changes += 1
         for message in reversed(state["messages"]):
             if isinstance(message, HumanMessage):
                 break
@@ -203,10 +337,14 @@ def routed_model(model, tools: list, text: str, skill_note: str = "", *, carry=(
                     and message.status != "error"):
                 group = str(message.content)
                 if group == "all" or group not in _CATALOG:
-                    return bind(frozenset(available))
+                    return bind(frozenset(available), budget)
                 visible.update(available.intersection(_CATALOG[group]))
-        return bind(frozenset(visible))
+        return bind(frozenset(visible), budget)
 
+    select.setting_reply = None
+    select.delivery_reply = None
+    select.complete_hits = 0
+    select.budget_changes = 0
     select.final_only = False
     select.stop_reason = None
     select.loop_stopped = False

@@ -9,6 +9,7 @@ from scenarios import QUESTIONS,FILES,NAMES,TARGET,history,before,grade
 HERE=Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE.parent/'agent-p1'))
 import benchmark as b
+from snapshots import restore_p9
 
 async def turn(m,k,i,rep,pos,tid,uid,root,history_msgs,prompt):
     history_msgs.append(dict(role='user',content=prompt,id=uuid.uuid4().hex))
@@ -105,6 +106,7 @@ async def main(base):
     sys.path.insert(0,str(base))
     for side in 'AB':
         shutil.copytree(b.ROOT/'backend/cortex',base/side,ignore=shutil.ignore_patterns('__pycache__'))
+        restore_p9(base/side)
     subprocess.run(['patch','-s','--batch','--fuzz=0','-p1','-i',str(HERE/'before.patch')],cwd=base/'A',check=True)
     mods={s:b.setup(base,s) for s in 'AB'}
     for s,m in mods.items():

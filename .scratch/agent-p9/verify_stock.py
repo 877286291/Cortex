@@ -19,6 +19,9 @@ assert 'write' in delivery['calls']
 async def replay(base, label):
     src = base / label
     shutil.copytree(HERE.parents[1]/'backend/cortex', src, ignore=shutil.ignore_patterns('__pycache__'))
+    sys.path.insert(0,str(HERE.parent/'agent-ab'))
+    from snapshots import restore_p9
+    restore_p9(src)
     if label == "P8":
         subprocess.run(['patch','-s','--batch','--fuzz=0','-p1','-i',str(HERE/'before.patch')],cwd=src,check=True)
     def mod(part):

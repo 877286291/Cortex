@@ -197,12 +197,19 @@ def search(key, query, limit=5):
         except KnowledgeError:
             degraded = True
     hits = []
+    documents = 0
+    complete = True
     with projects._db() as db:
         for row in db.execute("SELECT * FROM project_docs WHERE project=?", (key,)):
             path = row["path"]
+            documents += 1
             if not _matches_source(db, key, path, row["stamp"], _current(key, path)):
+                complete = False
                 continue
-            for chunk in json.loads(row["chunks"]):
+            chunks = json.loads(row["chunks"])
+            if len(chunks) != 1 or Path(path).suffix.lower() not in {".md", ".txt", ".csv", ".json"}:
+                complete = False
+            for chunk in chunks:
                 text = chunk["text"]
                 score = len(terms.intersection(_terms(text))) / max(len(terms), 1)
                 if query.casefold() in text.casefold():
@@ -218,7 +225,11 @@ def search(key, query, limit=5):
                     url = f"/workspace/{key}/file?" + urlencode({"path": path, "download": 1})
                     hits.append(dict(path=path, location=loc, text=text, url=url, score=score))
     hits.sort(key=lambda h: h["score"], reverse=True)
-    return dict(hits=hits[:max(1, min(10, limit))], degraded=degraded)
+    selected = hits[:max(1, min(10, limit))]
+    result = dict(hits=selected, degraded=degraded)
+    if complete and not degraded and documents and len(selected) == documents:
+        result["allIndexedText"] = True
+    return result
 
 
 def cited_context(key, answer):

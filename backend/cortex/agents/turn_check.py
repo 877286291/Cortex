@@ -1,6 +1,7 @@
 """Follow-up routing and evidence checks for explicit side-effect requests."""
 from __future__ import annotations
 
+import json
 import re
 
 from .. import stores
@@ -52,11 +53,21 @@ def scoped_tools(tools, read_only):
     return [t for t in tools if t.name in _READ_TOOLS] if read_only else tools
 
 
-def recent_tools(uid, thread_id, text):
+def recent_tools(uid, thread_id, text, last_files=None):
     """Only names, from the last two assistant turns in the same workspace."""
     if not uid or not thread_id or _SWITCH.search(text):
         return set()
     turns = stores.thread_turns(uid, thread_id, limit=4)
+    if last_files is not None and turns and turns[-1]["role"] == "assistant":
+        for event in turns[-1].get("deliveries", []):
+            if event.get("name") not in {"write", "edit"}:
+                continue
+            try:
+                result = json.loads(event["content"])
+                if result.get("artifactId") and result.get("path"):
+                    last_files[result["path"]] = result["artifactId"]
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
     names = set()
     for turn in reversed(turns):
         if turn["role"] == "user" and _SWITCH.search(turn["text"]):

@@ -3,7 +3,24 @@ from pathlib import Path
 import subprocess
 
 
+def restore_p10(src):
+    if (src / 'agents/quotes.py').exists():
+        patch = Path(__file__).resolve().parents[1] / 'agent-p11/before.patch'
+        subprocess.run(['patch', '-s', '--batch', '--fuzz=0', '-p1', '-i', str(patch)],
+                       cwd=src, check=True)
+
+
+def restore_p9(src):
+    restore_p10(src)
+    source = src / 'agents/thinking.py'
+    if source.exists() and 'def post_tool_budget(' in source.read_text():
+        patch = Path(__file__).resolve().parents[1] / 'agent-p10/before.patch'
+        subprocess.run(['patch', '-s', '--batch', '--fuzz=0', '-p1', '-i', str(patch)],
+                       cwd=src, check=True)
+
+
 def restore_p8(src):
+    restore_p9(src)
     source = src / 'agents/turn_check.py'
     if source.exists() and 'def read_only_turn(' in source.read_text():
         patch = Path(__file__).resolve().parents[1] / 'agent-p9/before.patch'

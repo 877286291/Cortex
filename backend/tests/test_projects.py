@@ -244,3 +244,19 @@ def test_cited_context_is_current_and_scoped(client):
     assert knowledge.cited_context(key, "no reference") == {}
     source.write_text("收到通知后当日确认")
     assert knowledge.cited_context(key, answer) == {}
+
+
+def test_project_coverage_requires_current_complete_index_and_no_result_limit(client, monkeypatch):
+    from cortex import knowledge
+    project = projects.save("alice", "Coverage", "")["id"]
+    for name, text in [("active.md", "报销额度 45 元"), ("old.txt", "报销额度 23 元")]:
+        files.write_text_file(project, name, text)
+        knowledge.index(project, name)
+    assert knowledge.search(project, "报销")["allIndexedText"]
+    assert not knowledge.search(project, "45").get("allIndexedText")
+    assert not knowledge.search(project, "报销", limit=1).get("allIndexedText")
+    files.write_text_file(project, "old.txt", "报销额度 32 元")
+    assert not knowledge.search(project, "报销").get("allIndexedText")
+    files.write_text_file(project, "old.txt", "报销额度 " * 300)
+    knowledge.index(project, "old.txt")
+    assert not knowledge.search(project, "报销").get("allIndexedText")

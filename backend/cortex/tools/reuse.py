@@ -88,14 +88,14 @@ def _successful(result: dict | list) -> bool:
     return result.get("ok", True) and not result.get("error") and bool(result.get("content"))
 
 
-def previous_pages(thread_id, previous, request):
+def previous_pages(thread_id, previous, request, *, dependent=False):
     """Revalidate small, complete, explicitly named sources for a dependent follow-up."""
     import re
     from .. import files
 
     uid = identity.workspace_id()
-    if not uid or not thread_id or not previous or not re.search(
-            r"整理成|根据(?:上述|上面|刚才)|按刚才|沿用|再打开|基于(?:上述|刚才)|summarize the above", request, re.I):
+    if not uid or not thread_id or not previous or (not dependent and not re.search(
+            r"整理成|根据(?:上述|上面|刚才)|按刚才|沿用|再打开|基于(?:上述|刚才)|summarize the above", request, re.I)):
         return {}
     if re.search(r"更新|重新|重读|最新|补录|现状|变更|换个话题|不要使用|忽略|refresh|re-?read", request, re.I):
         return {}
@@ -116,3 +116,39 @@ def previous_pages(thread_id, previous, request):
             if len(pages) == 4:
                 break
     return pages
+
+
+def previous_output(uid, outputs, request, *, delivery=False):
+    """Reuse just one last-turn artifact when the workspace still matches its bytes."""
+    import re
+    from .. import artifacts, files
+
+    if not uid or not outputs or re.search(
+            r"现状|最新|重读|重新|变更|补录|核实|验证|检查|核对|refresh|re-?read|verify", request, re.I):
+        return {}
+    named = [path for path in outputs if re.search(
+        r"(?<![A-Za-z0-9_./-])" + re.escape(path) + r"(?![A-Za-z0-9_./-])", request)]
+    if not named and delivery and len(outputs) == 1 and re.search(r"这份|刚才|上述|that file", request, re.I):
+        named = list(outputs)
+    if len(named) != 1:
+        return {}
+    path = named[0]
+    try:
+        target = files.resolve_in_workspace(uid, path)
+        if not target.is_file() or target.stat().st_size > 2048:
+            return {}
+        with target.open("rb") as handle:
+            raw = handle.read(2049)
+        if not raw or len(raw) > 2048 or b"\x00" in raw:
+            return {}
+        _, saved = artifacts.download(uid, outputs[path])
+        if saved != raw:
+            return {}
+        if delivery:
+            return {path: "已核对版本，可直接交付"}
+        body = raw.decode("utf8")
+        if len(body) <= 1000 and body.count("\n") < 50:
+            return {path: files._page(path, body, len(raw), 1, 50, False)["content"]}
+    except (OSError, ValueError, artifacts.ArchiveError):
+        pass
+    return {}
