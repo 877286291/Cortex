@@ -74,3 +74,42 @@ def test_tree_walk_skips_the_scratch_dir(tmp_path: Path):
     (root / "notes.md").write_text("x")
     names = [e["name"] for e in workspace_sandbox._walk_tree_sync(root, 4)]
     assert names == ["notes.md"]
+
+def test_workspace_prepared_before_docker(tmp_path, monkeypatch):
+    import asyncio
+    from unittest.mock import Mock
+
+    ws = workspace_sandbox
+    monkeypatch.setattr(ws, "host_dir", lambda key: tmp_path)
+    chown = Mock()
+    monkeypatch.setattr(ws.subprocess, "run", chown)
+    scratch = tmp_path / config.WS_TMP_DIRNAME
+    scratch.mkdir()
+    stale = scratch / "old"
+    stale.touch()
+    os.utime(stale, (1, 1))
+
+    async def inspect(*args):
+        assert (tmp_path / "uploads").is_dir()
+        assert scratch.is_dir() and not stale.exists()
+        chown.assert_called_once()
+        raise RuntimeError("stop before docker")
+
+    monkeypatch.setattr(ws, "_docker", inspect)
+    with pytest.raises(RuntimeError, match="stop before docker"):
+        asyncio.run(ws._ensure_run("test"))
+
+
+def test_prune_preserves_recent_descendants_and_skips_linked_root(tmp_path):
+    scratch = tmp_path / config.WS_TMP_DIRNAME
+    folder = scratch / "work"
+    folder.mkdir(parents=True)
+    (folder / "fresh").touch()
+    os.utime(folder, (1, 1))
+    workspace_sandbox.prune_tmp_dir(tmp_path)
+    assert (folder / "fresh").exists()
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / config.WS_TMP_DIRNAME).symlink_to(scratch)
+    assert workspace_sandbox.prune_tmp_dir(other, -1) == 0
+    assert (folder / "fresh").exists()

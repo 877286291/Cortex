@@ -1,0 +1,260 @@
+--- b/agents/coordinator.py
++++ a/agents/coordinator.py
+@@ -39,8 +39,6 @@
+ from .context_compression import compact_messages, last_user_text, record_turn
+ from .prompts import build_prompt
+ from .thinking import resolve_thinking
+-from .tool_context import routed_model
+-from .tool_results import model_messages
+ 
+ PROTO_VERSION = "1.0"
+ RECURSION_LIMIT = 60
+@@ -401,10 +399,9 @@
+         asyncio.to_thread(_skill_note, lc_msgs),
+         asyncio.to_thread(build_prompt),
+     )
+-    request_text = last_user_text(lc_msgs)
+     llm.set_run_thinking(*resolve_thinking(
+         run_input.get("enableThinking"), run_input.get("thinkingEffort") or None,
+-        request_text, context_chars=len(ref_note) + len(skill_note)))
++        last_user_text(lc_msgs), context_chars=len(ref_note) + len(skill_note)))
+     system = SystemMessage(content=base_prompt + ref_note + skill_note)
+     full = [system, *lc_msgs]
+     compacted = await compact_messages(full, thread_id)
+@@ -413,9 +410,8 @@
+     # gone mid-run, ...) returns the error to the model as its tool result so
+     # the agent can fix the call and continue, instead of the exception
+     # escaping the graph and killing the whole run mid-stream.
+-    model, registry = routed_model(llm.main_model(), coordinator_tools(), request_text + skill_note)
+-    tools = ToolNode(registry, handle_tool_errors=_tool_error_message)
+-    graph = create_react_agent(model, tools, prompt=model_messages)
++    tools = ToolNode(coordinator_tools(), handle_tool_errors=_tool_error_message)
++    graph = create_react_agent(llm.main_model(), tools)
+ 
+     deliveries = []
+     cache = ReadCache()
+--- b/agents/prompts.py
++++ a/agents/prompts.py
+@@ -10,7 +10,7 @@
+ INSTRUCTIONS = f"""你是 Cortex 的协调器，直接帮助用户完成任务。按用户要求的语言和格式回答，默认跟随用户语言，中文用简体。限字时预留余量，标题也计入字数。
+ 
+ # 何时调用工具
+-- 已有材料足够时直接回答。复用有效结果，仅为补充证据或执行操作调用工具。工具按需提供，缺少所需工具时先调用 load_tools。
++- 已有材料足够时直接回答。复用有效结果，仅为补充证据或执行操作调用工具。
+ - 独立查询并行，有依赖、同资源修改或同浏览器操作串行。核对工具结果，目标达成即回答。
+ - 仅需今天的日期或星期时用下方服务器时间。日期运算、时区转换或精确时间用 date，单位换算用 unit，算术用 calculator。
+ - 时效性事实用 webSearch。已有网址或摘要缺少关键信息时用 fetchWeb。多角度交叉核实用 domain_search。离线摘要不能证明最新情况。
+@@ -20,7 +20,7 @@
+ - 仅关键决策缺失时用 askUserQuestion，每轮至多一次。无回复时仅采用安全合理的默认值并说明。
+ 
+ # 工作区与交付
+-- 仅在隔离工作区 {config.WS_WORKDIR} 内以普通用户操作。文件用相对路径，已知路径直接 read，找文件用 glob，搜内容用 grep。追问旧附件按历史路径查原文，定位具体编号优先用 grep，禁止猜测。新建或完整覆盖用 write，局部修改先确认原文再 edit。
++- 仅在隔离工作区 {config.WS_WORKDIR} 内以普通用户操作。文件用相对路径，已知路径直接 read，找文件用 glob，搜内容用 grep。追问旧附件时按历史路径查原文，禁止猜测。新建或完整覆盖用 write，局部修改先确认原文再 edit。
+ - 脚本和命令用 exec，审批由平台处理。拒绝后不得重试或绕过。保护原文件，禁止越权。中间脚本、日志、下载和截图放在隐藏的 {config.WS_TMP_DIRNAME}/（exec 中为 $CORTEX_TMP）。
+ - 制作网页后在后台启动服务，用 browser 依次打开、截图并检查，修复后复验。用 present_files 集中展示可打开的交付物或链接，需保留的成果放到可见目录。图示明显更清楚时用 show_widget。
+ - 用户用 /名称 激活技能，本轮按「激活的技能」执行。查询可用技能用 list_skills。个人技能存于独立技能库，创建用 save_skill，修改先 get_skill 再完整保存。告知调用命令，发布、下架和安装由用户在技能市场操作。
+--- b/agents/tool_context.py
++++ /dev/null
+@@ -1,122 +0,0 @@
+-"""Select and describe tools for the model. The executor keeps the original tools."""
+-from __future__ import annotations
+-
+-import re
+-from functools import lru_cache
+-
+-from langchain_core.messages import HumanMessage, ToolMessage
+-from langchain_core.tools import tool
+-from langchain_core.utils.function_calling import convert_to_openai_tool
+-
+-
+-@tool
+-def load_tools() -> str:
+-    """Load all other available tool schemas when a capability is missing. No action is executed."""
+-    return "All available tools are now listed. Continue with the required tool."
+-
+-
+-# Keep related operations together so a read, recovery and delivery need no routing turn.
+-_FILES = "read glob grep"
+-_EDIT = _FILES + " write edit present_files"
+-_GROUPS = (
+-    (_FILES, r"@|[\w-]+\.[a-z0-9]{1,10}\b|路径|文件|附件|目录|工作区|查找|读取|那份|表格|"
+-             r"\b(files?|workspace|folder|directory|read|find|search|attachments?)\b"),
+-    (_EDIT, r"新建|生成|保存|导出|创建|交付|写入|写到|写成|写进|修改|改为|改成|替换|编辑|更新|合并|"
+-            r"\b(create|save|export|write|change|update|edit|replace|merge|deliver)\b"),
+-    ("calculator", r"计算|算出|合计|总[数额和]|汇总|剩|多少|统计|均值|比例|百分|[0-9]\s*[-+×÷*/^%]|"
+-                   r"\b(calculate|sum|average|total|how many|how much)\b"),
+-    ("unit calculator", r"单位|换算|转换成|英里|公里|摄氏|华氏|\b(units?|convert|miles?)\b"),
+-    ("date", r"日期|时间|时区|星期|周几|[今昨明后前]天|[上本下]周|\d+\s*[天日周年月]|\b(date|time|timezone|days?|weeks?|months?|years?)\b"),
+-    ("webSearch fetchWeb domain_search researchTask", r"https?://|最新|新闻|联网|网上|搜索|调研|研究|资料|来源|"
+-                                                    r"\b(web|online|latest|news|research|sources?|search)\b"),
+-    ("conversation_search", r"历史|上次|之前|聊过|对话|刚才|\b(history|previous|conversation|earlier)\b"),
+-    ("userMemory", r"记忆|记住|忘掉|忘记|偏好|\b(remember|forget|memory|preferences?)\b"),
+-    ("todo", r"清单|待办|进度|多阶段|\b(todo|checklist|tasks?)\b"),
+-    ("list_skills get_skill save_skill", r"技能|斜杠命令|\b(skills?|slash commands?)\b"),
+-    ("planTask todo", r"路线图|规划|实施计划|\b(roadmap|plan)\b"),
+-    ("subtasks researchTask todo", r"并行|子任务|委派|分工|\b(parallel|delegat\w*|subtasks?)\b"),
+-    ("show_widget present_files", r"可视化|图表|绘图|画图|展示|卡片|\b(chart|visuali[sz]e|widget|diagram)\b"),
+-    ("browser exec show_widget " + _EDIT, r"浏览器|网页|网站|截屏|截图|页面|\b(browser|website|screenshot|html)\b"),
+-    ("exec todo " + _EDIT, r"命令|终端|运行|执行|测试|脚本|代码|安装|重构|修复|开发|部署|删除|批量|"
+-                          r"\b(run|shell|test|script|code|install|debug|fix|build|deploy|git|python|delete)\b"),
+-    ("askUserQuestion", r"询问|先问|问我|让我选|确认后|\b(ask|confirm|clarify)\b"),
+-)
+-_RULES = [(names.split(), re.compile(pattern, re.I)) for names, pattern in _GROUPS]
+-
+-
+-def selected_names(text: str, tools) -> set[str]:
+-    """Only advertise tools from this workspace or worker's registry."""
+-    available = {t.name for t in tools}
+-    if not text.strip() or re.fullmatch(r"(继续|接着做|再试一次|continue|retry)[。.!！ ]*", text.strip(), re.I):
+-        return available
+-    text = text.replace("不要执行", "").replace("不需要执行", "")
+-    names = {"project_search"}
+-    for group, pattern in _RULES:
+-        if pattern.search(text):
+-            names.update(group)
+-    names.update(n for n in available if re.search(rf"(?<![a-z_]){n}(?![a-z_])", text, re.I))
+-    if not names.intersection(available):
+-        names.update(("read", "calculator", "webSearch"))
+-    return names & available
+-
+-
+-# These tools have long argument docstrings. Keep the constraints missing from their JSON types.
+-_SHORT = {
+-    "read": "Read a relative path. Lines start at offset (1-based), up to limit lines.",
+-    "write": "Create or overwrite a relative path with complete content. Creates parent directories.",
+-    "edit": "Replace exact, unique old_string after reading the file. replace_all changes every match.",
+-    "glob": "Find relative paths by glob, e.g. src/**/*.py.",
+-    "grep": "Search by regex. Optional relative dir and include glob. Up to 200 matches.",
+-    "unit": "Convert length, mass, area, volume, data, speed, time, energy or temperature. Use unit abbreviations.",
+-    "calculator": "Arithmetic with + - * / % ^ (power), decimals and parentheses.",
+-    "conversation_search": "Recall past messages in this workspace by keywords, optionally restricted to thread IDs. Max 50.",
+-}
+-
+-
+-def _compact(schema):
+-    # Traverse schema nodes, never filter user-visible property names such as 'title'.
+-    result = {k: v for k, v in schema.items() if k != "title" and v is not None}
+-    if "properties" in result:
+-        result["properties"] = {k: _compact(v) for k, v in result["properties"].items()}
+-    if "items" in result:
+-        result["items"] = _compact(result["items"])
+-    if "anyOf" in result:
+-        choices = [_compact(v) for v in result.pop("anyOf")]
+-        if schema.get("default", ...) is None and len(choices) == 2 and {"type": "null"} in choices:
+-            # Optional arguments can be omitted. Runtime still accepts explicit nulls.
+-            result.update(next(v for v in choices if v != {"type": "null"}))
+-        else:
+-            result["anyOf"] = choices
+-    return result
+-
+-
+-def compact_schema(t):
+-    function = convert_to_openai_tool(t)["function"]
+-    description = _SHORT.get(t.name, " ".join(function["description"].split()))
+-    return {"type": "function", "function": {**function, "description": description,
+-                                             "parameters": _compact(function["parameters"])}}
+-
+-
+-def routed_model(model, tools: list, text: str):
+-    """Return a LangGraph model selector and its matching, permission-scoped executor list."""
+-    names = selected_names(text, tools)
+-    initial = [t for t in tools if t.name in names]
+-    registry = list(tools)
+-    if len(initial) < len(tools):
+-        initial.append(load_tools)
+-        registry.append(load_tools)
+-
+-    @lru_cache(maxsize=2)
+-    def bind(expanded):
+-        visible = tools if expanded else initial
+-        return model.bind_tools([compact_schema(t) for t in visible]) if visible else model
+-
+-    def select(state, runtime):
+-        for message in reversed(state["messages"]):
+-            if isinstance(message, HumanMessage):
+-                break
+-            if isinstance(message, ToolMessage) and message.name == load_tools.name:
+-                return bind(True)
+-        return bind(False)
+-
+-    return select, registry
+--- b/agents/tool_results.py
++++ /dev/null
+@@ -1,48 +0,0 @@
+-"""Compact the model's copy only. SSE, delivery cards and graph state retain full results."""
+-from __future__ import annotations
+-
+-import json
+-
+-from langchain_core.messages import ToolMessage
+-
+-
+-def _json(value):
+-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+-
+-
+-def _render(name, data):
+-    if isinstance(data, dict) and not data.get("error") and data.get("ok") is not False:
+-        if name == "read" and isinstance(data.get("content"), str):
+-            # Keep every numbered line verbatim, including long lines and final pages.
+-            content = data.pop("content")
+-            return _json({k: v for k, v in data.items() if v is not None and v is not False}) + "\n" + content
+-        if name == "show_widget" and data.get("kind") == "widget":
+-            # HTML was already sent in the tool arguments.
+-            data.pop("html", None)
+-        elif name == "todo" and "todos" in data:
+-            data.pop("message", None)
+-        elif name == "grep" and isinstance(data.get("matches"), list):
+-            matches = data["matches"]
+-            if matches and all(isinstance(m, dict) and set(m) == {"file", "line", "text"} for m in matches):
+-                data["columns"] = ["file", "line", "text"]
+-                data["matches"] = [[m["file"], m["line"], m["text"]] for m in matches]
+-        elif name == "exec" and data.get("exitCode") == 0 and not data.get("rejected"):
+-            data.pop("command", None)
+-    return _json(data)
+-
+-
+-def model_messages(state):
+-    messages = []
+-    for msg in state["messages"]:
+-        if (isinstance(msg, ToolMessage) and msg.status != "error"
+-                and isinstance(msg.content, str) and msg.content.startswith(("{", "["))):
+-            try:
+-                data = json.loads(msg.content)
+-            except (ValueError, RecursionError):
+-                pass
+-            else:
+-                content = _render(msg.name, data)
+-                if len(content) < len(msg.content):
+-                    msg = msg.model_copy(update={"content": content})
+-        messages.append(msg)
+-    return messages
+--- b/tools/delegate.py
++++ a/tools/delegate.py
+@@ -7,14 +7,12 @@
+ import asyncio
+ from typing import Annotated
+ 
+-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
++from langchain_core.messages import AIMessage, HumanMessage
+ from langchain_core.tools import tool
+ from langgraph.prebuilt import create_react_agent
+ from pydantic import BaseModel, Field, StringConstraints
+ 
+ from .. import llm
+-from ..agents.tool_context import routed_model
+-from ..agents.tool_results import model_messages
+ from ..tools.web import webSearch, fetchWeb
+ from ..tools.datetime_tool import date
+ from ..tools.unit_calc import unit, calculator
+@@ -41,9 +39,7 @@
+ 
+ 
+ async def _run_agent(prompt: str, tools, instructions: str) -> str:
+-    model, registry = routed_model(llm.main_model(), tools, prompt)
+-    graph = create_react_agent(model, registry, prompt=lambda state: [
+-        SystemMessage(content=instructions), *model_messages(state)])
++    graph = create_react_agent(llm.main_model(), tools, prompt=instructions)
+     result = await graph.ainvoke({"messages": [HumanMessage(content=prompt)]})
+     # Earlier AI messages may only be progress notes preceding tool calls.
+     messages = result.get("messages") or []

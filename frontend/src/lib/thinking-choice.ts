@@ -5,14 +5,17 @@
  * (`enableThinking` + `thinkingEffort`). An unknown id (stale value after the
  * registry changes) falls back to the default.
  *
- * Default "medium" (the everyday-task tier) matches the product default.
+ * A saved manual choice takes precedence over automatic selection.
  */
 import {CHAT_THINKING_MODES, type ThinkingMode} from "../data/chat";
 
 const KEY = "cortex-thinking-choice";
-const DEFAULT_MODE: ThinkingMode = "medium";
+const DEFAULT_MODE: ThinkingMode = "auto";
+
+let selection: ThinkingMode | undefined;
 
 export function getThinkingMode(): ThinkingMode {
+  if (selection !== undefined) return selection;
   try {
     const v = globalThis.localStorage.getItem(KEY);
     if (v && CHAT_THINKING_MODES.some((m) => m.id === v)) return v as ThinkingMode;
@@ -23,6 +26,7 @@ export function getThinkingMode(): ThinkingMode {
 }
 
 export function setThinkingMode(mode: ThinkingMode): void {
+  selection = mode;
   try {
     globalThis.localStorage.setItem(KEY, mode);
   } catch {

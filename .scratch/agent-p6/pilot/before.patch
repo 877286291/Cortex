@@ -1,0 +1,263 @@
+--- b/agents/calculation.py
++++ a/agents/calculation.py
+@@ -207,7 +207,7 @@
+ 
+     def observe(self, data):
+         expression = data.get("expression", "")
+-        operation = r"(?<=[\w)])\s*[-+*/%^]|(?:ceil|floor|min|max|round)\s*\("
++        operation = r"(?<=[\w)])\s*[-+*/%^]|(?:ceil|floor|min|max)\s*\("
+         if "results" in data:
+             computed = {}
+             for statement in expression.strip().rstrip(";").split(";"):
+--- b/agents/context_compression.py
++++ a/agents/context_compression.py
+@@ -5,7 +5,7 @@
+ import hashlib
+ import json
+ import re
+-from collections import Counter, OrderedDict
++from collections import Counter
+ 
+ from langchain_core.messages import (AIMessage, BaseMessage, HumanMessage, SystemMessage,
+                                      ToolMessage)
+@@ -204,62 +204,13 @@
+     return [HumanMessage(content=note)]
+ 
+ 
+-_packed = OrderedDict()
+-
+-
+-def _reuse_prefix(messages, thread_id, keep):
+-    """Intern recurring literal spans in old plain dialogue. Keep roles and order."""
+-    start = int(isinstance(messages[0], SystemMessage))
+-    size = (len(messages) - start - max(keep, 12)) // 16 * 16
+-    if size < 32 or not thread_id:
+-        return messages
+-    old = messages[start:start + size]
+-    if any(type(m) not in (HumanMessage, AIMessage) or getattr(m, "tool_calls", None)
+-           or not isinstance(m.content, str) or "⟦" in m.content for m in old):
+-        return messages
+-    rows = [(m.type, m.content) for m in old]
+-    length = sum(len(t) for _, t in rows)
+-    if not 3000 <= length <= 64000:
+-        return messages
+-    key = (identity.workspace_id(), thread_id, _dialogue_digest(rows))
+-    packed = _packed.get(key)
+-    if packed is None:
+-        # Split at numeric fields and sentence boundaries; never discard a value.
+-        chunks = [re.split(r"([0-9]+|[，。！？；\n])", text) for _, text in rows]
+-        counts = Counter((role, part) for (role, _), parts in zip(rows, chunks)
+-                         for part in parts if len(part) >= 9)
+-        codes = {k: f"⟦{i}⟧" for i, (k, n) in enumerate(counts.most_common(48)) if n >= 4}
+-        packed = []
+-        introduced = set()
+-        for (role, _), parts in zip(rows, chunks):
+-            definitions = []
+-            for i, part in enumerate(parts):
+-                code = codes.get((role, part))
+-                if code:
+-                    if code not in introduced:
+-                        definitions.append(code + "=" + json.dumps(part, ensure_ascii=False))
+-                        introduced.add(code)
+-                    parts[i] = code
+-            preamble = ("以下历史中重复原文的代号：" + "，".join(definitions) + "\n") if definitions else ""
+-            packed.append(preamble + "".join(parts))
+-        if sum(map(len, packed)) > length * 0.86:
+-            return messages
+-        _packed[key] = packed
+-        if len(_packed) > 32:
+-            _packed.popitem(last=False)
+-    else:
+-        _packed.move_to_end(key)
+-    return [*messages[:start], *(m.model_copy(update={"content": t}) for m,t in zip(old, packed)),
+-            *messages[start+size:]]
+-
+-
+ async def compact_messages(messages: list, thread_id: str | None = None) -> list:
+     keep = config.KEEP_MESSAGES
+     if not isinstance(messages, list) or len(messages) <= keep + 2:
+         return messages
+     threshold = await compaction_threshold()
+     if estimate_messages(messages) <= threshold:
+-        return _reuse_prefix(messages, thread_id, keep)
++        return messages
+     # Project instructions, memory, skill content and file references are rebuilt
+     # every turn. They must never be folded into a reusable dialogue summary.
+     system = messages[0] if isinstance(messages[0], SystemMessage) else None
+@@ -290,13 +241,6 @@
+     try:
+         if cached and cached["count"] == len(plain):
+             summary = cached["summary"]
+-        elif cached and keep >= 8 and len(plain) - count <= 6 and estimate_messages(
+-                dialogue[count:old_count]) < min(800, threshold // 6) and len(plain) == old_count:
+-            # Carry a short delta verbatim instead of paying for a new summary every turn.
+-            summary = cached["summary"]
+-            recent = dialogue[count:]
+-            plain = plain[:count]
+-            digest = cached["digest"]
+         elif cached:
+             summary = await run_summarizer(
+                 [{"role": "user", "content":
+--- b/agents/coordinator.py
++++ a/agents/coordinator.py
+@@ -412,7 +412,7 @@
+     system = SystemMessage(content=base_prompt + ref_note + skill_note)
+     full = [system, *lc_msgs]
+     compacted = await compact_messages(full, thread_id)
+-    check = TurnCheck(request_text, recent, compressed=len(compacted) < len(full))
++    check = TurnCheck(request_text, recent, compressed=compacted is not full)
+     expected_number = exact_answer(request_text)
+     rounded = RoundedFields.parse(request_text)
+     answer_format = AnswerFormat(request_text)
+@@ -441,7 +441,7 @@
+     graph = create_react_agent(model, tools, prompt=model_messages)
+ 
+     deliveries = []
+-    cache = ReadCache(thread_id)
++    cache = ReadCache()
+     cancel_flag = register_cancel(thread_id)  # shared with request_stop()
+ 
+     # Wall-clock start of the whole run (model turns + tool calls + any
+@@ -520,7 +520,6 @@
+         md["reasoningEndedAt"] = int(time.time() * 1000)
+         # Whole-run timing (see run_started_ms): the client's "耗时" indicator.
+         md["reusedToolCalls"] = cache.hits
+-        md["crossTurnHits"] = cache.cross_turn_hits
+         md["toolLoopStopped"] = getattr(model, "loop_stopped", False)
+         if calculation:
+             md["calculationChecks"] = calculation.checked
+--- b/tools/reuse.py
++++ a/tools/reuse.py
+@@ -3,8 +3,6 @@
+ 
+ import asyncio
+ import time
+-from collections import OrderedDict
+-from copy import deepcopy
+ from contextlib import contextmanager
+ from contextvars import ContextVar
+ from typing import Awaitable, Callable
+@@ -12,13 +10,8 @@
+ from .. import identity
+ 
+ 
+-_pages = OrderedDict()
+-
+-
+ class ReadCache:
+-    def __init__(self, thread_id=None):
+-        self.thread_id = thread_id
+-        self.cross_turn_hits = 0
++    def __init__(self):
+         self.hits = 0
+         self.pending: dict[tuple, asyncio.Task] = {}
+         self.results: dict[tuple, tuple[float, dict | list]] = {}
+@@ -41,26 +34,12 @@
+     if cache is None:
+         return await fetch()
+     key = (identity.workspace_id(), *key)
+-    page = None
+-    if cache.thread_id and ttl and len(key) == 6 and key[1] == "read" and key[0]:
+-        page = (cache.thread_id, key)
+-        now = time.monotonic()
+-        while _pages and next(iter(_pages.values()))[0] <= now:
+-            _pages.popitem(last=False)
+     if key in cache.results:
+         expires, result = cache.results[key]
+         if time.monotonic() < expires:
+             cache.hits += 1
+             return result
+         del cache.results[key]
+-    if page in _pages:
+-        expires, saved = _pages[page]
+-        if time.monotonic() < expires:
+-            cache.hits += 1
+-            cache.cross_turn_hits += 1
+-            result = deepcopy(saved)
+-            cache.results[key] = expires, result
+-            return result
+     if key in cache.pending:
+         cache.hits += 1
+         return await asyncio.shield(cache.pending[key])
+@@ -72,11 +51,6 @@
+             if len(cache.results) >= 16:
+                 del cache.results[next(iter(cache.results))]
+             cache.results[key] = time.monotonic() + ttl, result
+-            if page and len(result["content"]) <= 32768:
+-                _pages.pop(page, None)
+-                _pages[page] = time.monotonic() + min(ttl, 60), deepcopy(result)
+-                if len(_pages) > 128:
+-                    _pages.popitem(last=False)
+         return result
+     finally:
+         del cache.pending[key]
+--- b/tools/unit_calc.py
++++ a/tools/unit_calc.py
+@@ -1,7 +1,7 @@
+ """Unit conversion + safe calculator tools."""
+ from __future__ import annotations
+ 
+-from decimal import Decimal, DecimalException, localcontext, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Underflow
++from decimal import Decimal, DecimalException, localcontext, ROUND_CEILING, ROUND_FLOOR, Underflow
+ import re
+ 
+ from langchain_core.tools import tool
+@@ -150,7 +150,7 @@
+ _IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,31}")
+ _ROUNDING = {"floor": ROUND_FLOOR, "ceil": ROUND_CEILING}
+ _EXTREMA = {"min": min, "max": max}
+-_FUNCTIONS = _ROUNDING.keys() | _EXTREMA.keys() | {"round"}
++_FUNCTIONS = _ROUNDING.keys() | _EXTREMA.keys()
+ 
+ 
+ def _tokenize(s: str, variables):
+@@ -268,16 +268,6 @@
+                 raise ValueError("Expected parenthesized argument")
+         if t == ("op", "("):
+             v = additive()
+-            if function == "round":
+-                places = Decimal(0)
+-                if peek() == ("op", ","):
+-                    nxt()
+-                    places = additive()
+-                if not -32 <= places <= 32 or places != int(places):
+-                    raise ValueError("round requires integer places between -32 and 32")
+-                with localcontext() as ctx:
+-                    ctx.prec = 600
+-                    v = v.quantize(Decimal(1).scaleb(-int(places)), rounding=ROUND_HALF_UP)
+             if function in _EXTREMA:
+                 if peek() != ("op", ","):
+                     raise ValueError("Expected two or more arguments")
+@@ -309,17 +299,7 @@
+     parts = expression.strip().rstrip(";").split(";")
+     values = {}
+     outputs = []
+-    assignments = 0
+     for item in parts:
+-        # Accept only static labels followed by references. Never evaluate strings.
+-        label = r'"[^"\\]{0,64}"'
+-        reference = r'[A-Za-z][A-Za-z0-9_]{0,31}'
+-        if '"' in item:
+-            fields = re.split(r'\s*\+\s*', item.strip())
+-            if len(fields) % 2 or not all(re.fullmatch(label, x) for x in fields[::2]) or not all(
+-                    re.fullmatch(reference, x) for x in fields[1::2]):
+-                raise ValueError("Only literal labels and assigned names can be returned")
+-            item = ",".join(fields[1::2])
+         name, separator, formula = item.partition("=")
+         if not separator:
+             # Models may explicitly list the variables to return after the assignments.
+@@ -332,12 +312,10 @@
+                     raise ValueError("Expected distinct previously assigned result names")
+                 outputs.append(key)
+             continue
+-        assignments += 1
+-        if outputs or assignments > 32:
++        if outputs or len(values) >= 32:
+             raise ValueError("Use at most 32 assignments followed by optional result names")
+         name = name.strip()
+-        update = name in values and re.search(r"\b" + re.escape(name) + r"\b", formula)
+-        if not _IDENTIFIER.fullmatch(name) or name in _FUNCTIONS or (name in values and not update):
++        if not _IDENTIFIER.fullmatch(name) or name in _FUNCTIONS or name in values:
+             raise ValueError("Expected a unique variable name for each assignment")
+         values[name] = _evaluate(formula, values)
+     return {key: format(values[key], "f") for key in outputs or values}

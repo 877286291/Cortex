@@ -13,6 +13,10 @@ export type PendingChat = {
 
 const pending = new Map<string, PendingChat>();
 
+export function clearPendingChats(): void {
+  pending.clear();
+}
+
 export function setPendingChat(threadId: string, chat: PendingChat): void {
   pending.set(threadId, chat);
 }

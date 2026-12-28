@@ -108,11 +108,15 @@ export function TreeContextMenu({
                 <Copy className="text-muted size-4" />
                 <Label>复制路径</Label>
               </ContextMenu.Item>
-              <ContextMenu.Separator />
-              <ContextMenu.Item textValue="删除" variant="danger" onAction={onDelete}>
-                <TrashBin className="text-danger size-4" />
-                <Label>删除</Label>
-              </ContextMenu.Item>
+              {menuNode && (
+                <>
+                  <ContextMenu.Separator />
+                  <ContextMenu.Item textValue="删除" variant="danger" onAction={onDelete}>
+                    <TrashBin className="text-danger size-4" />
+                    <Label>删除</Label>
+                  </ContextMenu.Item>
+                </>
+              )}
             </>
           ) : null}
           {onBlank ? (

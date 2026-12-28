@@ -1,0 +1,519 @@
+--- b/agents/calculation.py
++++ a/agents/calculation.py
+@@ -179,7 +179,6 @@
+     def __init__(self, places):
+         self.places = places
+         self.values = set()
+-        self.named = {}
+         self.retries = 0
+ 
+     @classmethod
+@@ -195,30 +194,18 @@
+         return cls(places)
+ 
+     def note(self):
+-        return (f"\n用一次 calculator，expression 按 JSON 键写成多条赋值，用分号连接，后式直接引用前式变量。"
+-                f"不要拆分调用或舍入中间值。最终各字段用 rounded 中的结果（{self.places} 位）。")
+-
+-    def _round(self, raw):
++        return (f"\n数值核验：每个待舍入的 JSON 数值都要用 calculator 算到最后一步。"
++                f"优先并行提交各字段的完整算式，保留中间精度，最终取 rounded 字段（{self.places} 位小数）。")
++
++    def observe(self, data):
++        if not isinstance(data.get("expression"), str) or not re.search(r"\d\s*\)?\s*[-+*/%^]", data["expression"]):
++            return
+         with localcontext() as ctx:
+             ctx.prec = 620
+-            rounded = Decimal(raw).quantize(Decimal(1).scaleb(-self.places), rounding=ROUND_HALF_UP)
++            number = Decimal(data["result"])
++            rounded = number.quantize(Decimal(1).scaleb(-self.places), rounding=ROUND_HALF_UP)
+         self.values.add(rounded)
+-        return format(rounded, "f")
+-
+-    def observe(self, data):
+-        expression = data.get("expression", "")
+-        operation = r"(?<=[\w)])\s*[-+*/%^]|(?:ceil|floor|min|max)\s*\("
+-        if "results" in data:
+-            computed = {}
+-            for statement in expression.strip().rstrip(";").split(";"):
+-                key, _, formula = statement.partition("=")
+-                key = key.strip()
+-                if key in data["results"] and re.search(operation, formula):
+-                    computed[key] = self._round(data["results"][key])
+-                    self.named[key] = Decimal(computed[key])
+-            data["rounded"] = computed
+-        elif re.search(operation, expression):
+-            data["rounded"] = self._round(data["result"])
++        data["rounded"] = format(rounded, "f")
+ 
+     def bind(self, tools):
+         async def calculate(expression):
+@@ -237,6 +224,5 @@
+             return False
+         if not isinstance(data, dict):
+             return False
+-        numbers = {k: v for k, v in data.items() if isinstance(v, Decimal)}
+-        return bool(numbers) and all(v == self.named[k] if k in self.named else v in self.values
+-                                     for k, v in numbers.items())
++        numbers = [value for value in data.values() if isinstance(value, Decimal)]
++        return bool(numbers) and all(value in self.values for value in numbers)
+--- b/agents/coordinator.py
++++ a/agents/coordinator.py
+@@ -38,10 +38,9 @@
+ from .auto_memory import fire_auto_remember
+ from .calculation import GroupSum, RoundedFields, exact_answer
+ from .context_compression import compact_messages, last_user_text, record_turn
+-from .output_format import AnswerFormat
+ from .prompts import build_prompt
+ from .thinking import resolve_thinking
+-from .tool_context import research_note, routed_model
++from .tool_context import routed_model
+ from .tool_results import model_messages
+ from .turn_check import TurnCheck, recent_tools
+ 
+@@ -415,13 +414,7 @@
+     check = TurnCheck(request_text, recent, compressed=compacted is not full)
+     expected_number = exact_answer(request_text)
+     rounded = RoundedFields.parse(request_text)
+-    answer_format = AnswerFormat(request_text)
+-    calculation = GroupSum.parse(request_text, last_user_text(lc_msgs[:-1]))
+-    note = check.note() + answer_format.note() + research_note(request_text)
+-    if calculation:
+-        note += "\n同批读取全部源表。最后一份结果的 groupSum 已汇总全部源表，直接据此写入，无需分组调用计算器。"
+-    if not rounded and re.search(r"返回\s*JSON", request_text, re.I) and re.search(r"计算|取整|分摊", request_text):
+-        note += "\n计算合并到一次 calculator，用分号串联变量赋值、ceil 向上取整、floor 向下取整，直接给出所需 JSON。"
++    note = check.note()
+     if rounded:
+         check.carry.add("calculator")
+         note += rounded.note()
+@@ -433,6 +426,7 @@
+     # the agent can fix the call and continue, instead of the exception
+     # escaping the graph and killing the whole run mid-stream.
+     model, registry = routed_model(llm.main_model(), coordinator_tools(), request_text, skill_note, carry=check.carry)
++    calculation = GroupSum.parse(request_text, last_user_text(lc_msgs[:-1]))
+     if calculation:
+         registry = calculation.bind(registry)
+     if rounded:
+@@ -526,9 +520,6 @@
+             md["calculationMismatches"] = calculation.blocked
+         if rounded:
+             md["roundingRetry"] = rounded.retries
+-        if answer_format:
+-            md["formatNormalized"] = answer_format.changed
+-            md["formatRetry"] = state.get("format_retry", False)
+         md["operationRetry"] = state.get("operation_retry", False)
+         md["runStartedAt"] = run_started_ms
+         md["runEndedAt"] = md["reasoningEndedAt"]
+@@ -561,7 +552,7 @@
+                 yield ev
+             if not cancel_flag[0] and state.get("needs_evidence"):
+                 state["operation_retry"] = True
+-                nudge = HumanMessage(content=state.get("retry_note") or (
++                nudge = HumanMessage(content=state.get("rounding_note") or (
+                     "本轮没有足够的操作结果。请回到用户的原始请求，在授权范围内补齐缺失的步骤。"
+                     "不要重复已执行的操作。若无法完成，请明确说明原因。" + check.note()))
+                 async for ev in _pass(run_msgs + [nudge]):
+@@ -626,7 +617,7 @@
+                             or not check.safe_plan(prefix)):
+                         continue
+                     content = prefix
+-                if not isinstance(content, str) or not content or expected_number is not None or rounded or answer_format:
++                if not isinstance(content, str) or not content or expected_number is not None or rounded:
+                     continue
+                 if state["text_id"] is None:
+                     state["text_id"] = _fid()
+@@ -645,30 +636,12 @@
+                 state["plan"] = ""
+                 if expected_number is not None and text and not getattr(out, "tool_calls", None):
+                     text = expected_number.verify(text)
+-                can_retry = (not check.attempted and not check.rejected and not state.get("operation_retry")
+-                             and not state.get("empty_retry"))
+-                if answer_format and getattr(out, "tool_calls", None):
+-                    text = ""
+-                if answer_format and text:
+-                    normalized = answer_format.normalize(text)
+-                    if normalized is None:
+-                        if can_retry:
+-                            run_msgs.append(out)
+-                            model.final_only = True
+-                            state["format_retry"] = True
+-                            state["needs_evidence"] = True
+-                            state["retry_note"] = ("仅依据现有结果按要求重新排版，不要再调用工具。" +
+-                                                   answer_format.note())
+-                            continue
+-                        text = ('{"error":"无法生成符合要求的 JSON"}' if answer_format.json_only
+-                                else "无法核实符合格式的读取结果。")
+-                    else:
+-                        text = normalized
+                 if rounded and text and not getattr(out, "tool_calls", None) and not rounded.supports(text):
+-                    if can_retry:
++                    if (not check.attempted and not check.rejected and not state.get("operation_retry")
++                            and not state.get("empty_retry")):
+                         rounded.retries += 1
+                         state["needs_evidence"] = True
+-                        state["retry_note"] = ("有金额缺少最终计算结果。补算遗漏的完整算式后再回答。"
++                        state["rounding_note"] = ("有金额缺少最终计算结果。补算遗漏的完整算式后再回答。"
+                                                   + rounded.note())
+                         continue
+                     text = '{"error":"无法核实所有舍入结果"}'
+@@ -677,12 +650,11 @@
+                         if not check.safe_plan(text):
+                             text = ""
+                     elif check.unsupported(text):
+-                        if can_retry:
++                        if (not check.attempted and not check.rejected and not state.get("operation_retry")
++                                and not state.get("empty_retry")):
+                             state["needs_evidence"] = True
+                             continue
+                         text = "未能核实所有请求的操作，不能确认已完成。缺少的结果：" + "；".join(check.pending.values()) + "。"
+-                        if answer_format.json_only:
+-                            text = json.dumps({"error": text}, ensure_ascii=False)
+                 # Non-streaming providers and evidence-gated turns only supply
+                 # their final public text here. Send it once, before closing.
+                 if text and state["text_id"] is None:
+@@ -761,10 +733,7 @@
+                     run_msgs.append(result)  # preserve matched pairs for empty-answer recovery
+                     # Only the model receives multimodal blocks such as browser screenshots.
+                     content = _content_of(result.content)
+-                    data = _parse_args(content)
+-                    check.observe(result.name, data, result.status == "error")
+-                    if result.name == "read" and result.status == "success" and "content" in data:
+-                        answer_format.reads += 1
++                    check.observe(result.name, _parse_args(content), result.status == "error")
+                     yield frame({"type": "TOOL_CALL_RESULT", "messageId": _fid(),
+                                  "toolCallId": result.tool_call_id, "content": content, "role": "tool"})
+                     if result.status == "error":
+--- b/agents/output_format.py
++++ /dev/null
+@@ -1,61 +0,0 @@
+-"""Narrow final-answer contracts. Keep the user's data and numeric precision intact."""
+-from __future__ import annotations
+-
+-import json
+-import re
+-
+-
+-def _unique(pairs):
+-    values = dict(pairs)
+-    if len(values) != len(pairs):
+-        raise ValueError("duplicate key")
+-    return values
+-
+-
+-def _invalid_constant(value):
+-    raise ValueError(value)
+-
+-
+-class AnswerFormat:
+-    def __init__(self, request):
+-        self.json_only = bool(re.search(
+-            r"(?:只|仅)(?:需|能)?(?:返回|回复|输出|给出)\s*(?:一个|纯)?\s*JSON(?![a-z])|"
+-            r"\b(?:return|output) (?:only json|json only)\b", request, re.I))
+-        self.read_count = bool(re.search(
+-            r"格式(?:为|是|[:：])\s*[`“]?\s*[\w-]{1,16}\s*[|｜]\s*(?:读取|调用|实际)?次数(?:[。\s`”]|$)", request)
+-            and re.search(r"读取|重读", request))
+-        self.changed = False
+-        self.reads = 0
+-
+-    def __bool__(self):
+-        return self.json_only or self.read_count
+-
+-    def note(self):
+-        if self.json_only:
+-            return "\n最终仅输出合法 JSON，勿加代码围栏或说明。"
+-        if self.read_count:
+-            return "\n末行只写实际值|实际读取次数，不加标题、前缀或 Markdown。"
+-        return ""
+-
+-    def normalize(self, text):
+-        if self.json_only:
+-            body = text.strip()
+-            fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", body, re.I | re.S)
+-            if fenced:
+-                body = fenced[1]
+-            try:
+-                json.loads(body, object_pairs_hook=_unique, parse_float=str, parse_constant=_invalid_constant)
+-            except (ValueError, RecursionError):
+-                return None
+-        elif self.read_count:
+-            prefix, _, last = text.strip().rpartition("\n")
+-            last = last.strip().strip("*` ").strip()
+-            match = re.fullmatch(r"(?:(?:结果|答案|返回值)\s*[:：]\s*)?[`*]*"
+-                                 r"([\w./-]+)\s*[|｜]\s*([0-9]+)[`*。]*", last)
+-            if not match or not self.reads:
+-                return None
+-            body = (prefix + "\n" if prefix else "") + f"{match[1]}|{self.reads}"
+-        else:
+-            return text
+-        self.changed |= body != text.strip()
+-        return body
+--- b/agents/tool_context.py
++++ a/agents/tool_context.py
+@@ -55,56 +55,16 @@
+ _RULES = [(names.split(), re.compile(pattern, re.I)) for names, pattern in _GROUPS]
+ 
+ 
+-_URL = re.compile(r"https?://[^\s<>，。；、！？]+", re.I)
+-_RESEARCH = re.compile(r"原文|核实|核查|调研|项目资料|知识库|书签|多源|查证|\bresearch\b", re.I)
+-_OPEN_SEARCH = re.compile(r"搜索|全网|另找|其他来源|最新消息|\b(?:search|browse)\b", re.I)
+-_NO_MUTATION = re.compile(r"(?:不可|不要|禁止|不得|不准|无需|不能)(?:使用|用)?(?:修改|改动|并行(?:或用脚本)?|脚本|写入|执行)")
+-_WRITE = re.compile(r"写入|保存|导出|修改|创建|新建|更新|替换|交付|下载|生成|编辑|备份|另存|\b(?:save|write|edit)\b", re.I)
+-
+-
+-def research_note(text):
+-    if not _RESEARCH.search(text):
+-        return ""
+-    note = ("\n对指定来源，独立的 read 和 fetchWeb 同批并行。项目检索命中充分时直接引用，"
+-            "只补缺失信息。紧凑列出要求的字段、依据和结论，不重复摘要或过程。")
+-    if re.search(r"作者|Created|创建日期|发布年月|\bauthor\b", text, re.I):
+-        note += "只查文首元数据时 fetchWeb 先取 maxChars=2400，不足再扩大。"
+-    return note
+-
+-
+-def _route_text(text):
+-    # URL paths, negative instructions and date templates are not operations.
+-    text = _URL.sub(" ", text)
+-    text = re.sub(r"YYYY-MM(?:-DD)?", "", text, flags=re.I)
+-    text = re.sub(r"创建(?=日期|时间|年月)|(?:只用|仅用)(?:这些|上述|以下)页面", "", text)
+-    return _NO_MUTATION.sub("", text)
+-
+-
+ def selected_names(text: str, tools, skill_note: str = "") -> set[str]:
+     """Only advertise tools from this workspace or worker's registry."""
+     available = {t.name for t in tools}
+     if not text.strip() or re.fullmatch(r"(继续|接着做|再试一次|continue|retry)[。.!！ ]*", text.strip(), re.I):
+         return available
+-    raw = text
+-    text = _route_text(text.replace("不需要执行", ""))
++    text = text.replace("不要执行", "").replace("不需要执行", "")
+     names = {"project_search"}
+-    urls = bool(_URL.search(raw))
+-    if urls:
+-        names.add("fetchWeb")
+     for group, pattern in _RULES:
+         if pattern.search(text):
+             names.update(group)
+-    if _RESEARCH.search(text) and not _OPEN_SEARCH.search(text):
+-        project = "project_search" in available and re.search(r"项目|知识库|制度", text)
+-        local = "本地" in text and re.search(r"[.][A-Za-z0-9]{1,8}", text)
+-        if urls or local or project:
+-            if "清单" in text and not re.search(r"待办|进度|任务|标记", text):
+-                names.discard("todo")
+-            names.difference_update({"researchTask", "domain_search", "webSearch"})
+-            if not urls and not re.search(r"网页|联网|网址|书签|打开.{0,12}原文", text):
+-                names.discard("fetchWeb")
+-            if "日期" in text and not re.search(r"相差|天数|推算|换算|几天", text):
+-                names.discard("date")
+     # Skill prose often describes alternative workflows. Include named tools without
+     # treating every example, incidental file type or command as a user request.
+     explicit = text + "\n" + skill_note
+@@ -122,7 +82,7 @@
+     "glob": "Find relative paths by glob, e.g. src/**/*.py.",
+     "grep": "Search by regex. Optional relative dir and include glob. Up to 200 matches.",
+     "unit": "Convert length, mass, area, volume, data, speed, time, energy or temperature. Use unit abbreviations.",
+-    "calculator": "Decimal + - * / % ^, (), ceil, floor. Combine steps in ONE expression: x=2*3;y=ceil(x/4).",
++    "calculator": "Arithmetic with + - * / % ^ (power), decimals and parentheses.",
+     "conversation_search": "Recall past messages by a short distinctive phrase. If empty, try fewer words. Max 50.",
+ }
+ 
+@@ -155,8 +115,6 @@
+     """Return a LangGraph model selector and its matching, permission-scoped executor list."""
+     names = selected_names(text, tools, skill_note)
+     available = {t.name for t in tools}
+-    if _RESEARCH.search(text) and not _WRITE.search(_route_text(text)):
+-        carry = set(carry) - {"write", "edit", "present_files"}
+     names.update(available.intersection(carry))
+     registry = list(tools)
+     if names != available:
+@@ -170,8 +128,6 @@
+         return model.bind_tools(schemas) if schemas else model
+ 
+     def select(state, runtime):
+-        if select.final_only:
+-            return model
+         if repeating(state["messages"], text):
+             select.loop_stopped = True
+             return finish_without_tools(model)
+@@ -187,6 +143,5 @@
+                 visible.update(available.intersection(_CATALOG[group]))
+         return bind(frozenset(visible))
+ 
+-    select.final_only = False
+     select.loop_stopped = False
+     return select, registry
+--- b/agents/tool_results.py
++++ a/agents/tool_results.py
+@@ -16,8 +16,6 @@
+             # Keep every numbered line verbatim, including long lines and final pages.
+             content = data.pop("content")
+             return _json({k: v for k, v in data.items() if v is not None and v is not False}) + "\n" + content
+-        if name == "calculator" and ("result" in data or "results" in data):
+-            data.pop("expression", None)
+         if name == "show_widget" and data.get("kind") == "widget":
+             # HTML was already sent in the tool arguments.
+             data.pop("html", None)
+--- b/agents/turn_check.py
++++ a/agents/turn_check.py
+@@ -63,7 +63,7 @@
+         todo = _TODO.search(text) or ("todo" in recent and _STATUS.search(text))
+         if todo and (_STATUS.search(text) or _CHANGE.search(text)):
+             self.pending["todo"] = "用 todo 实际改变清单状态，不要执行清单里的任务"
+-        elif _CHANGE.search(re.sub(r"(?:不得|不准|勿|不)(?:修改|改动|编辑|写入|更新|保存)", "", text)) and (_FILE.search(text) or (
++        elif _CHANGE.search(text) and (_FILE.search(text) or (
+                 recent & {"read", "edit", "write"} and "fetchWeb" not in self.pending)):
+             self.pending["write"] = "按要求使用 write 或 edit 修改目标文件"
+         if _FRESH.search(text) and ("write" in self.pending or _FILE.search(text)):
+--- b/tools/unit_calc.py
++++ a/tools/unit_calc.py
+@@ -1,7 +1,7 @@
+ """Unit conversion + safe calculator tools."""
+ from __future__ import annotations
+ 
+-from decimal import Decimal, DecimalException, localcontext, ROUND_CEILING, ROUND_FLOOR, Underflow
++from decimal import Decimal, DecimalException, localcontext, Underflow
+ import re
+ 
+ from langchain_core.tools import tool
+@@ -147,32 +147,14 @@
+         "(temperature also supports 摄氏/华氏/开尔文). Check unit names, e.g. km/mi, kg/lb, gb/mb.")
+ 
+ 
+-_IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,31}")
+-_ROUNDING = {"floor": ROUND_FLOOR, "ceil": ROUND_CEILING}
+-_EXTREMA = {"min": min, "max": max}
+-_FUNCTIONS = _ROUNDING.keys() | _EXTREMA.keys()
+-
+-
+-def _tokenize(s: str, variables):
++def _tokenize(s: str):
+     if len(s) > 4096:
+         raise ValueError("Expression too long")
+     toks = []
+     i = 0
++    s = re.sub(r"\s+", "", s)
+     while i < len(s):
+         c = s[i]
+-        if c.isspace():
+-            i += 1
+-            continue
+-        if match := _IDENTIFIER.match(s, i):
+-            key = match[0]
+-            if key in _FUNCTIONS:
+-                toks.append(("func", key))
+-            elif key in variables:
+-                toks.append(("num", variables[key]))
+-            else:
+-                raise ValueError(f"Unknown variable {key}")
+-            i = match.end()
+-            continue
+         if c.isdigit() or c == ".":
+             j = i
+             while j < len(s) and (s[j].isdigit() or s[j] == "."):
+@@ -183,7 +165,7 @@
+             toks.append(("num", Decimal(raw)))
+             i = j
+             continue
+-        if c in "+-*/%^(),":
++        if c in "+-*/%^()":
+             toks.append(("op", c))
+             i += 1
+             continue
+@@ -191,8 +173,8 @@
+     return toks
+ 
+ 
+-def _calc(s: str, variables=None):
+-    toks = _tokenize(s, variables or {})
++def _calc(s: str):
++    toks = _tokenize(s)
+     pos = 0
+ 
+     def peek():
+@@ -260,24 +242,12 @@
+             raise ValueError("Unexpected end of expression")
+         if t[0] == "num":
+             return t[1]
+-        function = None
+-        if t[0] == "func":
+-            function = t[1]
+-            t = nxt()
+-            if t != ("op", "("):
+-                raise ValueError("Expected parenthesized argument")
+-        if t == ("op", "("):
++        if t[0] == "op" and t[1] == "(":
+             v = additive()
+-            if function in _EXTREMA:
+-                if peek() != ("op", ","):
+-                    raise ValueError("Expected two or more arguments")
+-                while peek() == ("op", ","):
+-                    nxt()
+-                    v = _EXTREMA[function](v, additive())
+             close = nxt()
+             if not close or close[0] != "op" or close[1] != ")":
+                 raise ValueError("Missing closing parenthesis")
+-            return v.to_integral_value(rounding=_ROUNDING[function]) if function in _ROUNDING else v
++            return v
+         raise ValueError(f'Unexpected token "{t[1]}"')
+ 
+     result = additive()
+@@ -286,46 +256,10 @@
+     return result
+ 
+ 
+-def _evaluate(expression, variables):
+-    result = _calc(expression, variables)
+-    if not result.is_finite() or abs(result.as_tuple().exponent) > 600 or result.adjusted() > 500:
+-        raise ValueError("Result outside supported range")
+-    return result
+-
+-
+-def _batch(expression):
+-    if len(expression) > 4096:
+-        raise ValueError("Expression too long")
+-    parts = expression.strip().rstrip(";").split(";")
+-    values = {}
+-    outputs = []
+-    for item in parts:
+-        name, separator, formula = item.partition("=")
+-        if not separator:
+-            # Models may explicitly list the variables to return after the assignments.
+-            fields = item.strip()
+-            if fields and fields[0] in "{[" and fields[-1] == {"{": "}", "[": "]"}[fields[0]]:
+-                fields = fields[1:-1]
+-            for field in fields.split(","):
+-                key = field.strip()
+-                if key not in values or key in outputs:
+-                    raise ValueError("Expected distinct previously assigned result names")
+-                outputs.append(key)
+-            continue
+-        if outputs or len(values) >= 32:
+-            raise ValueError("Use at most 32 assignments followed by optional result names")
+-        name = name.strip()
+-        if not _IDENTIFIER.fullmatch(name) or name in _FUNCTIONS or name in values:
+-            raise ValueError("Expected a unique variable name for each assignment")
+-        values[name] = _evaluate(formula, values)
+-    return {key: format(values[key], "f") for key in outputs or values}
+-
+-
+ @tool
+ async def calculator(expression: str) -> dict:
+     """Evaluate an arithmetic expression. Supports + - * / % ^ (power), parentheses,
+-    unary minus, decimals, ceil and floor. A single expression returns a result string.
+-    For dependent expressions use "a=3*2;b=ceil(a/4)" to get named results.
++    unary minus, and decimals. Returns the numeric result as a string.
+ 
+     Args:
+         expression: The arithmetic expression, e.g. "(3 + 5) * 2 ^ 3 / 4".
+@@ -335,9 +269,9 @@
+             ctx.prec = 64
+             ctx.Emax, ctx.Emin = 500, -500
+             ctx.traps[Underflow] = True
+-            if "=" in expression:
+-                return {"expression": expression, "results": _batch(expression)}
+-            result = _evaluate(expression, {})
++            result = _calc(expression)
++            if not result.is_finite() or abs(result.as_tuple().exponent) > 600:
++                raise ValueError("Result outside supported range")
+             return {"expression": expression, "result": format(result, "f")}
+     except (DecimalException, RecursionError) as exc:
+         raise ValueError("Invalid expression or arithmetic outside supported range") from exc

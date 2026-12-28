@@ -42,8 +42,6 @@ export function SkillEditDialog({skill, existing, onClosed, onSaved}: SkillEditD
 
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
-    setLoadError(null);
     skillsApi
       .get(skill.name)
       .then((c) => {
@@ -110,8 +108,8 @@ export function SkillEditDialog({skill, existing, onClosed, onSaved}: SkillEditD
     >
       <Modal.Container>
         <Modal.Dialog className="sm:max-w-[520px]">
-          <Modal.Header>
-            <span className="bg-foreground/10 text-foreground flex size-9 shrink-0 items-center justify-center rounded-full">
+          <Modal.Header className="mb-4 flex-row items-center">
+            <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-[var(--cortex-tint)] text-[var(--cortex-ink)]">
               <Pencil className="size-4" />
             </span>
             <Modal.Heading>编辑技能</Modal.Heading>
@@ -119,6 +117,7 @@ export function SkillEditDialog({skill, existing, onClosed, onSaved}: SkillEditD
             <Modal.CloseTrigger isDisabled={busy} />
           </Modal.Header>
           <form
+            className="flex min-h-0 flex-col"
             onSubmit={(e) => {
               e.preventDefault();
               void doSave();
@@ -230,12 +229,11 @@ export function SkillEditDialog({skill, existing, onClosed, onSaved}: SkillEditD
                 </>
               )}
             </Modal.Body>
-            <Modal.Footer>
+            <Modal.Footer className="shrink-0">
               <Button isDisabled={busy} variant="tertiary" onPress={onClosed}>
                 取消
               </Button>
-              {/* Monochrome (see globals.css) — the dialog avoids the accent blue. */}
-              <Button data-monochrome="true" isDisabled={loading || !canSave} isPending={busy} type="submit">
+              <Button isDisabled={loading || !canSave} isPending={busy} type="submit">
                 保存
               </Button>
             </Modal.Footer>

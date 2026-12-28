@@ -10,15 +10,26 @@ Run with:  uvicorn app:app --host 0.0.0.0 --port 4111   (see run.sh)
 """
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from cortex import config
-from cortex.agui_bridge import router as agui_router
+from cortex import config, background_runs
+from cortex.agui_bridge import router as agui_router, _run_stream
+from cortex.project_routes import router as project_router
+from cortex.artifact_routes import router as artifact_router
 from cortex.auth.routes import router as auth_router
 from cortex.workspace.routes import router as workspace_router
 
-app = FastAPI(title="Cortex", version="1.0.0", docs_url=None, redoc_url=None, openapi_url=None)
+
+@asynccontextmanager
+async def lifespan(app):
+    async with background_runs.scheduler(_run_stream):
+        yield
+
+
+app = FastAPI(lifespan=lifespan, title="Cortex", version="1.0.0", docs_url=None, redoc_url=None, openapi_url=None)
 
 # The Vite dev server proxies /copilotkit /auth /workspace same-origin, so CORS is mostly a
 # safety net; keep it open like the old Mastra server (origin: *).
@@ -32,6 +43,8 @@ app.add_middleware(
 )
 
 app.include_router(agui_router)
+app.include_router(artifact_router)
+app.include_router(project_router)
 app.include_router(auth_router)
 app.include_router(workspace_router)
 

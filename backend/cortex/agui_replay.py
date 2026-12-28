@@ -15,6 +15,10 @@ from .thread_history import ThreadHistory
 HISTORY = ThreadHistory()
 
 
+def history_key(thread_id: str) -> str:
+    return f"{identity.user_id()}\0{thread_id}"
+
+
 def _text_message_frames(message_id: str, role: str, text: str) -> list[dict]:
     return [
         {"type": "TEXT_MESSAGE_START", "messageId": message_id, "role": role},
@@ -102,6 +106,16 @@ def _assistant_turn_frames(message_id: str, turn: dict, thread_id: str = "") -> 
                 {"type": "REASONING_CONTENT", "messageId": rmid, "delta": reasoning},
                 end_ev,
             ])
+    for i, item in enumerate(turn.get("deliveries") or []):
+        if not isinstance(item, dict) or item.get("name") not in {"write", "edit", "present_files"}:
+            continue
+        call = f"{message_id}-delivery-{i}"
+        frames.extend([
+            {"type": "TOOL_CALL_START", "toolCallId": call, "toolCallName": item["name"]},
+            {"type": "TOOL_CALL_END", "toolCallId": call},
+            {"type": "TOOL_CALL_RESULT", "toolCallId": call, "messageId": call,
+             "content": item.get("content", ""), "role": "tool"},
+        ])
     if (turn.get("text") or "").strip():
         frames.extend(_text_message_frames(message_id, "assistant", turn["text"]))
     fin: dict = {"type": "RUN_FINISHED", "threadId": thread_id, "runId": run_id}
@@ -121,23 +135,74 @@ def _assistant_turn_frames(message_id: str, turn: dict, thread_id: str = "") -> 
     return frames
 
 
-def _user_turn_frames(run_input: dict) -> list[dict]:
-    """Frames for the user turn that starts this run.
-
-    The agent stream only carries *assistant* frames, so the user's own message
-    must be recorded explicitly — otherwise ``agent/connect`` replay renders the
-    thread without the user bubbles. The frontend appends the new user message
-    last in ``messages``, so the last user-role entry is the new turn.
-    """
-    for msg in reversed(run_input.get("messages") or []):
-        if msg.get("role") != "user":
-            continue
+def user_turn(run_input: dict) -> tuple[str | None, str, int]:
+    """Identify the last question, retaining its position for clients without IDs."""
+    users = [msg for msg in run_input.get("messages") or [] if msg.get("role") in ("user", "human")]
+    for i in range(len(users) - 1, -1, -1):
+        msg = users[i]
         text = msg.get("content") or ""
-        if not text.strip():
-            return []
-        mid = msg.get("id") or "user-turn"
-        return _text_message_frames(mid, "user", text)
-    return []
+        if isinstance(text, list):
+            parts = (part.get("text") if isinstance(part, dict) else part for part in text)
+            text = "".join(part for part in parts if isinstance(part, str))
+        if isinstance(text, str) and text.strip():
+            mid = msg.get("id")
+            return mid if isinstance(mid, str) and mid else None, text.strip(), i + 1
+    return None, "", 0
+
+
+def _question_frames(mid: str | None, text: str, fallback: str) -> list[dict]:
+    if not text:
+        return []
+    frames = _text_message_frames(mid or fallback, "user", text)
+    if not mid:
+        # A synthetic display ID cannot identify a legacy question in JSONL.
+        frames[0]["metadata"] = {"generatedMessageId": True}
+    return frames
+
+
+def _user_turn_frames(run_input: dict) -> list[dict]:
+    mid, text, number = user_turn(run_input)
+    return _question_frames(mid, text, "user-" + (run_input.get("runId") or str(number)))
+
+
+def _run_prefix(events: list[dict], run_input: dict) -> list[dict]:
+    """Build the same question history for a live attachment and a completed run."""
+    mid, text, number = user_turn(run_input)
+    if not text:
+        return events
+    regenerate = run_input.get("regenerate")
+    for i in range(len(events) - 1, -1, -1):
+        start = events[i]
+        if start.get("type") != "TEXT_MESSAGE_START" or start.get("role") != "user":
+            continue
+        previous_id = None if (start.get("metadata") or {}).get("generatedMessageId") else start.get("messageId")
+        if not regenerate:
+            if mid and previous_id == mid:
+                raise ValueError("该消息已提交")
+            continue
+        # User turns have three frames (start, content, end). A cancelled first
+        # attempt may have left no frames at all for the question being retried.
+        earlier = (ev for ev in events[:i] if ev.get("type") == "TEXT_MESSAGE_START" and ev.get("role") == "user")
+        if i + 2 < len(events) and stores.same_question(
+                events[i + 1].get("delta"), previous_id, text, mid, number, earlier):
+            if mid and not previous_id:
+                return events[:i] + _text_message_frames(mid, "user", text)
+            return events[:i + 3]
+        break
+    return events + _user_turn_frames(run_input)
+
+
+async def _stored_frames(thread_id: str) -> list[dict]:
+    uid = identity.workspace_id()
+    if not uid or not thread_id:
+        return []
+    frames = []
+    for i, turn in enumerate(await asyncio.to_thread(stores.thread_turns, uid, thread_id), 1):
+        if turn["role"] == "user":
+            frames.extend(_question_frames(turn.get("messageId"), turn["text"], f"hist-{i}"))
+        else:
+            frames.extend(_assistant_turn_frames(f"hist-{i}", turn, thread_id))
+    return frames
 
 
 async def _seed_history_from_store(thread_id: str) -> None:
@@ -147,20 +212,11 @@ async def _seed_history_from_store(thread_id: str) -> None:
     new run would create a bucket holding only that run's frames and the
     pre-restart turns would silently drop out of ``agent/connect`` replay.
     """
-    if HISTORY.get(thread_id):
+    if HISTORY.get(history_key(thread_id)):
         return
-    uid = identity.user_id()
-    if not uid or not thread_id:
-        return
-    frames: list[dict] = []
-    for i, turn in enumerate(await asyncio.to_thread(stores.thread_turns, uid, thread_id), 1):
-        if turn["role"] == "user":
-            if (turn.get("text") or "").strip():
-                frames.extend(_text_message_frames(f"hist-{i}", "user", turn["text"]))
-        else:
-            frames.extend(_assistant_turn_frames(f"hist-{i}", turn, thread_id))
+    frames = await _stored_frames(thread_id)
     if frames:
-        HISTORY.append(thread_id, frames)
+        HISTORY.append(history_key(thread_id), frames)
 
 
 # Consecutive content deltas of one message are streamed token-by-token (a big

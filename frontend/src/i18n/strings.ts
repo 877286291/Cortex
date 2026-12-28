@@ -75,9 +75,9 @@ export const chatStrings = {
   },
   threads: {
     clearAll: "清空",
-    clearAllBody: (count: number) => `将删除全部 ${count} 个历史会话，此操作无法撤销。`,
+    clearAllBody: (count: number) => `将删除 ${count} 个个人会话，项目会话会保留。此操作无法撤销。`,
     clearAllConfirm: "清空",
-    clearAllTitle: "清空全部会话？",
+    clearAllTitle: "清空个人会话？",
     cancel: "取消",
     delete: "删除",
     deleteBody: (title: string) => `将删除会话「${title}」，此操作无法撤销。`,

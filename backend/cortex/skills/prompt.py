@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Optional
 
 from . import model, store
-from .. import files
+from .. import files, identity
 
 
 def parse_skill_command(text: str) -> Optional[tuple[str, str]]:
@@ -77,7 +77,7 @@ def sync_skill_to_workspace(uid: str, skill: model.Skill) -> Optional[tuple[str,
         helpers = sorted(rel for rel in src_files if rel != "SKILL.md")
         if not helpers:
             return None
-        dst = files.workspace_root(uid) / model.WS_SKILLS_DIRNAME / skill.name
+        dst = files.workspace_root(identity.workspace_id() if identity.project() else uid) / model.WS_SKILLS_DIRNAME / skill.name
         dst.mkdir(parents=True, exist_ok=True)
         # prune stale files (skill edited / re-uploaded since the last sync)
         for f in sorted(dst.rglob("*")):
@@ -120,13 +120,13 @@ def skill_prompt_section(uid: str, user_text: str) -> str:
     name, args = parsed
     skill = store.resolve_skill(uid, name)
     if skill is None:
-        avail = format_skill_list(store.list_skills(uid)) or "（无）"
+        avail = format_skill_list(store.available_skills(uid)) or "（无）"
         return (
             "\n\n# 技能命令（未识别）\n"
             f"用户输入了 `/{name}`，但这不是已安装的技能；不要把它当作普通指令执行。\n"
             f"当前可用技能：{avail}\n"
             "请简短告知用户该技能不存在，列出最接近的可用技能供选择，"
-            "或询问用户是否希望把某套流程创建为新技能（见 skills 工具说明）。"
+            "或询问用户是否希望把某套流程创建为新技能。"
         )
     args_line = f"用户参数：{args}" if args else "用户参数：无（技能说明本身即任务）"
     note = (

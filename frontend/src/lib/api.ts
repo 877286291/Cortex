@@ -1,5 +1,7 @@
 "use client";
 
+import {currentProject} from "./projects";
+
 /**
  * Cortex backend client.
  *
@@ -18,6 +20,7 @@ export interface CortexUser {
 
 /** AG-UI events emitted by the backend over SSE (camelCase JSON). */
 export type AguiEvent =
+  | {type: "RUN_ATTACHED"; runId: string; replacing: boolean}
   | {
       type: "RUN_STARTED";
       threadId: string;
@@ -115,7 +118,7 @@ export interface RunInput {
    *  template's enable_thinking). */
   enableThinking?: boolean;
   /** Composer thinking picker: reasoning strength (backend registry:
-   *  low/medium/xhigh). Sent only when enableThinking is true. */
+   *  auto/low/medium/xhigh). Sent only when enableThinking is true. */
   thinkingEffort?: string;
   /**
    * Re-run of an existing turn (Regenerate button): the backend replaces the
@@ -185,6 +188,7 @@ export async function streamEnvelope(
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let awaitingEnd = method === "agent/run";
 
   let lastDataAt = Date.now();
   let idleAborted = false;
@@ -219,17 +223,21 @@ export async function streamEnvelope(
           const payload = t.slice(5).trim();
           if (!payload) continue;
           try {
-            onEvent(JSON.parse(payload) as AguiEvent);
+            const ev = JSON.parse(payload) as AguiEvent;
+            if (ev.type === "RUN_ATTACHED") awaitingEnd = true;
+            if (ev.type === "RUN_FINISHED" || ev.type === "RUN_ERROR") awaitingEnd = false;
+            onEvent(ev);
           } catch {
             // ignore partial / keepalive frames
           }
         }
       }
     }
+    if (awaitingEnd) throw new TypeError("任务连接中断");
   } catch (err) {
     // Watchdog abort → a readable "connection died" error (NOT an
     // AbortError, so the caller doesn't treat it as the user pressing stop).
-    if (idleAborted) throw new Error("后端连接已中断，请重新发送");
+    if (idleAborted) throw new TypeError("任务连接超时");
     throw err;
   } finally {
     window.clearInterval(idleTimer);
@@ -287,15 +295,16 @@ export const agui = {
   },
 
   /** Ask the backend to stop the active run for a thread. */
-  async stop(threadId: string): Promise<void> {
+  async stop(threadId: string, runId?: string): Promise<boolean> {
     try {
-      await fetch("/copilotkit", {
+      const res = await fetch("/copilotkit", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({method: "agent/stop", body: {threadId}}),
+        body: JSON.stringify({method: "agent/stop", body: {threadId, runId}}),
       });
+      return res.ok;
     } catch {
-      // best effort — the local AbortSignal already cuts the stream
+      return false;
     }
   },
 };
@@ -436,19 +445,23 @@ async function authJson<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const authApi = {
-  me(): Promise<{user: CortexUser | null}> {
-    // 401 -> {user:null} is a valid "not logged in" answer, not an error.
-    // Bounded by a timeout: a stale pooled socket (server restarts) can hang
-    // the fetch forever, which would pin the app on the "checking login"
-    // overlay with no way out — failing fast lets AuthGate redirect to /login.
+  async me(signal?: AbortSignal): Promise<{user: CortexUser | null}> {
+    // Only a confirmed 401 should send a signed-in browser back to /login.
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 10_000);
-    return fetch("/auth/me", {signal: controller.signal})
-      .then(async (res) => {
-        const data = (await res.json().catch(() => null)) as {user: CortexUser | null} | null;
-        return {user: data?.user ?? null};
-      })
-      .finally(() => clearTimeout(timer));
+    const abort = () => controller.abort();
+    const timer = setTimeout(abort, 10_000);
+    signal?.addEventListener("abort", abort, {once: true});
+    try {
+      const response = await fetch("/auth/me", {signal: controller.signal});
+      if (response.status === 401) return {user: null};
+      if (!response.ok) throw new Error("无法确认登录状态");
+      const data = await response.json();
+      if (!data?.user?.id) throw new Error("无效的登录状态");
+      return {user: data.user};
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+    }
   },
   login(username: string, password: string): Promise<CortexUser> {
     return authJson<AuthResponse>("/auth/login", {
@@ -532,7 +545,7 @@ export interface WorkspaceExecChunk {
 export const workspaceApi = {
   /** Personalized new-chat starter prompts (backend picks from history + workspace). */
   async suggestions(): Promise<Suggestion[]> {
-    const res = await fetch("/workspace/me/suggestions");
+    const res = await fetch(`/workspace/${currentProject() ?? "me"}/suggestions`);
     const data = (await res.json().catch(() => null)) as
       | {suggestions?: Suggestion[]; error?: string}
       | null;
@@ -540,9 +553,9 @@ export const workspaceApi = {
     return data?.suggestions ?? [];
   },
   /** List the user's workspace directory tree. */
-  async tree(depth?: number): Promise<WorkspaceTreeNode[]> {
+  async tree(depth?: number, scope = currentProject() ?? "me"): Promise<WorkspaceTreeNode[]> {
     const qs = depth ? `?depth=${depth}` : "";
-    const res = await fetch(`/workspace/me/tree${qs}`);
+    const res = await fetch(`/workspace/${scope}/tree${qs}`);
     const data = (await res.json().catch(() => null)) as
       | {tree?: WorkspaceTreeNode[]; error?: string}
       | null;
@@ -551,7 +564,7 @@ export const workspaceApi = {
   },
   /** Preview a workspace file by relative path (text only, ≤200KB). */
   async file(path: string): Promise<WorkspaceFilePreview> {
-    const res = await fetch(`/workspace/me/file?path=${encodeURIComponent(path)}`);
+    const res = await fetch(`/workspace/${currentProject() ?? "me"}/file?path=${encodeURIComponent(path)}`);
     const data = (await res.json().catch(() => null)) as
       | ({path?: string; size?: number; content?: string; notice?: string} & {error?: string})
       | null;
@@ -570,28 +583,31 @@ export const workspaceApi = {
     };
   },
   /** Same-origin download link for a workspace file. */
-  downloadUrl(path: string): string {
-    return `/workspace/me/file?path=${encodeURIComponent(path)}&download=1`;
+  downloadUrl(path: string, scope = currentProject() ?? "me"): string {
+    return `/workspace/${scope}/file?path=${encodeURIComponent(path)}&download=1`;
   },
   /** Same-origin inline URL: browser renders the file in place (images / PDF). */
   previewUrl(path: string, opts?: {raw?: boolean}): string {
     // raw=1 → the original file bytes (client-side sheet parsing);
     // default → Office files come back as a converted PDF.
     const raw = opts?.raw ? "&raw=1" : "";
-    return `/workspace/me/file?path=${encodeURIComponent(path)}&inline=1${raw}`;
+    return `/workspace/${currentProject() ?? "me"}/file?path=${encodeURIComponent(path)}&inline=1${raw}`;
   },
+  // Mutations always require the scope of the originating view. A batch may
+  // outlive that view, so never re-read the URL between requests.
   /** Run a shell command inside the user's isolated workspace.
-
+   *
    * The backend streams output as SSE (`event: chunk`) as it arrives and
    * closes with `event: result` (same shape as before) or `event: error`.
    * `onChunk` receives live output so the terminal can echo it in real time.
    */
   async exec(
     command: string,
+    scope: string,
     onChunk?: (chunk: WorkspaceExecChunk) => void,
     timeoutMs?: number,
   ): Promise<WorkspaceExecResult> {
-    const res = await fetch("/workspace/me/exec", {
+    const res = await fetch(`/workspace/${scope}/exec`, {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({command, timeoutMs}),
@@ -648,10 +664,10 @@ export const workspaceApi = {
     return result;
   },
   /** Upload a file into the user's workspace; returns its relative path. */
-  async uploadFile(file: File): Promise<{path: string}> {
+  async uploadFile(file: File, scope: string): Promise<{path: string}> {
     const form = new FormData();
     form.append("file", file, file.name);
-    const res = await fetch("/workspace/me/files", {method: "POST", body: form});
+    const res = await fetch(`/workspace/${scope}/files`, {method: "POST", body: form});
     let data: {ok?: boolean; path?: string; error?: string} | null = null;
     try {
       data = await res.json();
@@ -670,14 +686,15 @@ export const workspaceApi = {
    */
   async uploadFiles(
     files: {file: File; relPath: string}[],
-    destDir = "",
+    destDir: string,
+    scope: string,
   ): Promise<{count: number; bytes: number; paths: string[]}> {
     const form = new FormData();
     for (const {file, relPath} of files) {
       form.append("files", file, relPath);
     }
     const qs = destDir ? `?path=${encodeURIComponent(destDir)}` : "";
-    const res = await fetch(`/workspace/me/files/upload${qs}`, {method: "POST", body: form});
+    const res = await fetch(`/workspace/${scope}/files/upload${qs}`, {method: "POST", body: form});
     const data = (await res.json().catch(() => null)) as
       | {ok?: boolean; count?: number; bytes?: number; paths?: string[]; error?: string}
       | null;
@@ -687,8 +704,8 @@ export const workspaceApi = {
     return {count: data.count ?? 0, bytes: data.bytes ?? 0, paths: data.paths ?? []};
   },
   /** Create an empty file in the user's workspace: { path: "rel/path.txt" }. */
-  async createFile(path: string): Promise<{path: string}> {
-    const res = await fetch("/workspace/me/files/create", {
+  async createFile(path: string, scope: string): Promise<{path: string}> {
+    const res = await fetch(`/workspace/${scope}/files/create`, {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({path}),
@@ -700,8 +717,8 @@ export const workspaceApi = {
     return {path: data.path ?? path};
   },
   /** Create a directory in the user's workspace: { path: "rel/newdir" }. */
-  async createDir(path: string): Promise<{path: string}> {
-    const res = await fetch("/workspace/me/files/dir", {
+  async createDir(path: string, scope: string): Promise<{path: string}> {
+    const res = await fetch(`/workspace/${scope}/files/dir`, {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({path}),
@@ -713,8 +730,8 @@ export const workspaceApi = {
     return {path: data.path ?? path};
   },
   /** Delete a file or directory (recursively) from the user's workspace. */
-  async deleteFile(path: string): Promise<{path: string}> {
-    const res = await fetch(`/workspace/me/files?path=${encodeURIComponent(path)}`, {
+  async deleteFile(path: string, scope: string): Promise<{path: string}> {
+    const res = await fetch(`/workspace/${scope}/files?path=${encodeURIComponent(path)}`, {
       method: "DELETE",
     });
     const data = (await res.json().catch(() => null)) as
@@ -724,8 +741,8 @@ export const workspaceApi = {
     return {path: data.path ?? path};
   },
   /** Move a file or directory inside the user's workspace: { from, to }. */
-  async moveFile(from: string, to: string): Promise<{from: string; to: string}> {
-    const res = await fetch("/workspace/me/files/move", {
+  async moveFile(from: string, to: string, scope: string): Promise<{from: string; to: string}> {
+    const res = await fetch(`/workspace/${scope}/files/move`, {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({from, to}),

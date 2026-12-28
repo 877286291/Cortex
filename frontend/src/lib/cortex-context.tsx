@@ -3,24 +3,30 @@
 import type {CortexUser} from "./api";
 import type {ChatThread} from "../data/chat";
 import type {ReactNode} from "react";
+import {threadProject} from "./projects";
 import {authApi, workspaceApi} from "./api";
 import {
   DEFAULT_MODEL_ID,
   loadThreadMetas,
   metaToChatThread,
+  recoverThreadMetas,
   renameThreadMeta,
   removeThreadMeta,
   saveThreadMetas,
   setThreadPinned as setThreadPinnedMeta,
+  sortThreadMetas,
   upsertThreadMeta,
   type ThreadMeta,
 } from "./threads";
-import {createContext, useCallback, useContext, useEffect, useMemo, useState} from "react";
+import {clearPendingChats} from "./pending-chat";
+import {createContext, useCallback, useContext, useEffect, useMemo, useRef, useState} from "react";
 
 interface CortexContextValue {
   // auth
   user: CortexUser | null;
   authReady: boolean;
+  authUnavailable: boolean;
+  retryAuth: () => void;
   login: (username: string, password: string) => Promise<void>;
   register: (username: string, password: string, name: string) => Promise<void>;
   logout: () => Promise<void>;
@@ -40,44 +46,81 @@ interface CortexContextValue {
 
 const CortexContext = createContext<CortexContextValue | null>(null);
 
+function sessionFor(user: CortexUser | null) {
+  return {user, metas: user ? loadThreadMetas(user.id) : [], modified: false};
+}
+
+const signedOut = sessionFor(null);
+
 export function CortexProvider({children}: {children: ReactNode}) {
-  const [user, setUser] = useState<CortexUser | null>(null);
-  const [authReady, setAuthReady] = useState(false);
-  const [metas, setMetas] = useState<ThreadMeta[]>([]);
+  // Switch account and metadata together. No render can pair a new user
+  // with the preceding user's sidebar, even before effects run.
+  const [session, setSession] = useState<ReturnType<typeof sessionFor>>();
+  const {user, metas, modified} = session ?? signedOut;
+  const authReady = session !== undefined;
+  const [probeFailed, setProbeFailed] = useState(false);
+  const [probeAttempt, setProbeAttempt] = useState(0);
+  const retryAuth = useCallback(() => {
+    setProbeFailed(false);
+    setProbeAttempt((n) => n + 1);
+  }, []);
+  const recovery = useRef<AbortController | null>(null);
+  const changeUser = useCallback((next: CortexUser | null) => {
+    recovery.current?.abort();
+    clearPendingChats();
+    setSession(sessionFor(next));
+  }, []);
 
   // Resolve the session once (the cortex_token cookie is same-origin via the proxy).
   useEffect(() => {
-    let cancelled = false;
-    authApi
-      .me()
-      .then(({user}) => {
-        if (!cancelled) setUser(user);
-      })
-      .catch(() => undefined)
-      .finally(() => {
-        if (!cancelled) setAuthReady(true);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+    const controller = new AbortController();
+    void authApi.me(controller.signal).then(({user}) => {
+      if (controller.signal.aborted) return;
+      // Login may already have completed while the initial probe was slow.
+      const initial = sessionFor(user);
+      setSession((current) => current ?? initial);
+    }).catch(() => {
+      if (!controller.signal.aborted) setProbeFailed(true);
+    });
+    return () => controller.abort();
+  }, [probeAttempt]);
 
-  // Read localStorage after mount to avoid an SSR/hydration mismatch.
+  const updateMetas = useCallback((update: (current: ThreadMeta[]) => ThreadMeta[]) => {
+    setSession((session) => {
+      // A stale stream or restore callback may still hold a previous session.
+      if (!user || user !== session?.user) return session;
+      const next = update(session.metas);
+      return next === session.metas ? session : {...session, metas: next, modified: true};
+    });
+  }, [user]);
+
   useEffect(() => {
-    if (!authReady) return;
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- external source (localStorage), post-hydration sync
-    setMetas(loadThreadMetas());
-  }, [authReady, user?.id]);
+    if (!user) return;
+    const controller = new AbortController();
+    recovery.current = controller;
+    void recoverThreadMetas(user.id, controller.signal).then((restored) => {
+      if (!restored || controller.signal.aborted) return;
+      updateMetas((current) => {
+        const existing = new Set(current.map((m) => m.id));
+        return sortThreadMetas([...current, ...restored.filter((m) => !existing.has(m.id))]).slice(0, 200);
+      });
+    });
+    return () => controller.abort();
+  }, [user, updateMetas]);
+
+  useEffect(() => {
+    if (user && modified) saveThreadMetas(user.id, metas);
+  }, [user, metas, modified]);
 
   const login = useCallback(async (username: string, password: string) => {
     const u = await authApi.login(username, password);
-    setUser(u);
-  }, []);
+    changeUser(u);
+  }, [changeUser]);
 
   const register = useCallback(async (username: string, password: string, name: string) => {
     const u = await authApi.register(username, password, name);
-    setUser(u);
-  }, []);
+    changeUser(u);
+  }, [changeUser]);
 
   const logout = useCallback(async () => {
     try {
@@ -85,11 +128,12 @@ export function CortexProvider({children}: {children: ReactNode}) {
     } catch {
       /* the session is local anyway */
     }
-    setUser(null);
-  }, []);
+    changeUser(null);
+  }, [changeUser]);
 
   const touchThread = useCallback((id: string, title: string, preview: string) => {
-    setMetas((current) => {
+    if (threadProject(id)) return; // Project conversations are listed by the server.
+    updateMetas((current) => {
       const existing = current.find((m) => m.id === id);
       const meta: ThreadMeta = {
         id,
@@ -101,49 +145,34 @@ export function CortexProvider({children}: {children: ReactNode}) {
         pinned: existing?.pinned,
         pinnedAt: existing?.pinnedAt,
       };
-      const next = upsertThreadMeta(current, meta);
-      saveThreadMetas(next);
-      return next;
+      return upsertThreadMeta(current, meta);
     });
-  }, []);
+  }, [updateMetas]);
 
   const renameThread = useCallback((id: string, title: string) => {
-    setMetas((current) => {
-      const next = renameThreadMeta(current, id, title);
-      if (next === current) return current;
-      saveThreadMetas(next);
-      return next;
-    });
-  }, []);
+    updateMetas((current) => renameThreadMeta(current, id, title));
+  }, [updateMetas]);
 
   const setThreadPinned = useCallback((id: string, pinned: boolean) => {
-    setMetas((current) => {
+    updateMetas((current) => {
       const existing = current.find((m) => m.id === id);
       if (!existing || Boolean(existing.pinned) === pinned) return current;
-      const next = setThreadPinnedMeta(current, id, pinned);
-      saveThreadMetas(next);
-      return next;
+      return setThreadPinnedMeta(current, id, pinned);
     });
-  }, []);
+  }, [updateMetas]);
 
   const deleteThread = useCallback((id: string) => {
-    setMetas((current) => {
-      const next = removeThreadMeta(current, id);
-      saveThreadMetas(next);
-      return next;
-    });
+    updateMetas((current) => removeThreadMeta(current, id));
     // Drop the backend's recorded turns too (best-effort — the sidebar is
     // local-first; a failed call only leaves orphaned history on the server).
     void workspaceApi.deleteThread(id).catch(() => undefined);
-  }, []);
+  }, [updateMetas]);
 
   const clearThreads = useCallback(() => {
-    setMetas(() => {
-      saveThreadMetas([]);
-      return [];
-    });
+    recovery.current?.abort();
+    updateMetas(() => []);
     void workspaceApi.clearThreads().catch(() => undefined);
-  }, []);
+  }, [updateMetas]);
 
   const threads = useMemo(
     () => metas.map((m) => metaToChatThread(m, user)),
@@ -154,6 +183,8 @@ export function CortexProvider({children}: {children: ReactNode}) {
     () => ({
       user,
       authReady,
+      authUnavailable: !authReady && probeFailed,
+      retryAuth,
       login,
       register,
       logout,
@@ -164,7 +195,7 @@ export function CortexProvider({children}: {children: ReactNode}) {
       deleteThread,
       clearThreads,
     }),
-    [user, authReady, login, register, logout, threads, touchThread, renameThread, setThreadPinned, deleteThread, clearThreads],
+    [user, authReady, probeFailed, retryAuth, login, register, logout, threads, touchThread, renameThread, setThreadPinned, deleteThread, clearThreads],
   );
 
   return <CortexContext.Provider value={value}>{children}</CortexContext.Provider>;

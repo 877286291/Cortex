@@ -1,12 +1,12 @@
 import type {ToolPartState} from "@heroui-pro/react/chat-tool";
 import type {ComponentType} from "react";
 
-import {Compass, CopyPicture, SquarePlus} from "@gravity-ui/icons";
+import {Archive, Compass, CopyPicture, Folders, ListCheck, PencilToSquare} from "@gravity-ui/icons";
 
-/** Default avatar used wherever no per-user photo exists (sidebar, assistant messages). */
-export const DEFAULT_AVATAR = "https://heroui-assets.nyc3.cdn.digitaloceanspaces.com/avatars/blue-light.jpg";
+/** Local assistant mark, also used when a thread has no photo. */
+export const DEFAULT_AVATAR = "/icon.svg";
 
-export type ChatNavItemId = "new" | "library" | "explore";
+export type ChatNavItemId = "new" | "projects" | "tasks" | "artifacts" | "library" | "explore";
 
 export type ChatNavItem = {
   id: ChatNavItemId;
@@ -17,11 +17,6 @@ export type ChatNavItem = {
    */
   href: string;
   shortcut?: string;
-};
-
-export type ChatModel = {
-  id: string;
-  label: string;
 };
 
 export type ChatMessageReasoningStep = {
@@ -89,6 +84,10 @@ export type ChatMessageFile = {
   name: string;
   /** Workspace-relative path; clicking opens it in the preview panel. */
   path: string;
+  version?: number;
+  artifactId?: number;
+  archiveError?: string;
+  temporaryDays?: number;
 };
 
 /**
@@ -172,32 +171,17 @@ export type LibraryItem = {
 };
 
 export const CHAT_NAV_ITEMS: readonly ChatNavItem[] = [
-  {href: "/new", icon: SquarePlus, id: "new", label: "新建对话"},
+  {href: "/new", icon: PencilToSquare, id: "new", label: "新建对话"},
+  {href: "/projects", icon: Folders, id: "projects", label: "项目空间"},
+  {href: "/tasks", icon: ListCheck, id: "tasks", label: "任务中心"},
+  {href: "/artifacts", icon: Archive, id: "artifacts", label: "成果库"},
   {href: "/library", icon: CopyPicture, id: "library", label: "资料库"},
   {href: "/explore", icon: Compass, id: "explore", label: "探索"},
 ] as const;
 
-// Models selectable in the composer — must mirror the backend registry
-// (cortex/config.py MODEL_CHOICES); the id is sent to the backend as the
-// run's `model`. First entry = the deployment default (backend env MODEL_NAME).
-export const CHAT_MODELS: readonly ChatModel[] = [
-  {id: "qwen3.8-27b", label: "qwen3.8-27b"},
-] as const;
-
-/**
- * Provider thinking-effort levels (must mirror the backend registry
- * cortex/config.py THINKING_EFFORT_CHOICES). These are the WIRE values sent
- * as the run's `thinkingEffort` when thinking is on. sglang accepts
- * low/medium/xhigh and rejects anything else with a 400.
- */
+/** Auto is resolved by the coordinator before sending a provider effort. */
 export type ThinkingEffort = "low" | "medium" | "xhigh";
-
-/**
- * The composer's thinking picker ids: the provider's three effort levels plus
- * "off" (disables reasoning via enableThinking=false). The ids ARE the wire
- * effort values — no translation needed.
- */
-export type ThinkingMode = "off" | ThinkingEffort;
+export type ThinkingMode = "auto" | "off" | ThinkingEffort;
 
 export type ChatThinkingMode = {
   id: ThinkingMode;
@@ -209,8 +193,9 @@ export type ChatThinkingMode = {
 // Labels/descriptions are display-only; the ids are the wire effort values
 // sent to the backend ("off" disables thinking instead of sending an effort).
 export const CHAT_THINKING_MODES: readonly ChatThinkingMode[] = [
+  {id: "auto", label: "自动", description: "根据任务选择关闭、低或中等思考（默认）"},
   {id: "xhigh", label: "超高", description: "适用于质量至关重要的复杂任务"},
-  {id: "medium", label: "中", description: "适用于常见任务（默认）"},
+  {id: "medium", label: "中", description: "适用于常见任务"},
   {id: "low", label: "低", description: "适用于需要快速响应且思考量极少的场景"},
   {id: "off", label: "关闭", description: "完全禁用思考"},
 ] as const;
@@ -286,6 +271,9 @@ export const LIBRARY_ITEMS: readonly LibraryItem[] = [
 export type ChatActivePage =
   | {kind: "thread"; threadId: string}
   | {kind: "new"}
+  | {kind: "projects"}
+  | {kind: "tasks"}
+  | {kind: "artifacts"}
   | {kind: "library"}
   | {kind: "explore"};
 
@@ -296,6 +284,9 @@ export function resolveChatActivePage(pathname: string, basePath: string): ChatA
   const firstSegment = relative.replace(/^\//, "").split("/")[0] ?? "";
 
   if (firstSegment === "new") return {kind: "new"};
+  if (firstSegment === "projects") return {kind: "projects"};
+  if (firstSegment === "tasks") return {kind: "tasks"};
+  if (firstSegment === "artifacts") return {kind: "artifacts"};
   if (firstSegment === "library") return {kind: "library"};
   if (firstSegment === "explore") return {kind: "explore"};
 

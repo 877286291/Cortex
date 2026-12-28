@@ -12,6 +12,27 @@
  */
 :root {
   --text-sm: 15px;
+  /* HeroUI sets color-scheme on the root. Leave its semantic status tokens
+     intact so approvals, errors and running tasks remain distinguishable. */
+  --background: light-dark(#fff, #212121);
+  --foreground: light-dark(#171717, #f5f5f5);
+  --surface: light-dark(#fff, #2f2f2f);
+  --surface-secondary: light-dark(#f7f7f7, #343434);
+  --surface-tertiary: light-dark(#f1f1f1, #3c3c3c);
+  --overlay: light-dark(#fff, #303030);
+  --muted: light-dark(#686868, #b4b4b4);
+  --default: light-dark(#efefef, #3a3a3a);
+  --border: light-dark(#e4e4e4, #454545);
+  --separator: light-dark(#ededed, #393939);
+  --field-background: var(--surface);
+  --field-foreground: var(--foreground);
+  --accent: var(--foreground);
+  --accent-foreground: var(--background);
+  --cortex-ink: var(--accent);
+  --cortex-tint: color-mix(in oklab, var(--surface), var(--accent) 6%);
+  --accent-soft: var(--cortex-tint);
+  --accent-soft-foreground: var(--accent);
+  --focus: var(--cortex-ink);
 }
 
 body {
@@ -36,42 +57,109 @@ body {
   width: var(--sidebar-width);
 }
 
-/* Default sidebar (menu) width a bit wider than the library's 240px. */
 .sidebar__offcanvas-wrapper,
 [data-slot="sidebar"] {
-  --sidebar-width: 276px;
+  --sidebar-width: 256px;
 }
 
-/*
- * Faint tint on the menu sidebar so it reads as a distinct surface from the
- * conversation column. 2% foreground into the background — one step lighter
- * than the --background-secondary token (4%); still theme-adaptive.
- */
 .sidebar {
-  background-color: color-mix(in oklab, var(--background) 98%, var(--foreground) 2%);
+  background: light-dark(#f9f9f9, #181818);
+  border-inline-end: 1px solid var(--separator);
 }
 
-/*
- * Composer: round the prompt shell more than the library default (2x radius,
- * 16px) — 3x (24px) matches the system's own large-radius input variant.
- */
-.prompt-input__shell {
-  border-radius: calc(var(--radius) * 3);
+.cortex-row .sidebar__menu-item-content {
+  min-height: 38px;
+  border-radius: 9px;
+  font-size: 14px;
 }
 
-/*
- * Composer chips: skill (`/name`) and workspace reference (`@path`) tokens
- * used to share one accent color, so they read as the same thing. Skills stay
- * accent-blue (they are the command); file references take the success green
- * the workspace tree already uses for file icons.
- */
-.prompt-input__token.composer-token--file {
-  background-color: var(--success-soft);
-  color: var(--success-soft-foreground);
+.cortex-row.cortex-current .sidebar__menu-item-content {
+  color: var(--foreground);
+  background: light-dark(#eaeaea, #303030);
 }
-.prompt-input__token.composer-token--file[data-selected] {
-  background-color: var(--success);
-  color: var(--success-foreground);
+
+.cortex-row .sidebar__menu-icon {
+  color: var(--foreground);
+}
+
+.cortex-composer {
+  border-radius: 26px;
+  border: 1px solid light-dark(#dedede, #404040);
+  background: var(--surface);
+  box-shadow: 0 1px 3px #00000008, 0 4px 16px #0000000a;
+  transition: border-color 180ms, box-shadow 180ms;
+}
+
+.cortex-composer:focus-within {
+  border-color: light-dark(#bdbdbd, #646464);
+  box-shadow: 0 2px 6px #00000008, 0 5px 20px #0000000d;
+}
+
+.cortex-composer [contenteditable] {
+  padding: 14px 20px 6px;
+  font-size: 16px;
+  line-height: 1.6;
+}
+
+.cortex-composer :is(.select__trigger, .button:not(.cortex-send)) {
+  background: transparent;
+  box-shadow: none;
+  border-radius: 999px;
+  font-size: 14px;
+}
+
+.cortex-composer :is(.select__trigger, .button:not(.cortex-send)):is(:hover, [data-open]) {
+  background: var(--default);
+}
+
+.cortex-composer .cortex-send {
+  background: var(--foreground);
+  color: var(--background);
+}
+
+.cortex-composer .cortex-send[data-disabled] {
+  opacity: 1;
+  background: light-dark(#c6c6c6, #5c5c5c);
+  color: white;
+}
+
+.cortex-composer .cortex-send:enabled:hover {
+  background: color-mix(in oklab, var(--foreground) 85%, var(--background));
+}
+
+.cortex-shortcut {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  padding: 8px 14px;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--muted);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 150ms, color 150ms;
+}
+
+.cortex-shortcut:is(:hover, [aria-expanded="true"]) {
+  color: var(--foreground);
+  background: var(--surface-secondary);
+}
+
+@container (width < 24rem) {
+  .cortex-shortcut {
+    gap: 4px;
+    padding-inline: 8px;
+    font-size: 13px;
+  }
+}
+
+/* Distinguish workspace paths from skill commands without relying on hue. */
+.prompt-input__token.composer-token--file:not([data-selected]) {
+  background: var(--surface-secondary);
+  box-shadow: inset 0 0 0 1px var(--border);
+  color: var(--foreground);
 }
 
 /* Workspace file preview in browser fullscreen (Esc exits natively). */
@@ -83,7 +171,7 @@ body {
 /*
  * In-browser .docx preview (mammoth output). Mammoth emits structural HTML
  * only (no fonts/colors from the original), so give it a clean document
- * look on the white page.
+ * look on the document surface.
  */
 .docx-preview {
   color: var(--foreground);
@@ -187,56 +275,184 @@ button[data-slot="chat-tool-reject"] {
   --button-fg: var(--danger-foreground);
 }
 
-/*
- * Upload-skill dialog: the primary action uses the monochrome (inverted)
- * treatment instead of the accent blue, matching the explore page's active
- * filter chip — the dialog stays in the same neutral visual language.
- */
-button[data-monochrome="true"] {
-  --button-bg: var(--foreground);
-  --button-bg-hover: color-mix(in oklab, var(--foreground) 90%, var(--background));
-  --button-bg-pressed: color-mix(in oklab, var(--foreground) 82%, var(--background));
-  --button-fg: var(--background);
+/* Shared controls for the skill market, library, projects and tasks. */
+@layer components {
+  .cortex-panel {
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    background: var(--surface);
+  }
+
+  .cortex-primary,
+  .cortex-secondary,
+  .cortex-filter {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    min-height: 38px;
+    padding: 7px 14px;
+    border-radius: 10px;
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 1.5;
+    cursor: pointer;
+    transition: background-color 150ms, color 150ms, border-color 150ms;
+  }
+
+  .cortex-primary {
+    background: var(--foreground);
+    color: var(--background);
+  }
+
+  .cortex-secondary {
+    background: var(--surface);
+    border: 1px solid var(--border);
+  }
+
+  .cortex-filter {
+    flex-shrink: 0;
+    min-height: 34px;
+    padding: 6px 13px;
+    gap: 6px;
+    border-radius: 99px;
+    color: var(--muted);
+  }
+
+  @container (width < 32rem) {
+    .cortex-filter {
+      padding-inline: 9px;
+      gap: 4px;
+    }
+  }
+
+  .cortex-filter[aria-pressed="true"] {
+    color: var(--cortex-ink);
+    background: color-mix(in oklab, var(--background), var(--cortex-ink) 9%);
+    font-weight: 600;
+  }
+
+  @media (hover: hover) {
+    .cortex-primary:hover:not(:disabled) {
+      background: color-mix(in oklab, var(--foreground) 83%, var(--background));
+    }
+
+    :is(.cortex-secondary, .cortex-filter[aria-pressed="false"]):hover:not(:disabled) {
+      background: var(--default);
+      color: var(--foreground);
+    }
+  }
+
+  :is(.cortex-primary, .cortex-secondary, .cortex-filter):disabled {
+    cursor: not-allowed;
+    opacity: 0.5;
+  }
+
+  :is(.cortex-primary, .cortex-secondary, .cortex-filter):focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
 }
 
-/* ── Login page micro-animations ──────────────────────────────────────── */
-@keyframes rise-in {
-  from {
-    opacity: 0;
-    transform: translateY(10px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
+/* Conversation surfaces share the navigation accent in both themes. */
+.cortex-question {
+  background: light-dark(#f3f3f3, #303030);
+  color: var(--foreground);
+  border-radius: 22px;
+  padding: 12px 18px;
+  overflow-wrap: anywhere;
 }
 
-.animate-rise-in {
-  animation: rise-in 0.45s cubic-bezier(0.16, 1, 0.3, 1) both;
+.cortex-answer {
+  min-width: 0;
+  --trace-tint: color-mix(in oklab, var(--surface), var(--cortex-ink) 5%);
 }
 
-@keyframes shake-x {
-  0%,
-  100% {
-    transform: translateX(0);
-  }
-  20%,
-  60% {
-    transform: translateX(-5px);
-  }
-  40%,
-  80% {
-    transform: translateX(5px);
-  }
+.cortex-answer .markdown :is(p, li) {
+  line-height: 1.8;
+  overflow-wrap: anywhere;
 }
 
-.animate-shake-x {
-  animation: shake-x 0.35s ease-in-out both;
+.cortex-answer .markdown :is(h1, h2, h3) {
+  font-weight: 650;
+  line-height: 1.45;
+  text-wrap: pretty;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .animate-rise-in,
-  .animate-shake-x {
-    animation: none;
-  }
+.cortex-answer .markdown__inline-code {
+  background: var(--trace-tint);
+  color: var(--cortex-ink);
+  padding: 0.15em 0.38em;
+  border-radius: 5px;
+}
+
+.cortex-answer .code-block {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.cortex-answer .code-block__header {
+  background: var(--trace-tint);
+  border-bottom: 1px solid var(--border);
+  padding: 6px 12px 6px 16px;
+}
+
+.cortex-answer .markdown__code-language {
+  color: var(--cortex-ink);
+  font: 600 13px var(--font-mono);
+  text-transform: none;
+}
+
+.cortex-answer .code-block__code {
+  font-size: 13px;
+  line-height: 1.75;
+  tab-size: 4;
+}
+
+.cortex-trace {
+  padding-block: 0.125rem;
+  overflow-wrap: anywhere;
+}
+
+.cortex-trace .reasoning__trigger {
+  color: var(--muted);
+  gap: 8px;
+  min-height: 30px;
+}
+
+.cortex-trace .chain-of-thought__step-title {
+  color: var(--cortex-ink);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.cortex-trace .chain-of-thought__step-description {
+  color: color-mix(in oklab, var(--foreground) 80%, var(--background));
+  line-height: 1.65;
+}
+
+.cortex-workspace .file-tree__item {
+  min-height: 32px;
+  border-radius: 7px;
+  font-size: 14px;
+  transition: background-color 150ms;
+}
+
+.cortex-workspace .file-tree__item[data-selected="true"] {
+  background: color-mix(in oklab, var(--cortex-ink) 14%, transparent);
+  box-shadow: inset 3px 0 var(--cortex-ink);
+}
+
+.cortex-workspace .ws-preview-box {
+  background: var(--surface);
+}
+
+.cortex-workspace [role="tab"][aria-selected="true"] {
+  color: var(--cortex-ink);
+  background: color-mix(in oklab, var(--cortex-ink) 9%, transparent);
+  border-radius: 8px;
+  font-weight: 600;
 }

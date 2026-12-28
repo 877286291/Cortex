@@ -12,7 +12,7 @@
 //             whitespace-tolerant prefix so directory names containing spaces
 //             (and stray spaces in hand-typed paths) still resolve; serialized
 //             as the canonical path (folders keep a trailing `/`).
-import {useSyncExternalStore} from "react";
+import {createContext, useCallback, useContext, useEffect, useMemo, useRef, useState} from "react";
 
 import {workspaceApi, type WorkspaceTreeNode} from "./api";
 
@@ -168,54 +168,33 @@ export function tokenizePlainText(
   return out;
 }
 
-// ── Shared entries cache (composer → message bubble) ────────────────────────
-// The composer loads the workspace tree for its `@` menu; it publishes the
-// flattened entries here so user-message bubbles can resolve `@` refs with
-// spaces in directory names without fetching anything themselves.
-let cached: FileRef[] = [];
-let entriesLoaded = false;
-let loadInFlight: Promise<void> | null = null;
-const listeners = new Set<() => void>();
-
-export function setWorkspaceEntries(list: FileRef[]) {
-  cached = list;
-  entriesLoaded = true;
-  for (const l of listeners) l();
+// ChatShell owns one index per workspace. A response arriving after navigation
+// can only update its original shell, never the new project's reference chips.
+export function useWorkspaceIndex(scope: string) {
+  const [entries, setEntries] = useState<FileRef[] | null>(null);
+  const loading = useRef(false);
+  const refresh = useCallback(() => {
+    if (loading.current) return;
+    loading.current = true;
+    void workspaceApi.tree(8, scope)
+      .then((tree) => setEntries(flattenEntries(tree)))
+      .catch(() => undefined)
+      .finally(() => {loading.current = false;});
+  }, [scope]);
+  return useMemo(() => ({entries, refresh}), [entries, refresh]);
 }
 
-/**
- * Populate the shared cache when the composer hasn't already. The user-message
- * bubble resolves `@` refs against this cache; it must not depend on a sibling
- * composer having loaded the tree — on replay / first paint (or a composer whose
- * load failed) the cache is empty and `@` refs would render as plain text.
- * Idempotent and deduped: concurrent callers share one fetch; a failed load
- * resets so a later call can retry.
- */
-export function ensureWorkspaceEntries(): void {
-  if (entriesLoaded || loadInFlight) return;
-  loadInFlight = (async () => {
-    try {
-      // depth=8 is the backend max (matches the composer) — the shallow default
-      // would hide deeply nested files from the resolver.
-      const tree = await workspaceApi.tree(8);
-      setWorkspaceEntries(flattenEntries(tree));
-    } catch {
-      // offline / not signed in — leave @refs as raw text; a later call retries
-    } finally {
-      loadInFlight = null;
-    }
-  })();
-}
+export const WorkspaceIndexContext = createContext<ReturnType<typeof useWorkspaceIndex> | null>(null);
 
-export function useWorkspaceEntries(): FileRef[] {
-  return useSyncExternalStore(
-    (cb) => {
-      listeners.add(cb);
-      return () => {
-        listeners.delete(cb);
-      };
-    },
-    () => cached,
-    () => cached,
-  );
+const EMPTY_FILES: FileRef[] = [];
+
+export function useWorkspaceEntries() {
+  const index = useContext(WorkspaceIndexContext);
+  if (!index) throw new Error("WorkspaceIndexContext is missing");
+  const {entries, refresh} = index;
+  // A replay can mount a message before the composer. Both share one request.
+  useEffect(() => {
+    if (entries === null) refresh();
+  }, [entries, refresh]);
+  return {entries: entries ?? EMPTY_FILES, refresh};
 }

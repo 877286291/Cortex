@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cortex | P8 与 P9 五次重复测试</title>
+<style>
+:root{--ink:#162f3c;--muted:#536977;--paper:#f6f7f4;--line:#d8e0e0;--teal:#06695e;--red:#a63c22;--blue:#3c6397}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.65 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1360px;padding:24px 4% 70px;margin:auto}header,.flex,.filters,summary{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{border-bottom:1px solid var(--line);padding:0 0 14px;font-size:14px}header b{letter-spacing:.1em}p,small,header,caption{color:var(--muted)}p{margin:6px 0 14px}h1{font:650 clamp(26px,3vw,40px)/1.25 system-ui;margin:30px 0 12px}h2{font-size:21px;margin:30px 0 10px}h3{font-size:17px}
+.cards,.pair{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:18px 0}
+.cards div{border-top:3px solid var(--teal);background:white;padding:16px}strong{display:block;font-size:clamp(18px,2vw,24px);font-weight:620}.cards small{display:block}
+.scroll{overflow:auto;margin:10px 0 18px}table{width:100%;background:white;border-collapse:collapse;font-size:14px;white-space:nowrap}
+th,td{padding:10px 13px;border-bottom:1px solid var(--line);text-align:right}th{background:#e7edec;font-weight:600}
+td:first-child,th:first-child{text-align:left}tr:hover{background:#f1f7f6}
+.good{color:var(--teal)}.bad{color:var(--red)}.blue{color:var(--blue)}
+button,select{font:inherit;background:white;color:var(--ink);padding:5px 10px;border:1px solid #bacbce;border-radius:5px;cursor:pointer}button:hover{background:#eef5f5}
+.filters{justify-content:flex-start;margin:10px 0}#count{margin-left:auto}
+details{border:1px solid var(--line);border-radius:7px;background:white;margin:8px 0}summary{cursor:pointer;padding:11px 14px}
+summary b{flex:1;min-width:230px}summary:hover,details[open]>summary{background:#e8f0ef}
+.pair{grid-template-columns:repeat(2,minmax(0,1fr));padding:12px;margin:0}article{background:#f2f5f5;padding:14px;overflow-wrap:anywhere}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font:14px/1.65 system-ui;max-height:370px;overflow:auto}details pre{padding:10px}article small{display:block}
+.question{padding:10px 18px;white-space:pre-wrap;overflow-wrap:anywhere}
+.dot{display:inline-block;width:12px;height:12px;border-radius:3px;margin:0 2px;background:#248676}.dot.miss{background:#d4694a}
+.highlight{background:#e5efec;padding:16px;border-left:3px solid var(--teal);margin-top:18px}
+@media(max-width:800px){.cards{grid-template-columns:1fr 1fr}.pair{grid-template-columns:1fr}.cards div{padding:10px}summary b{min-width:100%}td,th{padding:8px}}
+</style>
+<main><header><b>CORTEX　/　真实模型稳定性</b><span>qwen3.8-27b　·　自动思考　·　P8 → P9</span></header>
+<h1>24 个场景，逐题重复 5 次</h1>
+<p>主测每版 120 段独立会话、205 轮请求。沿用上轮的长对话、文件操作、复杂调研、复杂计算、工具循环与多源调研六组题目。另有 80 轮补载测试，单独统计。</p>
+<div class="cards" id="cards"></div>
+<div id="comment" class="highlight"></div>
+<h2>文件操作与复杂调研</h2>
+<p>每行含两版各 20 轮。查找次数只计 glob 和 grep，工具结果字符数累计所有模型请求中的工具返回文本，包含重复传入部分。</p>
+<div id="delivery"></div><div id="stages"></div><div id="focusStability"></div>
+<h2>高消耗请求</h2><div id="tails"></div><h2>重点场景</h2>
+<p>色块从左到右对应五次重复。绿色代表整段通过，橙色代表至少一轮失败。下方可查看单次模型回答和调用过程。</p>
+<div id="targeted"></div><p id="matched"></p>
+<h2>每次重复的结果</h2>
+<p>同一序号涵盖全部 24 个场景。各组错时运行，序号表示组内第几次重复。每格均为 P8 → P9，时间单位为秒。</p>
+<div id="reps"></div><div id="spread"></div>
+<h2>分场景对照</h2><div id="suites"></div>
+<h2>两组调研合计</h2><div id="research"></div>
+<h2>计算、格式和补载</h2>
+<div id="optimization" class="highlight"></div><div id="checks"></div><div id="probes"></div>
+<h2>哪些任务能连续五次通过</h2>
+<p>每个色块代表一段完整会话，按重复顺序排列。<span class="good">绿色为全程通过</span>，<span class="bad">橙色为至少一轮未通过</span>。点任务名查看每次回答。</p>
+<div id="cases"></div>
+<details><summary>逐题查看五次会话的用量和耗时波动</summary>
+<p>同题每次统计整段会话的总 token 和总耗时。变异系数越小，五次结果相对均值越集中。</p>
+<div id="ranges"></div></details>
+<h2 id="trace">逐轮对照</h2>
+<div class="filters"><select id="suite" aria-label="题组"><option value="">全部主测</option></select>
+<select id="task" aria-label="任务"></select>
+<select id="rep" aria-label="重复编号"><option value="">全部重复</option></select>
+<select id="filter" aria-label="筛选结果"><option>全部配对</option><option>P9 未通过</option><option>P9 新增失败</option><option>P9 新增通过</option><option>P9 触发循环保护</option><option>P9 拦截计算错误</option><option>P9 用量增加</option><option>P9 使用合并计算</option><option>P9 格式调整或重试</option><option>P9 上下文复用</option><option>任一版至少 20,000 token</option></select>
+<span id="count"></span></div>
+<div id="list"></div>
+<h2>测量范围</h2>
+<p>每版每题用独立工作区，保留会话内的文件和历史。长对话预置 51 轮合成历史，只有跨轮纠错题把摘要阈值调至 6,000。联网题访问指定的官方原文。其他题使用合成材料。相同题目的两个版本依次运行，按次交换先后，最多四组并行。</p>
+<p>token 按模型 usage 计，含工具结果、摘要和重复上下文。时间从协调器开始至事件流结束。首段非空正文可包含进度文字。最终答案以最后一条正文首次出现非空文本为准。每轮通过均按固定判分条件核对，供应商金额统一识别千位分隔符。工具次数含重复调用及缓存命中，不能等同于实际磁盘读取次数。</p>
+<p>变异系数采用五次重复的样本标准差除以均值。区间用固定题库分层配对重采样 5,000 次，每个场景每次有放回抽取 5 对完整会话，取 2.5% 和 97.5% 分位数。仅描述本次重复采样的波动，不能推断其他任务的表现。</p>
+</main>
+<script>
+const [stats,pairs,groups,names]=/*DATA*/;
+const by=id=>document.getElementById(id),num=x=>Number(x).toLocaleString('en-US'),sec=x=>x==null?'—':x.toFixed(2);
+const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+const pct=(x,y)=>((y/x-1)*100).toFixed(1)+'%', rate=(p,k)=>pct(p[0][k],p[1][k]);
+const arrow=(p,key,fn=num)=>p.map(s=>fn(s[key])).join(' → '),passed=p=>p.map(x=>x.passed+'/'+x.sessions).join(' → ');
+const tab=(headers,data)=>'<div class="scroll"><table><thead><tr>'+headers.map(x=>'<th>'+x+'</th>').join('')+'</tr></thead><tbody>'+data.map(row=>'<tr>'+row.map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>';
+const o=stats.overall,b=o[1],a=o[0],br=stats.by_repeat;
+const card=(t,v,desc)=>'<div><small>'+t+'</small><strong>'+v+'</strong><small>'+desc+'</small></div>';
+by('cards').innerHTML=card('总 token',arrow(o,'total'),rate(o,'total')+'　·　工具 '+arrow(o,'tools')+' 次')+card('首段非空正文',arrow(o,'first_visible_s',sec)+' 秒',rate(o,'first_visible_s'))+card('平均完成时间',arrow(o,'seconds',sec)+' 秒',rate(o,'seconds'))+card('全程通过',passed(o),arrow(o,'session_rate',s=>s.toFixed(1)+'%'));
+const wins=k=>br.filter(p=>p[1][k]<p[0][k]).length;
+by('comment').innerHTML='五次重复中，P9 有 '+wins('total')+' 次总 token 较低，'+wins('seconds')+' 次平均完成更快，'+wins('first_visible_s')+' 次首段正文更早，'+br.filter(p=>p[1].passed>=p[0].passed).length+' 次全程通过数持平或更高。两版均通过的 '+stats.common[0].n+' 对请求中，token 变化 '+rate(stats.common,'total')+'，平均耗时变化 '+rate(stats.common,'seconds')+'。';
+by('comment').append(' 其中 '+stats.stable_savings+' 次同时满足总 token 更少、成功任务数持平或提升。两版都完整通过的 '+stats.common_sessions[0].sessions+' 对会话，token 变化 '+rate(stats.common_sessions,'total')+'。');
+const row=(t,p)=>[t,passed(p),p.map(s=>s.ok+'/'+s.n).join(' → '),arrow(p,'total'),rate(p,'total'),...['first_visible_s','final_start_s','seconds','p95'].map(k=>arrow(p,k,sec)),arrow(p,'tools')];
+const head=['组别','全程通过','通过轮次','总 token','变化','首段非空','最终答案开始','平均完成','完成 P95','工具请求'];
+by('reps').innerHTML=tab(head,br.map((p,i)=>row('第 '+(i+1)+' 次',p)).concat([row('全部',o)]));
+by('spread').innerHTML=tab(['指标','P8 范围','P9 范围','P8 变异系数','P9 变异系数','P9 相对变化的重采样区间'],[['total','总 token','token_pct'],['tools','工具请求','tools_pct'],['first_visible_s','首段非空正文','first_pct'],['seconds','平均完成时间','time_pct'],['session_rate','全程通过率','success_pp']].map(([k,t,z])=>{
+const p=stats.variation[k], f=['total','tools'].includes(k)?num:sec, s=k=='session_rate'?'%':'';
+return [t,...p.map(q=>f(q.min)+s+' 至 '+f(q.max)+s),...p.map(q=>q.cv_pct+'%'),stats.bootstrap[z].map(v=>v.toFixed(2)).join(' 至 ')+(s?' 个百分点':'%')]}));
+by('suites').innerHTML=tab(head,[...Object.entries(stats.by_group).map(([k,p])=>row(groups[k],p)),row('两组调研合计',stats.research_all),row('三道 JSON 计算题',stats.json_cases),row('三道故障复现题',stats.focus),row('其余 21 题',stats.others),row('去掉两道串行读取题',stats.without_polls)]);
+by('research').innerHTML=tab(head,stats.research_repeat.map((p,i)=>row('第 '+(i+1)+' 次',p)).concat([row('全部',stats.research_all)]));
+const c=stats.by_group.calc;
+by('delivery').innerHTML=tab(['跨表交付','暴露修改工具','请求修改','快照改变','跨表全程通过'],['P8','P9'].map((label,i)=>{
+ const rows=stats.delivery_audit.filter(x=>x.label===label);
+ return [label,...['visible','mutations','changed'].map(k=>rows.filter(x=>k==='changed'?x[k]:x[k].length).length+'/5'),stats.by_case.stock[i].passed+'/5']
+}))+'<p>P9 主测共在写入前自动纠正 '+b.calculationCorrections+' 次合计。交付核查单独比较第 2、3 轮文件快照，统计实际调用及模型可见的修改工具。</p>';
+by('stages').innerHTML=tab(['阶段','通过轮数','总 token','变化','输入 token','工具调用','查找次数','工具结果字符','平均秒数'],
+ Object.entries(stats.priority).flatMap(([g,data])=>Object.entries(data.stages).map(([t,p])=>[
+ groups[g]+'第 '+t+' 轮',arrow(p,'ok'),arrow(p,'total'),rate(p,'total'),arrow(p,'input'),arrow(p,'tools'),arrow(p,'discovery'),arrow(p,'modelResultChars'),arrow(p,'seconds',sec)])));
+by('focusStability').innerHTML=tab(['场景','五次总 token 变化','总 token 变异系数','变化的 95% 重采样区间'],
+ Object.entries(stats.priority).map(([g,data])=>[groups[g],stats.repeat_totals[g].map(p=>rate(p,'total')).join('　'),arrow(data.variation.total,'cv_pct',v=>v+'%'),data.intervals.token_pct.map(v=>v.toFixed(1)+'%').join(' 至 ')]));
+by('tails').innerHTML=tab(['指标','P8','P9'],[['tokens_p95','单轮 token P95'],['tokens_p99','单轮 token P99'],['max_tokens','最高单轮 token'],['top5','最高五轮合计 token'],['expensive','达到 20,000 token 的轮数'],['tool_max','单轮最多工具调用'],['max_s','最慢单轮秒数']].map(([k,label])=>[label,...o.map(x=>num(x[k]))]));
+by('optimization').textContent='P9 将 '+b.context_pages+' 份资料用于 '+b.context_turns+' 轮模型上下文。'+'跨轮复用文件读取结果 '+b.cross_turn_hits+' 次，涉及 '+b.cross_turn_rounds+' 轮。复杂计算中，计算器调用 '+arrow(c,'calculator_calls')+' 次，P9 共 '+c[1].batch_calls+' 次提交多条算式。三道计算题直接返回纯 JSON 且数值正确 '+arrow(stats.json_cases,'plain_json')+' 轮（每版 15 轮）。主测中 P9 本地规范化格式 '+b.format_normalized+' 轮，模型重新排版 '+b.format_retry+' 轮。';
+by('checks').innerHTML='<p>P9 分组求和校验 '+b.calculationChecks+' 次，拦截 '+b.calculationMismatches+' 次偏差。金额核验重试 '+b.rounding_retries+' 轮。工具循环保护触发 '+b.toolLoopStopped+' 轮。下表的串行步数只统计包含读取请求的模型步骤。</p>'+tab(['任务','通过会话','调用读取次数','串行读取步数','缓存命中','P9 循环保护'],['cycle','poll','retry','four'].map(k=>{const p=stats.by_case[k];return [names[k],passed(p),arrow(p,'read_calls'),arrow(p,'read_steps'),arrow(p,'reused'),p[1].toolLoopStopped]}));
+by('probes').innerHTML=tab(['独立补充测试','首轮缺少工具','补载并调用目标','补载且通过','全部通过数','总 token','平均完成'],Object.entries(stats.supplement).map(([k,p])=>[groups[k],...['gaps','target','completed','ok','total'].map(f=>arrow(p,f)),arrow(p,'seconds',sec)]));
+const dots=(k,label)=>[1,2,3,4,5].map(r=>{let ok=pairs.filter(p=>p[0].case===k&&p[0].rep==r).every(p=>p[label].success);return '<span title="第 '+r+' 次'+(ok?'通过':'未通过')+'" class="dot '+(ok?'':'miss')+'"></span>'}).join('');
+by('targeted').innerHTML=tab(['场景','P8','P9','通过会话','总 token','完成均值'],['stock','ledger','config','orders','vendor','links','peps','policy','shipping','registry'].map(k=>{const p=stats.by_case[k];return [names[k],dots(k,0),dots(k,1),passed(p),arrow(p,'total'),arrow(p,'seconds',sec)]}));
+const four=stats.by_case.four,tariff=stats.by_case.tariff;
+by('targeted').insertAdjacentHTML('beforeend','<p>指定四次读取时，实际次数和顺序符合要求的会话为 '+arrow(four,'serial_ok')+'，上表还要求末行格式正确。阶梯计价共调用计算器 '+arrow(tariff,'calculator_calls')+' 次。</p>');
+const outcome=stats.paired_sessions;
+by('matched').textContent='全部 120 对会话中，两版都通过 '+outcome.both+' 对，P9 新增通过 '+outcome.gained+' 对，新增失败 '+outcome.lost+' 对，两版都未通过 '+outcome.neither+' 对。';
+by('cases').innerHTML=tab(['任务','P8','P9','全程通过','总 token','用量变化','平均完成','完成 P95'],Object.entries(stats.by_case).map(([k,p])=>['<button data-task="'+k+'">'+names[k]+'</button>',dots(k,0),dots(k,1),passed(p),arrow(p,'total'),rate(p,'total'),arrow(p,'seconds',sec),arrow(p,'p95',sec)]));
+const bounds=(v,f)=>f(v.low)+' – '+f(v.high);
+by('ranges').innerHTML=tab(['场景','P8 总 token 范围','P9 总 token 范围','用量变异系数','P8 秒数范围','P9 秒数范围','耗时变异系数'],Object.entries(stats.case_variation).map(([k,p])=>[names[k],...['total','seconds'].flatMap(field=>[...p.map(s=>bounds(s[field],field=='total'?num:sec)),p.map(s=>s[field].cv_pct+'%').join(' → ')])]));
+for (const [value,name] of Object.entries(groups)) by('suite').add(new Option(name,value));
+for(let i=1;i<=5;i++)by('rep').add(new Option('第 '+i+' 次',i));
+function suiteOK(p){let s=by('suite').value;return s?p[0].group===s:!!names[p[0].case]}
+function tasks(){
+ by('task').replaceChildren(new Option('全部任务',''));
+ for (let [k,n] of new Map(pairs.filter(suiteOK).map(([r])=>[r.case,r.name])))by('task').add(new Option(n,k));
+}
+const verdict=q=>'<b class="'+(q.success?'good':'bad')+'">'+q.label+' '+(q.success?'通过':'未通过')+'</b>';
+function item(q){
+ const request=q.requests.map((s,i)=>[i+1,s.total+' token',s.tools.join(' → ')||'无调用','可见工具 '+s.visible.join('、')].join('　')).join('\n\n');
+ const args=q.arguments.map(([n,s])=>n+'  '+s).join('\n');
+ return '<article>'+verdict(q)+'<small>'+num(q.total)+' token　·　完成 '+sec(q.seconds)+' 秒　·　首段正文 '+sec(q.first_visible_s)+' 秒　·　答案开始 '+sec(q.final_start_s)+' 秒</small>'+
+ '<small>'+esc(q.calls.join(' → ')||'无工具')+(q.toolLoopStopped?'　·　循环保护':'')+(q.readOnlyTurn?'　·　只读权限':'')+(q.calculationCorrections?'　·　纠正合计 '+q.calculationCorrections+' 次':'')+(q.calculationChecks?'　·　计算校验 '+q.calculationChecks+' 次':'')+(q.contextPages?'　·　模型复用 '+q.contextPages+' 份':'')+(q.toolStopReason?'　·　'+esc(q.toolStopReason):'')+(q.crossTurnHits?'　·　跨轮复用 '+q.crossTurnHits+' 次':'')+(q.batch_calls?'　·　合并算式 '+q.batch_calls+' 次':'')+(q.formatNormalized?'　·　格式规范化':'')+(q.formatRetry?'　·　格式重试':'')+(q.roundingRetry?'　·　舍入核验重试':q.retry?'　·　重试':'')+'</small>'+
+ (q.fails.length?'<small class="bad">未通过的判分项　'+esc(q.fails.join('、'))+'</small>':'')+
+ '<pre>'+esc([...q.preambles,q.answer||q.error||'无正文'].join('\n\n'))+'</pre>'+
+ '<details><summary>逐次请求与参数</summary><pre>'+esc(request+'\n\n'+args)+'</pre></details>'+
+ (Object.keys(q.state).length?'<details><summary>本轮末的文件</summary><pre>'+esc(Object.entries(q.state).map(([k,v])=>k+'\n'+v).join('\n\n'))+'</pre></details>':'')+'</article>'
+}
+function render(){
+ const task=by('task').value,rep=by('rep').value,ix=by('filter').selectedIndex;
+ const shown=pairs.filter(suiteOK).filter(([x,y])=>(!task||x.case===task)&&(!rep||x.rep==rep)&&[true,!y.success,x.success&&!y.success,!x.success&&y.success,y.toolLoopStopped,y.calculationMismatches,y.total>x.total,y.batch_calls,y.formatNormalized||y.formatRetry,y.contextPages,Math.max(x.total,y.total)>=20000][ix]);
+ by('count').textContent=shown.length+' 对';
+ by('list').replaceChildren(...shown.map(([x,y])=>{
+  const details=document.createElement('details');
+  details.innerHTML='<summary><b>'+x.name+' · 第 '+x.rep+' 次 / 第 '+x.turn+' 轮</b><span>'+num(x.total)+' → '+num(y.total)+' token</span><span>'+verdict(x)+'　'+verdict(y)+'</span></summary>';
+  details.addEventListener('toggle',()=>{if(details.open&&details.children.length==1)details.insertAdjacentHTML('beforeend','<div class="question">'+esc(x.prompt)+'</div><div class="pair">'+item(x)+item(y)+'</div>')});
+  return details;
+ }));
+}
+by('suite').onchange=()=>{tasks();render()};
+for(let id of ['task','filter','rep'])by(id).onchange=render;
+by('cases').onclick=e=>{
+ const k=e.target.dataset.task;if(!k)return;
+ by('suite').value=pairs.find(([r])=>r.case==k)[0].group;tasks();by('task').value=k;by('rep').value='';by('filter').selectedIndex=0;render();by('trace').scrollIntoView()
+};
+tasks();render();
+</script></html>

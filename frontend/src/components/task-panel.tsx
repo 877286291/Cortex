@@ -1,7 +1,7 @@
 "use client";
 
 import {Circle, CircleCheck, Clock, ChevronDown, ChevronUp} from "@gravity-ui/icons";
-import {memo, useEffect, useState} from "react";
+import {memo, useState} from "react";
 
 import {chatStrings} from "../i18n/strings";
 import type {ThreadTodos} from "../lib/agui-chat";
@@ -29,14 +29,14 @@ const TaskRow = memo(function TaskRow({last, todo}: {last: boolean; todo: TodoIt
       {status === "done" ? (
         <CircleCheck className="text-success mt-0.5 size-4 shrink-0" />
       ) : status === "in_progress" ? (
-        <Clock className="text-accent mt-0.5 size-4 shrink-0 animate-pulse" />
+        <Clock className="mt-0.5 size-4 shrink-0 text-[var(--cortex-ink)] motion-safe:animate-pulse" />
       ) : (
         <Circle className="text-muted mt-0.5 size-4 shrink-0 opacity-60" />
       )}
       <span
         className={
           status === "done"
-            ? "text-muted line-through text-sm"
+            ? "text-muted text-sm"
             : status === "in_progress"
               ? "text-foreground text-sm font-medium"
               : "text-muted text-sm"
@@ -58,12 +58,6 @@ const TaskRow = memo(function TaskRow({last, todo}: {last: boolean; todo: TodoIt
 export function TaskPanel({info}: {info: ThreadTodos}) {
   const [expanded, setExpanded] = useState(true);
 
-  // A new list belongs to a new run — start it expanded. Manual toggles are
-  // remembered for the lifetime of the current list.
-  useEffect(() => {
-    setExpanded(true);
-  }, [info.key]);
-
   const {key, todos} = info;
   const done = todos.filter((t) => t.status === "done").length;
   const allDone = done === todos.length;
@@ -79,15 +73,21 @@ export function TaskPanel({info}: {info: ThreadTodos}) {
         <span className="text-foreground text-sm font-medium">
           {chatStrings.taskPanel.title}
         </span>
-        <span className="text-muted text-sm tabular-nums">
+        <span className="text-muted text-xs tabular-nums">
           {done}/{todos.length}
         </span>
-        <span className="text-muted ml-auto shrink-0">
+        <span aria-hidden className="bg-default ml-auto h-1.5 w-24 overflow-hidden rounded-full">
+          <span
+            className={`block h-full rounded-full motion-safe:transition-[width] ${allDone ? "bg-success" : "bg-[var(--cortex-ink)]"}`}
+            style={{width: `${(done / Math.max(1, todos.length)) * 100}%`}}
+          />
+        </span>
+        <span className="text-muted shrink-0">
           {expanded ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
         </span>
       </button>
       {expanded ? (
-        <div className="max-h-48 overflow-y-auto px-3.5 pb-3">
+        <div className="max-h-[min(12rem,20svh)] overflow-y-auto px-3.5 pb-3">
           <p className="text-muted mb-1 text-xs">
             {allDone
               ? chatStrings.taskPanel.allDone

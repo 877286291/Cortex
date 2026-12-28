@@ -27,8 +27,7 @@ MODEL_BASE_URL = os.environ.get(
 MODEL_API_KEY = os.environ.get("MODEL_API_KEY", "cortex")
 DEFAULT_MODEL = os.environ.get("MODEL_NAME", os.environ.get("OLLAMA_MODEL", "qwen3.8-27b"))
 
-# Models selectable in the composer's picker (frontend CHAT_MODELS must mirror
-# this). Every choice is served by the same OpenAI-compatible endpoint
+# Models selectable in the composer's picker. Every choice is served by the same OpenAI-compatible endpoint
 # (MODEL_BASE_URL / MODEL_API_KEY) — choices differ ONLY in the model id sent
 # to the provider. DEFAULT_MODEL (env MODEL_NAME) is always included and is
 # the fallback for runs that don't request a model.
@@ -38,12 +37,8 @@ MODEL_CHOICES = tuple(dict.fromkeys([DEFAULT_MODEL, *EXTRA_MODEL_CHOICES]))
 # Thinking controls for the composer's picker. Two knobs, sent per run:
 #   enableThinking (bool)  -> chat_template_kwargs={"enable_thinking": bool}
 #                             (Qwen3 hybrid mode; sglang honours it)
-#   thinkingEffort (str)   -> the OpenAI-compatible `reasoning_effort` field
-# sglang rejects unknown efforts with a 400 — its valid set is low/medium/
-# xhigh (xhigh is the provider default). The frontend picker sends these wire
-# values directly (its middle tier is "medium"/中, the default); an "off"
-# choice disables thinking entirely and sends no effort.
-THINKING_EFFORT_CHOICES = ("low", "medium", "xhigh")
+#   thinkingEffort "auto" is resolved locally. Only provider efforts reach the model.
+THINKING_EFFORT_CHOICES = ("auto", "low", "medium", "xhigh")
 
 # ── Per-user workspace (host bind dir backing the Docker containers) ──────
 WORKSPACE_BASE = Path(
@@ -75,6 +70,8 @@ MY_SKILLS_DIR = Path(
 # stays out of the file tree (workspace_sandbox._skip_dir) and out of the
 # @-mention index (files.SKIP_DIRS), and pruned after WS_TMP_MAX_AGE_S.
 WS_TMP_DIRNAME = os.environ.get("CORTEX_WS_TMP_DIRNAME", ".tmp")
+if not WS_TMP_DIRNAME.startswith(".") or WS_TMP_DIRNAME in (".", "..") or "/" in WS_TMP_DIRNAME:
+    raise ValueError("CORTEX_WS_TMP_DIRNAME must be a hidden directory name")
 WS_TMP_MAX_AGE_S = _int("CORTEX_WS_TMP_MAX_AGE_DAYS", 7) * 86400
 WS_IMAGE_VERSION = os.environ.get("CORTEX_WS_IMAGE_VERSION", "v3")
 WS_IMAGE = os.environ.get("CORTEX_WS_IMAGE", f"cortex-workspace:{WS_IMAGE_VERSION}")
@@ -129,3 +126,16 @@ ADMIN_TOKEN = os.environ.get("CORTEX_ADMIN_TOKEN", "")
 WEB_SEARCH_OFFLINE = os.environ.get("CORTEX_WEB_SEARCH") == "offline"
 SERVER_PORT = _int("PORT", 4111)
 HOST = os.environ.get("MASTRA_HOST", "0.0.0.0")  # legacy name, keep parity
+
+TASK_DB = Path(os.environ.get("CORTEX_TASK_DB", AUTH_DB.with_name("tasks.db")))
+TASK_CONCURRENCY = _int("CORTEX_TASK_CONCURRENCY", 4)
+
+ARTIFACT_DB = Path(os.environ.get("CORTEX_ARTIFACT_DB", AUTH_DB.with_name("artifacts.db")))
+ARTIFACT_FILE_LIMIT = _int("CORTEX_ARTIFACT_FILE_MB", 50) * 1024 * 1024
+ARTIFACT_USER_LIMIT = _int("CORTEX_ARTIFACT_USER_MB", 1024) * 1024 * 1024
+PROJECT_DB = Path(os.environ.get("CORTEX_PROJECT_DB", AUTH_DB.with_name("projects.db")))
+
+# Only send project documents to an explicitly configured embedding provider.
+EMBED_URL = os.getenv("CORTEX_EMBED_URL", "")
+EMBED_MODEL = os.getenv("CORTEX_EMBED_MODEL", "")
+EMBED_KEY = os.getenv("CORTEX_EMBED_KEY", "")

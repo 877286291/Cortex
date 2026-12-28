@@ -18,12 +18,31 @@ export function ChatSearchDialog({isOpen, onOpenChange, onSelect, threads}: Chat
     <Command>
       <Command.Backdrop isOpen={isOpen} onOpenChange={onOpenChange}>
         <Command.Container>
-          <Command.Dialog>
-            <Command.InputGroup>
+          <Command.Dialog aria-label="搜索会话">
+            <Command.InputGroup aria-label="搜索你的会话">
               <Command.InputGroup.Prefix>
                 <Magnifier />
               </Command.InputGroup.Prefix>
-              <Command.InputGroup.Input placeholder="搜索你的会话" />
+              <Command.InputGroup.Input
+                placeholder="搜索你的会话"
+                onKeyDownCapture={(event) => {
+                  // With just one result the menu can leave virtual focus on
+                  // the input. Respect IME confirmation and arrow selection.
+                  if (
+                    event.key !== "Enter" || event.nativeEvent.isComposing ||
+                    event.currentTarget.hasAttribute("aria-activedescendant")
+                  ) return;
+                  const query = event.currentTarget.value.trim().toLocaleLowerCase();
+                  if (!query) return;
+                  const matches = threads.filter((thread) =>
+                    `${thread.title} ${thread.preview}`.toLocaleLowerCase().includes(query),
+                  );
+                  if (matches.length !== 1) return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  onSelect(matches[0]);
+                }}
+              />
               <Command.InputGroup.ClearButton />
               <Command.InputGroup.Suffix>
                 <Kbd className="text-xs">
@@ -70,7 +89,7 @@ export function ChatSearchDialog({isOpen, onOpenChange, onSelect, threads}: Chat
                       <Kbd.Abbr keyValue="down" />
                     </Kbd>
                   </div>
-                  <span>Navigate</span>
+                  <span>选择</span>
                 </div>
                 <div className="flex items-center gap-2">
                   <Kbd>

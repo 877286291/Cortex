@@ -7,6 +7,7 @@
     POST /workspace/:userId/files/move     {from,to}        -> {ok,user,from,to}   (auth)
     GET  /workspace/:userId/files                       -> {user,files:[{name,size}]}
     GET  /workspace/:userId/tree?depth=n                -> {user,tree:[...]}   (auth)
+    GET  /workspace/me/threads                          -> {user,threads:[...]} (auth)
     GET  /workspace/:userId/suggestions                  -> {user,suggestions:[{id,kind,text}]} (auth)
     GET  /workspace/:userId/file?path=rel               -> FilePreview          (auth)
     GET  /workspace/:userId/file?path=rel&download=1    -> file bytes (attachment)
@@ -35,9 +36,10 @@ from fastapi import APIRouter, File, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from ..acting import resolve_identity
-from .. import config, stores
+from .. import background_runs, config, projects, stores
 from ..office_preview import is_office_file, office_preview_pdf
 from ..suggestions import build_suggestions
+from .thread_index import recent_threads
 from ..workspace_sandbox import (WorkspaceError, close_session, exec_in_workspace,
                                  list_files, list_tree, read_workspace_file, upload_file,
                                  upload_files, upgrade_all_workspaces)
@@ -72,6 +74,13 @@ async def _require_auth_user(request: Request) -> str:
     ident = await resolve_identity(request)
     if ident is None:
         raise _Err("authentication required", 401)
+    scope = request.path_params.get("user_id", "me")
+    if scope.startswith("proj-"):
+        try:
+            await asyncio.to_thread(projects.get, ident[0], scope)
+        except projects.MissingProject as exc:
+            raise _Err("项目不存在", 404) from exc
+        return scope
     return ident[0]
 
 
@@ -101,7 +110,10 @@ def _resolve_workspace_file(uid: str, rel: str):
 
 @router.post("/workspace/{user_id}/files")
 async def upload(request: Request, user_id: str, file: UploadFile = File(...)):
-    uid = await _route_user_id(request, user_id)
+    try:
+        uid = await _route_user_id(request, user_id)
+    except _Err as e:
+        return _json({"error": e.args[0]}, e.status)
     data = await file.read()
     name = file.filename or "upload.bin"
     try:
@@ -268,10 +280,12 @@ async def move_file(request: Request, user_id: str):
 
 @router.get("/workspace/{user_id}/files")
 async def list(request: Request, user_id: str):
-    uid = await _route_user_id(request, user_id)
     try:
+        uid = await _route_user_id(request, user_id)
         files = await list_files(uid)
         return _json({"user": uid, "files": files})
+    except _Err as e:
+        return _json({"error": e.args[0]}, e.status)
     except WorkspaceError as e:
         return _json({"error": e.args[0] if e.args else "list failed"}, 400)
 
@@ -456,12 +470,33 @@ async def exec_route(request: Request, user_id: str):
     )
 
 
+@router.get("/workspace/me/threads")
+async def personal_threads(request: Request):
+    try:
+        uid = await _require_auth_user(request)
+        threads = await asyncio.to_thread(recent_threads, uid)
+        return JSONResponse({"user": uid, "threads": threads}, headers={"Cache-Control": "private, no-store"})
+    except _Err as exc:
+        return _json({"error": exc.args[0]}, exc.status)
+    except OSError:
+        return _json({"error": "暂时无法读取会话列表"}, 503)
+
+
 @router.delete("/workspace/{user_id}/threads/{thread_id}")
 async def delete_thread(request: Request, user_id: str, thread_id: str):
     """Delete one conversation thread (recorded turns) from the user's store."""
     try:
         uid = await _require_auth_user(request)
-        n = await asyncio.to_thread(stores.delete_thread, uid, thread_id)
+        if user_id != "me":
+            raise _Err("请通过个人会话入口管理记录", 400)
+        try:
+            scope = await asyncio.to_thread(projects.for_thread, uid, thread_id)
+        except projects.MissingProject as exc:
+            raise _Err("会话不存在", 404) from exc
+        await background_runs.forget(uid, thread_id)
+        n = await asyncio.to_thread(stores.delete_thread, scope["id"] if scope else uid, thread_id)
+        if scope:
+            await asyncio.to_thread(projects.forget, uid, thread_id)
         return _json({"ok": True, "deleted": n})
     except _Err as e:
         return _json({"error": e.args[0]}, e.status)
@@ -474,6 +509,9 @@ async def clear_threads(request: Request, user_id: str):
     """Delete all conversation threads for the user."""
     try:
         uid = await _require_auth_user(request)
+        if user_id != "me":
+            raise _Err("请通过个人会话入口管理记录", 400)
+        await background_runs.forget(uid)
         n = await asyncio.to_thread(stores.clear_threads, uid)
         return _json({"ok": True, "deleted": n})
     except _Err as e:

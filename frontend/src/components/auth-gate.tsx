@@ -20,7 +20,7 @@ import {useCortex} from "../lib/cortex-context";
  */
 export function AuthGate({children}: {children: ReactNode}) {
   const router = useRouter();
-  const {user, authReady} = useCortex();
+  const {user, authReady, authUnavailable, retryAuth} = useCortex();
 
   useEffect(() => {
     if (authReady && !user) {
@@ -35,10 +35,17 @@ export function AuthGate({children}: {children: ReactNode}) {
       {children}
       {!authReady || !user ? (
         <div
-          aria-busy="true"
+          aria-busy={!authUnavailable}
           className="bg-background text-muted fixed inset-0 z-[100] flex items-center justify-center"
         >
-          <span className="animate-pulse text-sm">正在检查登录状态…</span>
+          {authUnavailable ? (
+            <div className="space-y-4 text-center" role="alert">
+              <p className="text-foreground font-medium">暂时无法确认登录状态</p>
+              <button type="button" className="cortex-primary" onClick={retryAuth}>重新连接</button>
+            </div>
+          ) : (
+            <span className="animate-pulse text-sm">正在检查登录状态…</span>
+          )}
         </div>
       ) : null}
     </>

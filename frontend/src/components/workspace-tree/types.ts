@@ -1,4 +1,5 @@
 import type {WorkspaceFilePreview} from "../../lib/api";
+import type {ArtifactRef} from "../../lib/artifacts";
 
 /** Workspace tree node extended with a stable key (its relative path). */
 export interface WsNode {
@@ -27,6 +28,6 @@ export interface WsCreateDraft {
 export interface PreviewResult {
   path: string;
   nonce: number;
-  file: WorkspaceFilePreview | null;
+  file: (WorkspaceFilePreview & Partial<ArtifactRef>) | null;
   error: string | null;
 }

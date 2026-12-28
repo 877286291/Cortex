@@ -1,4 +1,4 @@
-import {Skeleton} from "@heroui/react";
+import {Skeleton} from "@heroui/react/skeleton";
 import {Suspense} from "react";
 
 import {ChatPage} from "../../../views/chat-page";

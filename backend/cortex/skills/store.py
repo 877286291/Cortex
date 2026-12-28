@@ -178,13 +178,8 @@ def shared_skills() -> dict[str, model.Skill]:
     return out
 
 
-def list_skills(uid: str) -> list[model.Skill]:
-    """Marketplace view for the Explore page: builtins, custom, installed, shared.
-
-    Name-deduped by precedence — a user's custom or installed copy hides a
-    same-named shared entry; a same-named custom/installed never shadows a
-    builtin, which stays authoritative.
-    """
+def available_skills(uid: str) -> list[model.Skill]:
+    """Invocable skills in precedence order, without scanning the marketplace."""
     builtin = model.builtin_skills()
     merged = [builtin[n] for n in sorted(builtin)]
     try:
@@ -201,22 +196,21 @@ def list_skills(uid: str) -> list[model.Skill]:
     for n in sorted(installed):
         if n not in builtin and n not in custom and len(merged) < model.MAX_LIST_ITEMS:
             merged.append(installed[n])
-    if len(merged) < model.MAX_LIST_ITEMS:
-        shared = shared_skills()
-        for n in sorted(shared):
-            if n in builtin or n in custom or n in installed or len(merged) >= model.MAX_LIST_ITEMS:
-                continue
-            merged.append(shared[n])
     return merged
 
 
-def available_skills(uid: str) -> list[model.Skill]:
-    """Skills the user can actually invoke: builtin + custom + installed.
-
-    Shared (marketplace-only) entries are excluded — they require an install.
-    Feeds the composer ``/`` menu and the system prompt's skill list.
-    """
-    return [s for s in list_skills(uid) if s.source != "shared"]
+def list_skills(uid: str) -> list[model.Skill]:
+    """Explore also shows marketplace entries without an invocable copy."""
+    merged = available_skills(uid)
+    if len(merged) < model.MAX_LIST_ITEMS:
+        names = {s.name for s in merged}
+        shared = shared_skills()
+        for n in sorted(shared):
+            if len(merged) >= model.MAX_LIST_ITEMS:
+                break
+            if n not in names:
+                merged.append(shared[n])
+    return merged
 
 
 def resolve_skill(uid: str, name: str) -> Optional[model.Skill]:

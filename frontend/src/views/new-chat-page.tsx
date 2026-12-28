@@ -1,10 +1,12 @@
 "use client";
 
-import {PromptSuggestion} from "@heroui-pro/react";
+import {ArrowUpRight, Bulb, Comment, Folder, Clock} from "@gravity-ui/icons";
+import {Button, Popover} from "@heroui/react";
 import {useRouter, useSearchParams} from "next/navigation";
 import {Suspense, useEffect, useState} from "react";
 
 import {ChatComposer} from "../components/chat-composer";
+import {chatStrings} from "../i18n/strings";
 import {SUGGESTED_PROMPTS} from "../data/chat";
 import {useCortex} from "../lib/cortex-context";
 import {setPendingChat} from "../lib/pending-chat";
@@ -18,7 +20,7 @@ const FALLBACK_SUGGESTIONS: Suggestion[] = SUGGESTED_PROMPTS.map((text, i) => ({
   text,
 }));
 
-/** Small tag above a prompt explaining where the suggestion came from. */
+/** Label above a prompt explaining where the suggestion came from. */
 const KIND_LABELS: Record<Suggestion["kind"], string | null> = {
   habit: "按当前时段",
   generic: null,
@@ -30,11 +32,12 @@ function NewChatInner() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const {touchThread} = useCortex();
-  const [suggestion, setSuggestion] = useState<string | null>(null);
+  const [suggestion, setSuggestion] = useState<{text: string; seq: number} | null>(null);
+  const [isOpen, setIsOpen] = useState(false);
   const [suggestions, setSuggestions] = useState<Suggestion[]>(FALLBACK_SUGGESTIONS);
 
   // Personalized starters from the backend (recent conversations, workspace
-  // files, time-of-day habit). Any failure keeps the static grid.
+  // files, time-of-day habit). Any failure keeps the fallback list.
   useEffect(() => {
     let alive = true;
     workspaceApi
@@ -53,10 +56,11 @@ function NewChatInner() {
   // Shared / library / explore links land here with ?prompt=...
   const urlPrompt = searchParams.get("prompt");
   // A suggestion picked by the user wins over the URL prompt.
-  const prefill = suggestion ?? urlPrompt;
+  const prefill = suggestion?.text ?? urlPrompt;
 
   const fillSuggestion = (text: string) => {
-    setSuggestion(text);
+    setIsOpen(false);
+    setSuggestion((previous) => ({text, seq: (previous?.seq ?? 0) + 1}));
   };
 
   const handleSubmit = (text: string, files: File[]) => {
@@ -68,47 +72,55 @@ function NewChatInner() {
     router.push(`/${id}`);
   };
 
-  return (
-    <div className="flex h-[calc(100svh-var(--chat-navbar-height,56px))] flex-col overflow-hidden">
-      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
-        <div className="mx-auto flex min-h-full w-full max-w-[calc(25%_+_535.5px)] flex-col justify-center px-4 py-10">
-          <PromptSuggestion>
-            <PromptSuggestion.Header>
-              <PromptSuggestion.Title>你想做什么？</PromptSuggestion.Title>
-              <PromptSuggestion.Description>
-                提出问题，或从下面的建议开始——建议会结合你的历史会话和工作区动态生成。Cortex
-                会在你的隔离工作区里执行命令、读写文件、联网搜索。
-              </PromptSuggestion.Description>
-            </PromptSuggestion.Header>
-            <PromptSuggestion.Items>
-              {suggestions.map((s) => (
-                <PromptSuggestion.Item key={s.id} onPress={() => fillSuggestion(s.text)}>
-                  <span className="flex min-w-0 flex-col items-start gap-1">
-                    {KIND_LABELS[s.kind] ? (
-                      <span className="text-muted text-[11px] leading-none font-medium tracking-wider">
-                        {KIND_LABELS[s.kind]}
-                      </span>
-                    ) : null}
-                    <span className="min-w-0 text-wrap-pretty">{s.text}</span>
-                  </span>
-                </PromptSuggestion.Item>
-              ))}
-            </PromptSuggestion.Items>
-          </PromptSuggestion>
-        </div>
-      </div>
+  const starters = (
+    <Popover isOpen={isOpen} onOpenChange={setIsOpen}>
+      <Button variant="ghost" className="cortex-shortcut">
+        <Bulb aria-hidden className="size-4" />推荐任务
+      </Button>
+      <Popover.Content placement="bottom" offset={8}>
+        <Popover.Dialog aria-label="推荐任务" className="max-h-[min(42svh,360px)] w-96 max-w-[90vw] overflow-y-auto p-2">
+          {suggestions.map((s) => {
+            const Icon = {habit: Clock, workspace: Folder, recent: Comment, generic: ArrowUpRight}[s.kind];
+            return (
+              <button
+                key={s.id}
+                type="button"
+                className="hover:bg-default focus-visible:outline-focus flex w-full cursor-pointer items-start gap-3 rounded-xl p-3 text-left text-[14px] leading-6"
+                onClick={() => fillSuggestion(s.text)}
+              >
+                <Icon aria-hidden className="text-muted mt-1 size-4 shrink-0" />
+                <span className="min-w-0 wrap-anywhere">
+                  {KIND_LABELS[s.kind] && (
+                    <span className="text-muted mb-1 block text-xs">{KIND_LABELS[s.kind]}</span>
+                  )}
+                  {s.text}
+                </span>
+              </button>
+            );
+          })}
+        </Popover.Dialog>
+      </Popover.Content>
+    </Popover>
+  );
 
-      <div className="bg-background shrink-0 px-4 pb-4 pt-3">
-        <div className="mx-auto w-full max-w-[calc(25%_+_535.5px)]">
-          <ChatComposer
-            className="w-full"
-            prefill={prefill}
-            status="ready"
-            onSubmit={handleSubmit}
-            onStop={() => undefined}
-          />
-        </div>
+  return (
+    <div className="@container flex h-full min-h-0 flex-col overflow-y-auto overscroll-contain px-4">
+      <div className="mx-auto flex w-full max-w-[740px] flex-1 flex-col justify-center py-8 [@media(min-height:660px)]:pb-28">
+        <h1 className="mb-7 text-center text-[25px] font-medium tracking-tight @lg:mb-8 @lg:text-[31px]">
+          今天想完成什么？
+        </h1>
+        <ChatComposer
+          className="w-full"
+          placeholder="给 Cortex 发送消息"
+          prefill={prefill}
+          prefillSeq={suggestion?.seq}
+          starters={starters}
+          status="ready"
+          onSubmit={handleSubmit}
+          onStop={() => undefined}
+        />
       </div>
+      <p className="text-muted pb-3 text-center text-xs">{chatStrings.disclaimer}</p>
     </div>
   );
 }

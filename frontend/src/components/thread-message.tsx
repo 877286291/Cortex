@@ -4,7 +4,7 @@ import {Clock, File as FileIcon, Folder as FolderIcon, MagicWand} from "@gravity
 
 import {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from "react";
 
-import type {ChatMessage, ChatMessageReasoning, ChatMessageSource} from "../data/chat";
+import type {ChatMessage, ChatMessageFile, ChatMessageReasoning, ChatMessageSource} from "../data/chat";
 
 import {
   ChainOfThought,
@@ -14,11 +14,12 @@ import {
   ChatSources,
   Reasoning,
   TextShimmer,
+  useAppLayout,
 } from "@heroui-pro/react";
 import {Markdown} from "./chat-markdown";
 
 import {chatStrings, formatDuration} from "../i18n/strings";
-import {ensureWorkspaceEntries, resolveFileRef, useWorkspaceEntries, type FileRef} from "../lib/workspace-refs";
+import {resolveFileRef, useWorkspaceEntries, type FileRef} from "../lib/workspace-refs";
 import {useOpenWorkspacePreview} from "../lib/workspace-preview";
 
 import {ChatAttachmentList} from "./chat-attachment-list";
@@ -52,7 +53,7 @@ export interface ThreadMessageProps {
 //
 // `@` refs are resolved against the known workspace entries the same way the
 // composer's tokenizer does, so directory names containing spaces chip
-// correctly. The bubble pulls the tree in itself (ensureWorkspaceEntries) so
+// correctly. The bubble can request the shared workspace index itself so
 // it never depends on a sibling composer; while entries are still empty
 // (first paint) a `@` ref still chips over its raw extent rather than
 // degrading to plain text.
@@ -120,13 +121,7 @@ function parseUserText(text: string, entries: readonly FileRef[]): UserTextSegme
 
 /** A user bubble with `/skill` and `@file` tokens rendered as chips. */
 function UserMessageText({text}: {text: string}) {
-  const entries = useWorkspaceEntries();
-  // The bubble must not depend on a sibling composer having loaded the tree:
-  // on replay / first paint the shared cache can be empty, which would leave
-  // `@` refs unresolved. Pull the tree in (idempotent + deduped) so they chip.
-  useEffect(() => {
-    if (!entries.length) ensureWorkspaceEntries();
-  }, [entries.length]);
+  const {entries} = useWorkspaceEntries();
   // A user bubble re-renders on every SSE token of the reply below it — the
   // token scan is cheap, but keep it out of the render path anyway.
   const segments = useMemo(() => parseUserText(text, entries), [text, entries]);
@@ -134,8 +129,6 @@ function UserMessageText({text}: {text: string}) {
     <>
       {segments.map((seg, i) => {
         if (seg.kind === "skill") {
-          // Same accent the composer's skill token uses (--accent-soft / --accent):
-          // a plain gray wash read as "no color" next to the input box chips.
           return (
             <span
               key={i}
@@ -147,12 +140,10 @@ function UserMessageText({text}: {text: string}) {
           );
         }
         if (seg.kind === "file") {
-          // Success-green, matching the composer's @reference token and the
-          // workspace tree's file icons.
           return (
             <span
               key={i}
-              className="bg-[var(--success-soft)] text-[var(--success-soft-foreground)] inline-flex max-w-full items-center gap-1 rounded-md px-1.5 py-0.5 align-baseline"
+              className="border-border bg-surface text-foreground inline-flex border max-w-full items-center gap-1 rounded-md px-1.5 py-0.5 align-baseline"
               title={seg.text}
             >
               {seg.isDir ? (
@@ -268,7 +259,7 @@ function RunTiming({startedAt, endedAt}: {startedAt: number; endedAt?: number}) 
 
   const label = formatDuration(Math.max(0, (endedAt ?? now) - startedAt));
   return (
-    <div className="text-muted mt-1.5 flex items-center gap-1.5 text-xs tabular-nums">
+    <div className="text-muted mt-2 flex items-center gap-1.5 text-xs tabular-nums">
       <Clock className="size-3.5 shrink-0" />
       <span>{endedAt == null ? chatStrings.run.running(label) : chatStrings.run.elapsed(label)}</span>
     </div>
@@ -311,6 +302,36 @@ function useSampledText(text: string, intervalMs = 250): string {
 function StreamingMarkdown({text}: {text: string}) {
   const sampled = useSampledText(text);
   return <Markdown>{sampled}</Markdown>;
+}
+
+function DeliveryCard({file}: {file: ChatMessageFile}) {
+  const openPreview = useOpenWorkspacePreview();
+  const layout = useAppLayout();
+  const {version, artifactId, temporaryDays} = file;
+  return (
+    <button
+      type="button"
+      title={file.path}
+      onClick={() => {
+        openPreview?.(file.path, version ? {version, artifactId} : undefined);
+        layout?.setAsideOpen(true);
+      }}
+      className="border-border bg-surface hover:border-[var(--cortex-ink)] inline-flex max-w-full cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 text-left transition-colors"
+    >
+      <FileIcon className="size-4 shrink-0 text-[var(--cortex-ink)]" />
+      <span className="min-w-0">
+        <span className="block truncate font-mono text-sm">{file.name}</span>
+        <span className="text-muted block text-xs">
+          {version ? `归档版本 v${version}` : temporaryDays
+            ? `临时文件 · 修改满 ${temporaryDays} 天后可能清理`
+            : "工作区当前文件"}
+        </span>
+        {file.archiveError && (
+          <span className="text-warning block text-xs">未归档 · {file.archiveError}</span>
+        )}
+      </span>
+    </button>
+  );
 }
 
 function ThreadMessageInner({message, onRegenerate, onEdit, tight}: ThreadMessageProps) {
@@ -361,17 +382,13 @@ function ThreadMessageInner({message, onRegenerate, onEdit, tight}: ThreadMessag
     [completedText],
   );
 
-  // Clicking a file in this reply's generated-file list opens it in the
-  // preview aside (provided by ChatShell; null outside the chat shell).
-  const openPreview = useOpenWorkspacePreview();
-
   // A streaming block that has produced no visible content yet (a
   // whitespace-only preamble turn between tool calls) and is not the tail
   // "live" message would render as a zero-height ghost — skip it entirely so
   // it can't stack a duplicate dots row or an extra gap between real blocks.
   if (
     message.status === "streaming" && !message.live &&
-    !message.text?.trim() && !message.reasoning
+    !message.text?.trim() && !message.reasoning && !message.fileGroup && !message.sourceGroup
   ) {
     return null;
   }
@@ -393,7 +410,7 @@ function ThreadMessageInner({message, onRegenerate, onEdit, tight}: ThreadMessag
         {message.attachments?.length ? (
           <ChatAttachmentList attachments={message.attachments} className="mb-2" />
         ) : null}
-        <ChatMessagePrimitive.Bubble>
+        <ChatMessagePrimitive.Bubble className="cortex-question">
           <ChatMessagePrimitive.Content>
             <UserMessageText text={userText} />
           </ChatMessagePrimitive.Content>
@@ -436,7 +453,7 @@ function ThreadMessageInner({message, onRegenerate, onEdit, tight}: ThreadMessag
         src={message.avatar?.src}
       />
 
-      <ChatMessagePrimitive.Body>
+      <ChatMessagePrimitive.Body className="cortex-answer">
         {reasoning ? (
           // Controlled (isExpanded): the card follows the data-driven default
           // (expanded while thinking, collapsed once the answer starts / the
@@ -445,6 +462,7 @@ function ThreadMessageInner({message, onRegenerate, onEdit, tight}: ThreadMessag
           // collapse-on-complete don't fight our state — `onExpandedChange`
           // then fires ONLY on a real user click.
           <Reasoning
+            className="cortex-trace"
             autoExpand={false}
             isExpanded={reasoningExpanded}
             key={message.id}
@@ -462,6 +480,9 @@ function ThreadMessageInner({message, onRegenerate, onEdit, tight}: ThreadMessag
                   )
                 }
               </Reasoning.Label>
+              {reasoning.growing !== undefined && (
+                <span className="text-muted text-xs tabular-nums">{reasoning.steps.length} 步</span>
+              )}
               <Reasoning.Indicator />
             </Reasoning.Trigger>
             <Reasoning.Content>
@@ -503,48 +524,37 @@ function ThreadMessageInner({message, onRegenerate, onEdit, tight}: ThreadMessag
           </>
         ) : null}
 
+        {message.status !== "streaming" ? completedBody : null}
+
+        {message.sourceGroup ? (
+          <ChatSources defaultExpanded={false}>
+            <ChatSources.Trigger>{message.sourceGroup.label}</ChatSources.Trigger>
+            <ChatSources.Content>
+              <ChatSources.List>
+                {message.sourceGroup.sources.map((source, index) =>
+                  renderSource(
+                    source,
+                    source.sourceType === "url"
+                      ? `${source.url}-${index}`
+                      : `${source.title}-${index}`,
+                  ),
+                )}
+              </ChatSources.List>
+            </ChatSources.Content>
+          </ChatSources>
+        ) : null}
+        {message.fileGroup && message.fileGroup.files.length > 0 ? (
+          <div className="mt-3">
+            <div className="text-muted mb-1.5 text-xs">{message.fileGroup.label}</div>
+            <div className="flex flex-wrap gap-1.5">
+              {message.fileGroup.files.map((file) => (
+                <DeliveryCard key={file.path} file={file} />
+              ))}
+            </div>
+          </div>
+        ) : null}
         {message.status !== "streaming" ? (
           <>
-            {completedBody}
-
-            {message.sourceGroup ? (
-              <ChatSources defaultExpanded={false}>
-                <ChatSources.Trigger>{message.sourceGroup.label}</ChatSources.Trigger>
-                <ChatSources.Content>
-                  <ChatSources.List>
-                    {message.sourceGroup.sources.map((source, index) =>
-                      renderSource(
-                        source,
-                        source.sourceType === "url"
-                          ? `${source.url}-${index}`
-                          : `${source.title}-${index}`,
-                      ),
-                    )}
-                  </ChatSources.List>
-                </ChatSources.Content>
-              </ChatSources>
-            ) : null}
-
-            {message.fileGroup && message.fileGroup.files.length > 0 ? (
-              <div className="mt-3">
-                <div className="text-muted mb-1.5 text-xs">{message.fileGroup.label}</div>
-                <div className="flex flex-wrap gap-1.5">
-                  {message.fileGroup.files.map((file) => (
-                    <button
-                      key={file.path}
-                      type="button"
-                      title={file.path}
-                      onClick={() => openPreview?.(file.path)}
-                      className="bg-[var(--success-soft)] text-[var(--success-soft-foreground)] inline-flex max-w-full cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 transition-opacity hover:opacity-80"
-                    >
-                      <FileIcon className="size-3.5 shrink-0" />
-                      <span className="truncate font-mono text-sm">{file.name}</span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-            ) : null}
-
             {runTiming}
 
             {message.actions ? (

@@ -1,0 +1,499 @@
+--- b/agents/calculation.py
++++ /dev/null
+@@ -1,172 +0,0 @@
+-"""Verify explicit, unfiltered CSV group sums before committing a generated table."""
+-from __future__ import annotations
+-
+-import asyncio
+-import csv
+-import io
+-import re
+-from decimal import Decimal, localcontext
+-from pathlib import PurePosixPath
+-
+-from .. import files, identity
+-
+-_GROUP = re.compile(r"(?:按|按列|group by\s+)\s*[`'\"“]?([\w-]+?)[`'\"”]?\s*(?:分组)?\s*"
+-                    r"(?:汇总|合计|求和|sum)\s*[`'\"“]?([\w-]+)", re.I)
+-_FILE = re.compile(r"[\w./-]+\.csv\b", re.I | re.ASCII)
+-_OUTPUT = re.compile(r"写入|写到|保存到|输出到|导出到|\b(?:write|save|export) (?:to )?", re.I)
+-_FILTER = re.compile(r"筛选|过滤|排除|仅|只[算计取]|去重|忽略|不含|平均|四舍五入|换算|"
+-                     r"\b(?:where|only|exclude|filter|round|distinct|average)\b", re.I)
+-_NUMBER = re.compile(r"[+-]?\d{1,24}(?:\.\d{1,12})?")
+-
+-
+-def _table(body, key, value, *, output=False):
+-    """Return None for unsupported input, never infer a zero from missing data."""
+-    rows = csv.DictReader(io.StringIO(body.lstrip("\ufeff")), strict=True)
+-    names = rows.fieldnames or []
+-    if names.count(key) != 1 or names.count(value) != 1:
+-        return None
+-    result = {}
+-    with localcontext() as ctx:
+-        ctx.prec = 50
+-        for row in rows:
+-            k, n = row[key], (row[value] or "").strip()
+-            if not k or not _NUMBER.fullmatch(n) or None in row or (output and k in result):
+-                return None
+-            result[k] = result.get(k, Decimal(0)) + Decimal(n)
+-    return result
+-
+-
+-class GroupSum:
+-    def __init__(self, sources, target, key, value):
+-        self.sources = sources
+-        self.target = target
+-        self.key, self.value = key, value
+-        self.snapshots = {}
+-        self.checked = self.blocked = 0
+-
+-    @classmethod
+-    def parse(cls, text, previous=""):
+-        if re.search(r"同样规则|相同规则|原规则|same rules?", text, re.I) and not _FILE.search(text):
+-            if _FILTER.search(text) or not re.search(r"更新|重新|重算|update|recompute", text, re.I):
+-                return None
+-            text = previous
+-        if len(text) > 4096:
+-            return None
+-        split = _OUTPUT.split(text)
+-        group = _GROUP.search(text) if len(split) == 2 else None
+-        if not group or _FILTER.search(text):
+-            return None
+-        sources, targets = [list(map(PurePosixPath, _FILE.findall(part))) for part in split]
+-        if (not 1 <= len(sources) <= 8 or len(targets) != 1 or targets[0] in sources
+-                or len(set(sources)) != len(sources) or group[1] == group[2]):
+-            return None
+-        return cls(set(sources), targets[0], *group.groups())
+-
+-    def totals(self):
+-        if self.snapshots.keys() != self.sources:
+-            return None
+-        totals = {}
+-        with localcontext() as ctx:
+-            ctx.prec = 50
+-            for _, part in self.snapshots.values():
+-                for key, n in part.items():
+-                    totals[key] = totals.get(key, Decimal(0)) + n
+-        return totals
+-
+-    def observe(self, data):
+-        path = PurePosixPath(data["path"].strip())
+-        if path not in self.sources:
+-            return data
+-        self.snapshots.pop(path, None)
+-        if (data.get("truncated") or data.get("notice") or data.get("startLine") != 1
+-                or data.get("size", 0) > files.MAX_READ_BYTES):
+-            return data
+-        body = "\n".join(line.partition("| ")[2] for line in data["content"].split("\n"))
+-        try:
+-            part = _table(body, self.key, self.value)
+-        except csv.Error:
+-            return data
+-        if part is None:
+-            return data
+-        self.snapshots[path] = body, part
+-        totals = self.totals()
+-        if totals and len(totals) <= 32 and sum(map(len, totals)) < 512:
+-            return {**data, "groupSum": {k: str(n) for k, n in totals.items()}}
+-        return data
+-
+-    def validate(self, content):
+-        totals = self.totals()
+-        if totals is None:
+-            raise ValueError("请先完整读取所有源表，确认分组列、数值列及数据格式，再生成汇总表。")
+-        uid = identity.workspace_id()
+-        for path, (body, _) in self.snapshots.copy().items():
+-            with files.resolve_in_workspace(uid, str(path)).open('rb') as src:
+-                if src.read(files.MAX_READ_BYTES + 1) != body.encode():
+-                    raise ValueError("源表已变化，请重新读取再汇总。")
+-        self.checked += 1
+-        try:
+-            actual = _table(content, self.key, self.value, output=True)
+-        except csv.Error:
+-            actual = None
+-        if actual != totals:
+-            self.blocked += 1
+-            mismatch = [(k, str(n)) for k, n in totals.items() if not actual or actual.get(k) != n]
+-            raise ValueError(f"分组求和不符，未写入。检查重复行、额外组及缺失组。应有 {len(totals)} 组，"
+-                             f"差异示例（组名、正确合计）{str(mismatch[:5])[:400]}")
+-
+-    def bind(self, tools):
+-        # Copies retain the original validation schemas. No shared global tool is changed.
+-        original = {t.name: t.coroutine for t in tools if t.name in {"read", "write", "edit"}}
+-
+-        async def read(**kwargs):
+-            return self.observe(await original["read"](**kwargs))
+-
+-        async def write(path, content):
+-            if PurePosixPath(path.strip()) == self.target:
+-                await asyncio.to_thread(self.validate, content)
+-            return await original["write"](path=path, content=content)
+-
+-        async def edit(path, **kwargs):
+-            if PurePosixPath(path.strip()) != self.target:
+-                return await original["edit"](path=path, **kwargs)
+-            return await asyncio.to_thread(files.edit_text_file, identity.workspace_id(), path,
+-                                           **kwargs, validate=self.validate)
+-
+-        wrappers = {"read": read, "write": write, "edit": edit}
+-        return [t.model_copy(update={"coroutine": wrappers[t.name]}) if t.name in wrappers else t for t in tools]
+-
+-
+-class ExactAnswer:
+-    """Check an unambiguous arithmetic query only when the reply is a bare number."""
+-
+-    def __init__(self, value):
+-        self.value = value
+-
+-    def verify(self, text):
+-        answer = text.strip()
+-        if _NUMBER.fullmatch(answer) and Decimal(answer) != self.value:
+-            return format(self.value, 'f')
+-        return text
+-
+-
+-def exact_answer(text):
+-    # Bounded grammar. No evaluation of user-supplied Python or approximate division.
+-    if len(text) > 160:
+-        return None
+-    request = re.fullmatch(r"(?:请)?(?:计算|算一下|calculate)\s*([0-9. +*×−-]+?)"
+-                           r"(?:[，,。 ]*(?:只(?:给|要|返回|输出)(?:结果|数字)|number only))?[。？? ]*",
+-                           text.strip(), re.I)
+-    if not request:
+-        return None
+-    expr = request[1].replace("×", "*").replace("−", "-")
+-    if not re.fullmatch(r"\d+(?:\.\d+)?(?: *[+*-] *\d+(?:\.\d+)?)+", expr):
+-        return None
+-    with localcontext() as ctx:
+-        ctx.prec = 180
+-        value = Decimal(0)
+-        for term in expr.replace("-", "+-").split("+"):
+-            product = Decimal(1)
+-            for factor in term.split("*"):
+-                product *= Decimal(factor.replace(' ', ''))
+-            value += product
+-        return ExactAnswer(value)
+--- b/agents/coordinator.py
++++ a/agents/coordinator.py
+@@ -36,7 +36,6 @@
+ from ..tools import coordinator_tools
+ from ..tools.reuse import ReadCache
+ from .auto_memory import fire_auto_remember
+-from .calculation import GroupSum, exact_answer
+ from .context_compression import compact_messages, last_user_text, record_turn
+ from .prompts import build_prompt
+ from .thinking import resolve_thinking
+@@ -412,7 +411,6 @@
+     full = [system, *lc_msgs]
+     compacted = await compact_messages(full, thread_id)
+     check = TurnCheck(request_text, recent, compressed=compacted is not full)
+-    expected_number = exact_answer(request_text)
+     if note := check.note():
+         compacted[0] = SystemMessage(content=compacted[0].content + note)
+ 
+@@ -421,9 +419,6 @@
+     # the agent can fix the call and continue, instead of the exception
+     # escaping the graph and killing the whole run mid-stream.
+     model, registry = routed_model(llm.main_model(), coordinator_tools(), request_text, skill_note, carry=check.carry)
+-    calculation = GroupSum.parse(request_text, last_user_text(lc_msgs[:-1]))
+-    if calculation:
+-        registry = calculation.bind(registry)
+     tools = ToolNode(registry, handle_tool_errors=_tool_error_message)
+     graph = create_react_agent(model, tools, prompt=model_messages)
+ 
+@@ -507,10 +502,6 @@
+         md["reasoningEndedAt"] = int(time.time() * 1000)
+         # Whole-run timing (see run_started_ms): the client's "耗时" indicator.
+         md["reusedToolCalls"] = cache.hits
+-        md["toolLoopStopped"] = getattr(model, "loop_stopped", False)
+-        if calculation:
+-            md["calculationChecks"] = calculation.checked
+-            md["calculationMismatches"] = calculation.blocked
+         md["operationRetry"] = state.get("operation_retry", False)
+         md["runStartedAt"] = run_started_ms
+         md["runEndedAt"] = md["reasoningEndedAt"]
+@@ -599,16 +590,11 @@
+                 content = getattr(chunk, "content", "")
+                 if isinstance(content, list):
+                     content = _content_of(content)
++                if not isinstance(content, str) or not content:
++                    continue
++                # Hold only replies that still lack required evidence. Reasoning,
++                # tool events and ordinary text continue to stream immediately.
+                 if check.pending:
+-                    # A tool-call delta confirms a preamble, not the final answer.
+-                    # Flush a short plan while the provider still generates arguments.
+-                    prefix = state.get("plan", "") + (content if isinstance(content, str) else "")
+-                    state["plan"] = prefix[:101]
+-                    if (state["text_id"] is not None or not getattr(chunk, "tool_call_chunks", None)
+-                            or not check.safe_plan(prefix)):
+-                        continue
+-                    content = prefix
+-                if not isinstance(content, str) or not content or expected_number is not None:
+                     continue
+                 if state["text_id"] is None:
+                     state["text_id"] = _fid()
+@@ -624,13 +610,10 @@
+                 text = getattr(out, "content", "") or ""
+                 if isinstance(text, list):
+                     text = _content_of(text)
+-                state["plan"] = ""
+-                if expected_number is not None and text and not getattr(out, "tool_calls", None):
+-                    text = expected_number.verify(text)
+                 if check.pending and text:
+                     if getattr(out, "tool_calls", None):
+-                        if not check.safe_plan(text):
+-                            text = ""
++                        # Do not present a speculative preamble as a completed action.
++                        text = ""
+                     elif check.unsupported(text):
+                         if (not check.attempted and not check.rejected and not state.get("operation_retry")
+                                 and not state.get("empty_retry")):
+@@ -648,8 +631,7 @@
+                 if state["text_id"] is not None:
+                     yield _text_end()
+                     state["text_id"] = None
+-                if not getattr(out, "tool_calls", None):
+-                    state["final_text"] = text or state["final_text"]
++                state["final_text"] = text or state["final_text"]
+                 # A model output with neither text nor tool calls ends the
+                 # ReAct loop having given the user NOTHING — the run would
+                 # "succeed" with a silent empty turn (no answer, and the
+--- b/agents/prompts.py
++++ a/agents/prompts.py
+@@ -11,7 +11,7 @@
+ 
+ # 何时调用工具
+ - 已有材料足够时直接回答。复用有效结果，仅为补充证据或执行操作调用工具。缺少工具先用 load_tools 按组补载。
+-- 独立查询并行，有依赖、同资源修改或同浏览器操作串行。依据本轮成功结果确认操作，不能用口头答复代替实际修改。要求重读或数据已变时先读最新源文件，汇总核对所有行及重复键，优先采用 groupSum。
++- 独立查询并行，有依赖、同资源修改或同浏览器操作串行。依据本轮成功结果确认操作，不能用口头答复代替实际修改。用户要求重读或数据已变时，先读最新源文件再操作。
+ - 仅需今天的日期或星期时用下方服务器时间。日期运算、时区转换或精确时间用 date，单位换算用 unit，算术用 calculator。
+ - 时效性事实用 webSearch。已有网址或摘要缺少关键信息时用 fetchWeb。多角度交叉核实用 domain_search。离线摘要不能证明最新情况。
+ - 缺少历史信息用 conversation_search 检索简短关键词。仅在用户明确要求记住、更正、删除或列出记忆时用 userMemory，普通事实会自动记录。
+@@ -42,7 +42,7 @@
+     if project := identity.project():
+         context.extend([
+             f"当前项目：{project['name']}。文件、长期记忆和历史检索仅限本项目。",
+-            "项目问题先用一次 project_search（合并相关关键词），逐条引用 [文件名 · 页码或片段](返回的 url)。命中原文充分时直接作答，仅补查缺失信息。"
++            "回答项目资料相关问题前先用 project_search，逐条引用 [文件名 · 页码或片段](返回的 url)。"
+             "没有匹配时明确说明。",
+             f"用户维护的项目说明：{project['notes']}",
+         ])
+--- b/agents/tool_context.py
++++ a/agents/tool_context.py
+@@ -8,8 +8,6 @@
+ from langchain_core.messages import HumanMessage, ToolMessage
+ from langchain_core.tools import tool
+ from langchain_core.utils.function_calling import convert_to_openai_tool
+-
+-from .tool_loop import finish_without_tools, repeating
+ 
+ 
+ @tool
+@@ -128,9 +126,6 @@
+         return model.bind_tools(schemas) if schemas else model
+ 
+     def select(state, runtime):
+-        if repeating(state["messages"]):
+-            select.loop_stopped = True
+-            return finish_without_tools(model)
+         visible = names.copy()
+         for message in reversed(state["messages"]):
+             if isinstance(message, HumanMessage):
+@@ -143,5 +138,4 @@
+                 visible.update(available.intersection(_CATALOG[group]))
+         return bind(frozenset(visible))
+ 
+-    select.loop_stopped = False
+     return select, registry
+--- b/agents/tool_loop.py
++++ /dev/null
+@@ -1,50 +0,0 @@
+-"""Detect repeated model/tool cycles without suppressing changed results or new work."""
+-from __future__ import annotations
+-
+-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+-from langchain_core.runnables import RunnableLambda
+-
+-
+-def _rounds(messages):
+-    results = {}
+-    for msg in reversed(messages):
+-        if isinstance(msg, HumanMessage):
+-            break
+-        if isinstance(msg, ToolMessage):
+-            results[msg.tool_call_id] = msg
+-        if isinstance(msg, AIMessage):
+-            if not msg.tool_calls:
+-                break
+-            batch = []
+-            for call in msg.tool_calls:
+-                result = results.get(call["id"])
+-                if result is None:
+-                    return
+-                content = result.content
+-                # New artifact IDs and versions do not imply changed file contents.
+-                if result.status != "error" and call["name"] == "write":
+-                    content = None
+-                batch.append((call["name"], call["args"], result.status, content))
+-            yield batch
+-            results.clear()
+-
+-
+-def repeating(messages):
+-    recent = []
+-    for batch in _rounds(messages):
+-        recent.append(batch)
+-        if len(recent) % 3 == 0:
+-            n = len(recent) // 3
+-            if recent[:n] == recent[n:2*n] == recent[2*n:]:
+-                return True
+-        if len(recent) == 12:
+-            break
+-    return False
+-
+-
+-def finish_without_tools(model):
+-    def finish(messages):
+-        return [*messages, HumanMessage(content=(
+-            "相同操作和结果已循环出现。停止调用工具，仅根据已有的成功结果答复原请求，"
+-            "如实说明尚未完成或无法核实的部分。"))]
+-    return RunnableLambda(finish) | model
+--- b/agents/tool_results.py
++++ a/agents/tool_results.py
+@@ -31,41 +31,8 @@
+     return _json(data)
+ 
+ 
+-def _deduplicate(name, data, seen):
+-    # Sources only refer to earlier messages in this exact model request.
+-    if name == "project_search" and isinstance(data, dict) and not data.get("error"):
+-        items = data.get("hits")
+-        fields = ("url", "path", "location", "text")
+-    elif name == "webSearch" and isinstance(data, list):
+-        items = data
+-        fields = ("url", "source", "title", "snippet")
+-    elif name == "fetchWeb" and isinstance(data, dict) and data.get("ok") and data.get("content"):
+-        key = (name, data.get("finalUrl") or data.get("url"), data["content"])
+-        if key in seen:
+-            data["content"] = "同本轮前文已返回的原文"
+-        seen.add(key)
+-        return
+-    else:
+-        return
+-    if not isinstance(items, list):
+-        return
+-    keep = []
+-    for item in items:
+-        if not isinstance(item, dict) or not all(isinstance(item.get(f), str) for f in fields):
+-            keep.append(item)
+-            continue
+-        key = (name, *(item[f] for f in fields))
+-        if key not in seen:
+-            keep.append(item)
+-            seen.add(key)
+-    if len(keep) < len(items):
+-        keep.append({"duplicatesInContext": len(items) - len(keep)})
+-        items[:] = keep
+-
+-
+ def model_messages(state):
+     messages = []
+-    seen = set()
+     for msg in state["messages"]:
+         if (isinstance(msg, ToolMessage) and msg.status != "error"
+                 and isinstance(msg.content, str) and msg.content.startswith(("{", "["))):
+@@ -74,7 +41,6 @@
+             except (ValueError, RecursionError):
+                 pass
+             else:
+-                _deduplicate(msg.name, data, seen)
+                 content = _render(msg.name, data)
+                 if len(content) < len(msg.content):
+                     msg = msg.model_copy(update={"content": content})
+--- b/agents/turn_check.py
++++ a/agents/turn_check.py
+@@ -47,7 +47,6 @@
+         self.min_reads = 2 if re.search(r"两[份个张]|\bboth\b", text, re.I) else 1
+         self.carry = set(recent)
+         self.pending = {}
+-        self.plan_allowed = not re.search(r"只(?:列|给|报|答|要|回复|输出)|仅(?:返回|给|答)|不解释|只回答|\bonly\b", text, re.I)
+         self.attempted = False
+         self.rejected = False
+         if compressed or _HISTORY.search(text):
+@@ -76,20 +75,10 @@
+         if "write" in self.pending:
+             self.carry.update(("read", "edit"))
+ 
+-    def safe_plan(self, text):
+-        # Only show a short future action alongside its actual tool call.
+-        return (self.plan_allowed and len(text) <= 100 and not _CLAIM.search(text)
+-                and re.fullmatch(r"(?:我(?:会|将|先|打算)|先|接下来|I(?:'ll| will) )[^。！？!?\n]+[。.！!]?",
+-                                 text.strip(), re.I)
+-                and not re.search(r"已|成功|完毕|完成了|结果是|确认了|\b(?:done|completed|verified)\b", text, re.I))
+-
+     def note(self):
+         if not self.pending:
+             return ""
+-        note = "\n\n本轮核验（限授权范围，信息不足先澄清）：" + "；".join(self.pending.values()) + "。"
+-        if self.plan_allowed:
+-            note += "多步操作可先用一句“我先…”说明具体核对项，随即调用工具。"
+-        return note
++        return "\n\n本轮操作核验（仅限用户授权范围，信息不足先澄清）：" + "；".join(self.pending.values()) + "。"
+ 
+     def observe(self, name, data, error):
+         # Never replay an attempted mutation or bypass an approval denial.
+--- b/files.py
++++ a/files.py
+@@ -221,7 +221,7 @@
+     return result
+ 
+ 
+-def edit_text_file(user_id, rel_path, old_string, new_string, replace_all=False, *, validate=None):
++def edit_text_file(user_id, rel_path, old_string, new_string, replace_all=False):
+     abs_path = resolve_in_workspace(user_id, rel_path)
+     if not abs_path.is_file():
+         raise FileNotFoundError("not found (not a file)")
+@@ -239,8 +239,6 @@
+     if not replace_all and count > 1:
+         raise ValueError(f"old_string appears {count} times; add surrounding context to make it unique, or set replace_all=true")
+     nxt = text.replace(old_string, new_string) if replace_all else text.replace(old_string, new_string, 1)
+-    if validate:
+-        validate(nxt)
+     row = artifacts.write_with_id(user_id, rel_path, nxt.encode("utf8"), "edit", expected=original)
+     return {**delivery_metadata(rel_path, row), "replacements": count if replace_all else 1}
+ 
+--- b/tools/domain_search.py
++++ a/tools/domain_search.py
+@@ -8,7 +8,6 @@
+ from langchain_core.tools import tool
+ 
+ from .web import search_web, fetchWeb
+-from .reuse import reuse
+ 
+ 
+ def _domain_of(url):
+@@ -46,7 +45,7 @@
+ 
+ async def _search_one(query: str) -> list[dict]:
+     try:
+-        return await reuse(("webSearch", query, 6), lambda: search_web(query, 6), ttl=30)
++        return await search_web(query, 6)
+     except Exception:
+         return []
+ 
+--- b/tools/state_tools.py
++++ a/tools/state_tools.py
+@@ -138,11 +138,9 @@
+ async def project_search(query: str, limit: int = 5) -> dict:
+     """Search indexed documents in this project. Cite each source by path, location and URL."""
+     from .. import knowledge
+-    from .reuse import reuse
+     if not identity.project():
+         return {"error": "仅项目会话可以检索知识库"}
+     try:
+-        return await reuse(("project_search", query.strip(), limit),
+-                           lambda: asyncio.to_thread(knowledge.search, identity.workspace_id(), query, limit))
++        return await asyncio.to_thread(knowledge.search, identity.workspace_id(), query, limit)
+     except knowledge.KnowledgeError as exc:
+         return {"error": str(exc)}

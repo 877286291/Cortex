@@ -7,7 +7,7 @@ const LOGIN_PATH = "/login";
 
 // API/proxied paths are handled by the backend's own 401 responses — never
 // redirect a fetch() call to the login page.
-const API_PREFIXES = ["/auth/", "/copilotkit", "/workspace/"];
+const API_PREFIXES = ["/auth/", "/agent/", "/copilotkit", "/workspace/"];
 
 export function proxy(request: NextRequest) {
   const {pathname} = request.nextUrl;

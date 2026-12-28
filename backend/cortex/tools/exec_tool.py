@@ -8,29 +8,21 @@ the whole run. Risk classification lives in cortex/command_safety.
 """
 from __future__ import annotations
 
-from langchain_core.tools import tool
+from typing import Annotated
+
+from langchain_core.tools import InjectedToolCallId, tool
+from pydantic import Field
 
 from .. import approval, command_safety, config, identity
 from ..workspace_sandbox import WorkspaceError, exec_in_workspace
 
 
 @tool
-async def exec(command: str, timeoutMs: int = 20000) -> dict:
-    """Run a shell command (bash) inside the user's own isolated workspace and return its output.
-    Use when the user asks to run commands, inspect their workspace/files, check system info, or
-    run scripts. Working directory is the workspace root. Returns exit code, stdout, stderr.
-    Read-only commands (ls, cat, head, grep, find, git status, python3 --version, ...) run
-    immediately; commands with side effects (writing/deleting files, installing packages,
-    running scripts) require the user's approval in the chat before they run — UNLESS the
-    user turned on 自动授权 in the chat input, in which case every command runs immediately.
-    Never ask the user in plain text whether you may run a command; just run it and let the
-    approval gate decide. Commands are terminated after a timeout (default 20s, max 60s).
-    If the user rejects a command, the result has "rejected": true — do NOT retry it,
-    explain and continue.
-
-    Args:
-        command: The shell command to execute, e.g. "ls -la" or "python3 script.py".
-        timeoutMs: Timeout in milliseconds (default 20000, max 60000).
+async def exec(command: Annotated[str, Field(pattern=r"\S")], timeoutMs: int = 20000,
+               tool_call_id: Annotated[str, InjectedToolCallId] = "") -> dict:
+    """Run bash in the workspace for scripts, tests and commands. Prefer file tools for file access.
+    Returns exitCode, stdout and stderr. Timeout defaults to 20s (max 60s).
+    The platform handles approvals for side effects. If rejected, do not retry or bypass.
     """
     uid = identity.user_id()
     if not uid:
@@ -38,8 +30,7 @@ async def exec(command: str, timeoutMs: int = 20000) -> dict:
     if ("exec" in config.APPROVAL_TOOLS
             and not identity.auto_approve()
             and command_safety.is_gated("exec", {"command": command})):
-        approved = await approval.wait_decision(uid, identity.thread_id(), "exec",
-                                                {"command": command})
+        approved = await approval.wait_decision(uid, identity.thread_id(), tool_call_id, command)
         if not approved:
             return {
                 "command": command,
@@ -50,4 +41,4 @@ async def exec(command: str, timeoutMs: int = 20000) -> dict:
                 "rejected": True,
             }
     timeout = max(1000, min(timeoutMs or 20000, 60000))
-    return await exec_in_workspace(uid, command, timeout)
+    return await exec_in_workspace(identity.workspace_id(), command, timeout)

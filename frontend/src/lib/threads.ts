@@ -11,7 +11,9 @@ import type {CortexUser} from "./api";
  * Thread ids are client-generated and stable across sessions.
  */
 
-const STORAGE_KEY = "cortex.threads.v1";
+const LEGACY_KEY = "cortex.threads.v1";
+const MIGRATION_KEY = "cortex.threads.rebuild";
+const storageKey = (userId: string) => `cortex.threads.v2.${userId}`;
 
 export interface ThreadMeta {
   id: string;
@@ -31,10 +33,10 @@ export function newThreadId(): string {
   return `t-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-export function loadThreadMetas(): ThreadMeta[] {
-  if (typeof window === "undefined") return [];
+export function loadThreadMetas(userId: string): ThreadMeta[] {
+  if (!userId || typeof window === "undefined") return [];
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const raw = window.localStorage.getItem(storageKey(userId));
     if (!raw) return [];
     const parsed = JSON.parse(raw) as ThreadMeta[];
     if (!Array.isArray(parsed)) return [];
@@ -44,12 +46,34 @@ export function loadThreadMetas(): ThreadMeta[] {
   }
 }
 
-export function saveThreadMetas(metas: ThreadMeta[]): void {
-  if (typeof window === "undefined") return;
+export function saveThreadMetas(userId: string, metas: ThreadMeta[]): void {
+  if (!userId || typeof window === "undefined") return;
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(metas.slice(0, 200)));
+    window.localStorage.setItem(storageKey(userId), JSON.stringify(metas.slice(0, 200)));
   } catch {
     /* storage full / private mode — sidebar just won't persist */
+  }
+}
+
+/** V1 mixed all accounts. Only the server knows which conversations are ours. */
+export async function recoverThreadMetas(userId: string, signal: AbortSignal): Promise<ThreadMeta[] | null> {
+  if (!userId || typeof window === "undefined") return null;
+  try {
+    const storage = window.localStorage;
+    if (storage.getItem(LEGACY_KEY) !== null) {
+      storage.removeItem(LEGACY_KEY);
+      // Other users of the same browser will also need one rebuild each.
+      storage.setItem(MIGRATION_KEY, "1");
+    }
+    if (!storage.getItem(MIGRATION_KEY) || storage.getItem(storageKey(userId)) !== null) return null;
+    const response = await fetch("/workspace/me/threads", {signal, cache: "no-store"});
+    if (!response.ok) return null;
+    const data = await response.json();
+    if (signal.aborted || data?.user !== userId || !Array.isArray(data.threads)) return null;
+    return data.threads.map((entry: Omit<ThreadMeta, "modelId">) => ({...entry, modelId: DEFAULT_MODEL_ID}));
+  } catch {
+    // Offline or storage unavailable. Never fall back to the unowned cache.
+    return null;
   }
 }
 

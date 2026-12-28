@@ -1,10 +1,12 @@
 "use client";
 
-import {ArrowUpFromLine, EllipsisVertical, Magnifier} from "@gravity-ui/icons";
-import {Button, Chip, Dropdown, Input, Skeleton} from "@heroui/react";
-import {PromptSuggestion} from "@heroui-pro/react";
-import {useCallback, useEffect, useMemo, useState} from "react";
+import {ArrowUpFromLine, BookOpen, Bulb, Code, EllipsisVertical, FileText, Globe, MagicWand, PencilToLine} from "@gravity-ui/icons";
+import {Dropdown, Skeleton} from "@heroui/react";
+import Link from "next/link";
+import {useCallback, useEffect, useMemo, useState, type ReactNode} from "react";
 
+import {CatalogSearch} from "../components/catalog-search";
+import {SectionPage} from "../components/section-page";
 import {SkillEditDialog} from "../components/skill-edit-dialog";
 import {SkillUploadDialog} from "../components/skill-upload-dialog";
 import {
@@ -12,11 +14,22 @@ import {
   effectiveCategory,
   skillCategoryLabel,
   skillTitle,
+  type SkillCategory,
   type SkillCategoryDef,
 } from "../data/skills";
 import {skillsApi, type SkillInfo} from "../lib/api";
 
 const SKELETON_COUNT = 6;
+const skillGrid = "grid grid-cols-1 gap-4 @xl:grid-cols-2 @4xl:grid-cols-3";
+const SKILL_ICONS: Record<SkillCategory, typeof MagicWand> = {
+  creative: Bulb,
+  research: BookOpen,
+  writing: PencilToLine,
+  productivity: FileText,
+  language: Globe,
+  engineering: Code,
+  other: MagicWand,
+};
 
 type SkillAction = "publish" | "unpublish" | "install" | "uninstall" | "restore" | "delete" | "update" | "edit";
 
@@ -65,16 +78,6 @@ function cardActions(skill: SkillInfo): {label: string; action: SkillAction}[] {
   return [];
 }
 
-/**
- * 技能市场（探索页）。
- *
- * Lists the user's invocable skills (builtin + workspace) as a browsable
- * market, styled with the same `PromptSuggestion` card language as the
- * library page so the two feel like one product. Data comes from the
- * backend (`skillsApi.list()`); display names and categories are assigned on
- * the frontend (see `data/skills.ts`). Clicking a card opens a fresh chat
- * prefilled with the skill's `/<name>` command.
- */
 export function ExplorePage() {
   const [skills, setSkills] = useState<SkillInfo[] | null>(null); // null = loading
   const [error, setError] = useState<string | null>(null);
@@ -177,212 +180,164 @@ export function ExplorePage() {
     return SKILL_CATEGORIES.filter((c) => skills.some((s) => effectiveCategory(s.name, s.category) === c.id));
   }, [skills]);
 
+  // An edit or removal may take away the current category or hide the filters.
+  const activeCategory = presentCategories.length > 1 && presentCategories.some((item) => item.id === category)
+    ? category
+    : "all";
+
   const filtered = useMemo(() => {
     if (!skills) return [] as SkillInfo[];
     const q = query.trim().toLowerCase();
     return skills.filter((s) => {
-      if (category !== "all" && effectiveCategory(s.name, s.category) !== category) return false;
-      if (q && !s.name.toLowerCase().includes(q) && !s.description.toLowerCase().includes(q)) {
-        return false;
-      }
-      return true;
+      if (activeCategory !== "all" && effectiveCategory(s.name, s.category) !== activeCategory) return false;
+      return !q || [s.name, skillTitle(s.name), s.description].some((text) => text.toLowerCase().includes(q));
     });
-  }, [skills, query, category]);
+  }, [skills, query, activeCategory]);
 
   const loading = skills === null && !error;
 
   return (
-    <div className="h-full min-h-0 overflow-y-auto">
-      <div className="mx-auto flex w-full max-w-[960px] flex-col px-4 py-8">
-        {loading ? (
-          <PromptSuggestion variant="card">
-            <PromptSuggestion.Header>
-              <PromptSuggestion.Title>技能市场</PromptSuggestion.Title>
-            </PromptSuggestion.Header>
-            <PromptSuggestion.Items>
-              {Array.from({length: SKELETON_COUNT}).map((_, i) => (
-                <PromptSuggestion.Item key={i}>
-                  <PromptSuggestion.ItemHeader>
-                    <PromptSuggestion.ItemTitle>
-                      <Skeleton className="h-4 w-24" />
-                    </PromptSuggestion.ItemTitle>
-                    <PromptSuggestion.ItemDescription>
-                      <Skeleton className="h-3 w-full" />
-                      <Skeleton className="h-3 w-4/5" />
-                    </PromptSuggestion.ItemDescription>
-                  </PromptSuggestion.ItemHeader>
-                  <PromptSuggestion.ItemFooter>
-                    <PromptSuggestion.ItemTags>
-                      <Skeleton className="h-5 w-14 rounded-full" />
-                    </PromptSuggestion.ItemTags>
-                    <PromptSuggestion.ItemMeta>
-                      <Skeleton className="h-3 w-16" />
-                    </PromptSuggestion.ItemMeta>
-                  </PromptSuggestion.ItemFooter>
-                </PromptSuggestion.Item>
-              ))}
-            </PromptSuggestion.Items>
-          </PromptSuggestion>
-        ) : error ? (
-          <MarketEmpty title="加载失败" body={error} />
-        ) : (
-          <PromptSuggestion variant="card">
-            <PromptSuggestion.Header>
-              <PromptSuggestion.Title>技能市场</PromptSuggestion.Title>
-              <PromptSuggestion.Description>
-                浏览可用技能，点击卡片即可在新对话中调用；在输入框里敲 / 也能快速找到。
-              </PromptSuggestion.Description>
-            </PromptSuggestion.Header>
-
-            {/* Toolbar: search on its own row; category filter + upload below it */}
-            <div className="flex flex-col gap-3">
-              <div className="relative w-full">
-                <Magnifier className="text-muted pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2" />
-                <Input
-                  aria-label="搜索技能"
-                  className="pl-9"
-                  placeholder="搜索技能名称或描述…"
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  variant="secondary"
-                />
-              </div>
-
-              <div className="flex flex-col gap-3 md:flex-row md:items-center">
-              {presentCategories.length >= 2 ? (
-                <div className="-mx-1 flex flex-1 gap-1.5 overflow-x-auto px-1 pb-0.5">
-                  <CategoryChip
-                    active={category === "all"}
-                    label="全部"
-                    onPress={() => setCategory("all")}
-                  />
-                  {presentCategories.map((c) => (
-                    <CategoryChip
-                      key={c.id}
-                      active={category === c.id}
-                      label={c.label}
-                      onPress={() => setCategory(c.id)}
-                    />
-                  ))}
-                </div>
-              ) : (
-                <span className="flex-1" />
-              )}
-
-              <Button
-                className="shrink-0"
-                size="sm"
-                variant="tertiary"
-                onPress={() => setUploadOpen(true)}
-              >
-                <ArrowUpFromLine className="size-4" />
-                <span>上传技能</span>
-              </Button>
-              </div>
+    <SectionPage
+      title="技能市场"
+      compactAction
+      description="选择技能开始对话，也可输入 / 搜索技能。"
+      actions={
+        <button
+          className="cortex-primary"
+          disabled={loading || !!error}
+          type="button"
+          onClick={() => setUploadOpen(true)}
+        >
+          <ArrowUpFromLine aria-hidden className="size-4" />
+          上传技能
+        </button>
+      }
+    >
+      {loading ? (
+        <div className={skillGrid} aria-busy="true" aria-label="正在加载技能">
+          {Array.from({length: SKELETON_COUNT}, (_, i) => (
+            <div className="cortex-panel space-y-4 p-5" key={i}>
+              <Skeleton className="h-9 w-2/3" />
+              <Skeleton className="h-4 w-full" />
+              <Skeleton className="h-4 w-4/5" />
+              <Skeleton className="h-5 w-16" />
             </div>
-
-            {notice ? (
-              <p
-                className={
-                  notice.kind === "err" ? "text-danger text-sm" : "text-foreground text-sm"
-                }
-              >
-                {notice.text}
-              </p>
-            ) : null}
-
-            {filtered.length === 0 ? (
-              <MarketEmpty
-                title={skills && skills.length ? "没有匹配的技能" : "还没有技能"}
-                body={
-                  skills && skills.length
-                    ? "换个关键词或分类再试试。"
-                    : "在对话里让 Cortex 帮你把常用流程沉淀成技能，或点「上传技能」导入现成的技能文件，它们会出现在这里。"
-                }
-              />
-            ) : (
-              <PromptSuggestion.Items>
-                {filtered.map((skill) => {
-                  const actions = cardActions(skill);
-                  return (
-                    <PromptSuggestion.Item
-                      key={`${skill.source}:${skill.name}`}
-                      href={`/new?prompt=${encodeURIComponent(`/${skill.name} `)}`}
-                    >
-                      <PromptSuggestion.ItemHeader>
-                        <PromptSuggestion.ItemTitle>{skillTitle(skill.name)}</PromptSuggestion.ItemTitle>
-                        <PromptSuggestion.ItemDescription>
-                          <span className="text-muted line-clamp-3">{skill.description}</span>
-                        </PromptSuggestion.ItemDescription>
-                      </PromptSuggestion.ItemHeader>
-                      <PromptSuggestion.ItemFooter>
-                        <PromptSuggestion.ItemTags>
-                          <Chip size="sm" variant="soft">
-                            {skillCategoryLabel(effectiveCategory(skill.name, skill.category))}
-                          </Chip>
-                          {skill.source === "custom" ? (
-                            <Chip size="sm" color="accent" variant="soft">
-                              我的
-                            </Chip>
-                          ) : skill.source === "installed" ? (
-                            <Chip size="sm" variant="soft">
-                              已安装
-                            </Chip>
-                          ) : skill.source === "shared" ? (
-                            <Chip size="sm" variant="soft">
-                              共享
-                            </Chip>
-                          ) : null}
-                        </PromptSuggestion.ItemTags>
-                        <PromptSuggestion.ItemMeta>
-                          <span className="flex min-w-0 items-center gap-2">
-                            <span className="truncate font-mono">/{skill.name}</span>
-                            {skill.source === "shared" && !skill.mine && skill.publisher ? (
-                              <span className="text-muted shrink-0 text-xs">来自 {skill.publisher}</span>
-                            ) : null}
-                            {/* Actions live in a ⋯ menu: the footer row is narrow,
-                                and 2–3 inline buttons crushed the chips on the left. */}
-                            {actions.length ? (
-                              <Dropdown>
-                                <Dropdown.Trigger
-                                  aria-label={`操作 /${skill.name}`}
-                                  className="text-muted hover:bg-foreground/10 hover:text-foreground ml-auto flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md transition-colors"
-                                  isDisabled={acting !== null}
-                                  // The card itself is a link — keep opening the
-                                  // menu from navigating away.
-                                  onClick={(e) => {
-                                    e.preventDefault();
-                                    e.stopPropagation();
-                                  }}
-                                >
-                                  <EllipsisVertical className="size-4" />
-                                </Dropdown.Trigger>
-                                <Dropdown.Popover className="z-50" placement="bottom end">
-                                  <Dropdown.Menu aria-label={`/${skill.name} 操作`}>
-                                    {actions.map((a) => (
-                                      <Dropdown.Item
-                                        key={a.action}
-                                        className={actionClass(a.action)}
-                                        onPress={() => void runAction(skill, a.action)}
-                                      >
-                                        {a.label}
-                                      </Dropdown.Item>
-                                    ))}
-                                  </Dropdown.Menu>
-                                </Dropdown.Popover>
-                              </Dropdown>
-                            ) : null}
-                          </span>
-                        </PromptSuggestion.ItemMeta>
-                      </PromptSuggestion.ItemFooter>
-                    </PromptSuggestion.Item>
-                  );
-                })}
-              </PromptSuggestion.Items>
+          ))}
+        </div>
+      ) : error ? (
+        <MarketEmpty title="加载失败" body={error} />
+      ) : (
+        <>
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+            <CatalogSearch label="搜索技能名称或描述" query={query} onChange={setQuery} />
+            {presentCategories.length > 1 && (
+              <div role="group" aria-label="技能分类" className="grid w-full grid-cols-4 gap-1.5 @lg:flex @lg:w-auto @lg:flex-wrap @4xl:order-first">
+                {[{id: "all", label: "全部"}, ...presentCategories].map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className="cortex-filter"
+                    aria-pressed={activeCategory === item.id}
+                    onClick={() => setCategory(item.id)}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
             )}
-          </PromptSuggestion>
-        )}
-      </div>
+          </div>
+
+          {notice && (
+            <p
+              role={notice.kind === "err" ? "alert" : "status"}
+              className={`mb-4 wrap-anywhere rounded-xl px-4 py-3 text-sm ${notice.kind === "err" ? "bg-danger/10 text-danger" : "bg-[var(--cortex-tint)]"}`}
+            >
+              {notice.text}
+            </p>
+          )}
+
+          {filtered.length ? (
+            <ul className={skillGrid}>
+              {filtered.map((skill) => {
+                const actions = cardActions(skill);
+                const categoryId = effectiveCategory(skill.name, skill.category);
+                const Icon = SKILL_ICONS[categoryId];
+                const title = skillTitle(skill.name);
+                return (
+                  <li key={`${skill.source}:${skill.name}`} className="cortex-panel relative">
+                    <Link
+                      href={`/new?prompt=${encodeURIComponent(`/${skill.name} `)}`}
+                      className="group focus-visible:outline-accent flex h-full flex-col gap-3 rounded-[inherit] p-5 transition-colors hover:bg-[var(--cortex-tint)]"
+                    >
+                      <div className={`flex items-center gap-3 ${actions.length ? "pr-7" : ""}`}>
+                        <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-[var(--cortex-tint)] text-[var(--cortex-ink)]">
+                          <Icon className="size-5" aria-hidden />
+                        </span>
+                        <div className="min-w-0">
+                          <h2 className="group-hover:text-[var(--cortex-ink)] truncate font-semibold" title={title}>
+                            {title === skill.name ? `/${skill.name}` : title}
+                          </h2>
+                          {title !== skill.name && (
+                            <span className="text-muted block truncate font-mono text-xs" title={`/${skill.name}`}>/{skill.name}</span>
+                          )}
+                        </div>
+                      </div>
+                      <p className="text-muted line-clamp-3 wrap-anywhere text-sm leading-6">{skill.description}</p>
+                      <div className="text-muted mt-auto flex flex-wrap items-center gap-2 pt-1 text-xs">
+                        <span className="bg-default/60 rounded-md px-2 py-1">{skillCategoryLabel(categoryId)}</span>
+                        {skill.source === "custom" && <span className="text-[var(--cortex-ink)]">我的</span>}
+                        {skill.source === "installed" && <span>{skill.update_available ? "已安装，有更新" : "已安装"}</span>}
+                        {skill.source === "shared" && (
+                          <span className="truncate">共享{!skill.mine && skill.publisher ? ` · 来自 ${skill.publisher}` : ""}</span>
+                        )}
+                      </div>
+                    </Link>
+                    {actions.length > 0 && (
+                      <Dropdown>
+                        <Dropdown.Trigger
+                          aria-label={`操作 /${skill.name}`}
+                          className="text-muted hover:bg-default hover:text-foreground absolute top-4 right-3 grid size-9 cursor-pointer place-items-center rounded-lg"
+                          isDisabled={acting !== null}
+                        >
+                          <EllipsisVertical className="size-4" />
+                        </Dropdown.Trigger>
+                        <Dropdown.Popover className="z-50" placement="bottom end">
+                          <Dropdown.Menu aria-label={`/${skill.name} 操作`}>
+                            {actions.map((a) => (
+                              <Dropdown.Item
+                                key={a.action}
+                                className={actionClass(a.action)}
+                                onPress={() => void runAction(skill, a.action)}
+                              >
+                                {a.label}
+                              </Dropdown.Item>
+                            ))}
+                          </Dropdown.Menu>
+                        </Dropdown.Popover>
+                      </Dropdown>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          ) : skills?.length ? (
+            <MarketEmpty title="没有匹配的技能" body="换个关键词或分类再试试。">
+              <button
+                className="cortex-secondary mt-3"
+                type="button"
+                onClick={() => {
+                  setCategory("all");
+                  setQuery("");
+                }}
+              >
+                显示全部技能
+              </button>
+            </MarketEmpty>
+          ) : (
+            <MarketEmpty title="还没有技能" body="上传已有的技能文件，或在对话中让 Cortex 把常用流程保存为技能。" />
+          )}
+        </>
+      )}
 
       {uploadOpen ? (
         <SkillUploadDialog
@@ -393,6 +348,7 @@ export function ExplorePage() {
       ) : null}
       {editSkill ? (
         <SkillEditDialog
+          key={editSkill.name}
           skill={editSkill}
           existing={skills ?? []}
           onClosed={() => setEditSkill(null)}
@@ -402,41 +358,16 @@ export function ExplorePage() {
           }}
         />
       ) : null}
-    </div>
+    </SectionPage>
   );
 }
 
-function CategoryChip({
-  active,
-  label,
-  onPress,
-}: {
-  active: boolean;
-  label: string;
-  onPress: () => void;
-}) {
+function MarketEmpty({title, body, children}: {title: string; body: string; children?: ReactNode}) {
   return (
-    <button
-      type="button"
-      aria-pressed={active}
-      onClick={onPress}
-      className={
-        "h-8 shrink-0 cursor-[var(--cursor-interactive)] rounded-full px-3.5 text-sm font-medium " +
-        (active
-          ? "bg-foreground text-background"
-          : "bg-surface-secondary text-foreground hover:bg-surface-hover")
-      }
-    >
-      {label}
-    </button>
-  );
-}
-
-function MarketEmpty({title, body}: {title: string; body: string}) {
-  return (
-    <div className="text-muted flex flex-col items-center justify-center gap-1.5 py-16 text-center">
-      <p className="text-foreground text-sm font-medium">{title}</p>
-      <p className="max-w-xs text-sm">{body}</p>
+    <div className="cortex-panel text-muted flex flex-col items-center gap-2 px-4 py-14 text-center" role="status">
+      <p className="text-foreground font-medium">{title}</p>
+      <p className="max-w-xs text-sm leading-6">{body}</p>
+      {children}
     </div>
   );
 }

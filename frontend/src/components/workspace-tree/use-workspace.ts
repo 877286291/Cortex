@@ -1,9 +1,11 @@
 "use client";
 
 import {usePathname} from "next/navigation";
-import {useCallback, useEffect, useRef, useState} from "react";
+import {useCallback, useEffect, useLayoutEffect, useRef, useState} from "react";
 
+import {artifactPreview, FILE_RESTORED, type ArtifactRef} from "../../lib/artifacts";
 import {WORKSPACE_TREE_CHANGED_EVENT, workspaceApi} from "../../lib/api";
+import {projectAt} from "../../lib/projects";
 
 import {
   collectDefaultExpanded,
@@ -25,6 +27,9 @@ import {LIVE_OUT_CAP, type TermEntry} from "./workspace-terminal";
  */
 export function useWorkspace() {
   const pathname = usePathname();
+  // ChatShell remounts this hook when the workspace changes. Capture the
+  // route here so pending batches and delayed folder reads keep their target.
+  const scope = projectAt(pathname) ?? "me";
   const [tab, setTab] = useState("dirs");
   const [tree, setTree] = useState<WsNode[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -44,6 +49,7 @@ export function useWorkspace() {
   /** Pathname of the workspace whose expansion hint was applied. */
   const seededWs = useRef<string | null>(null);
   const [previewPath, setPreviewPath] = useState<string | null>(null);
+  const [previewRevision, setPreviewRevision] = useState<ArtifactRef>();
   /** Pathname of the chat whose file is open (paths are workspace-scoped). */
   const [previewChat, setPreviewChat] = useState<string | null>(null);
   /** Bumped on manual refresh so the open preview refetches. */
@@ -62,12 +68,20 @@ export function useWorkspace() {
   /** Serialized tree of the last successful load — change detection for the
    *  WORKSPACE_TREE_CHANGED_EVENT broadcast (listeners: the composer's @ menu). */
   const lastTreeJson = useRef("");
+  const mounted = useRef(true);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   const load = useCallback(async (silent = false) => {
+    if (!mounted.current) return;
     const id = ++requestId.current;
     try {
-      const nodes = toWsNodes(await workspaceApi.tree());
-      if (id !== requestId.current) return;
+      const nodes = toWsNodes(await workspaceApi.tree(undefined, scope));
+      if (!mounted.current || id !== requestId.current) return;
       setError(null);
       // Tell other views (the composer's @ menu) when the content actually
       // changed — polls that see no change stay silent.
@@ -91,10 +105,10 @@ export function useWorkspace() {
         setSelectedKeys([]);
       }
     } catch (e) {
-      if (id !== requestId.current) return;
+      if (!mounted.current || id !== requestId.current) return;
       if (!silent) setError(e instanceof Error ? e.message : "获取目录失败");
     }
-  }, [pathname]);
+  }, [pathname, scope]);
 
   const handleRefresh = useCallback(async () => {
     setRefreshing(true);
@@ -106,8 +120,15 @@ export function useWorkspace() {
     if (previewPath) setPreviewNonce((n) => n + 1);
   }, [load, previewPath]);
 
+  useEffect(() => {
+    const refresh = () => void handleRefresh();
+    window.addEventListener(FILE_RESTORED, refresh);
+    return () => window.removeEventListener(FILE_RESTORED, refresh);
+  }, [handleRefresh]);
+
   const closePreview = useCallback(() => {
     setPreviewPath(null);
+    setPreviewRevision(undefined);
     setPreviewChat(null);
     setPreviewResult(null);
     // The preview tab disappears with the file; fall back if it was selected.
@@ -119,8 +140,10 @@ export function useWorkspace() {
     if (!previewPath) return;
     let cancelled = false;
     const nonce = previewNonce;
-    workspaceApi
-      .file(previewPath)
+    const request = previewRevision
+      ? artifactPreview(previewPath, previewRevision)
+      : workspaceApi.file(previewPath);
+    request
       .then((data) => {
         if (!cancelled) setPreviewResult({path: previewPath, nonce, file: data, error: null});
       })
@@ -137,10 +160,12 @@ export function useWorkspace() {
     return () => {
       cancelled = true;
     };
-  }, [previewPath, previewNonce]);
+  }, [previewPath, previewNonce, previewRevision]);
 
-  const openPreview = useCallback((path: string, chat: string) => {
+  const openPreview = useCallback((path: string, chat: string, revision?: ArtifactRef) => {
     setPreviewPath(path);
+    setPreviewRevision(revision);
+    setPreviewNonce((n) => n + 1);
     setPreviewChat(chat);
     setTab("preview");
   }, []);
@@ -175,7 +200,7 @@ export function useWorkspace() {
         },
       ]);
       try {
-        const res = await workspaceApi.exec(cmd, (chunk) => {
+        const res = await workspaceApi.exec(cmd, scope, (chunk) => {
           setTermEntries((prev) =>
             prev.map((en) =>
               en.id !== id
@@ -208,7 +233,7 @@ export function useWorkspace() {
         setTermRunning(false);
       }
     },
-    [load],
+    [load, scope],
   );
 
   /** ArrowUp/Down command history; returns the input to show (null = no change). */
@@ -263,9 +288,9 @@ export function useWorkspace() {
     setCreateDraft((d) => (d ? {...d, busy: true, error: null} : d));
     try {
       if (draft.kind === "file") {
-        await workspaceApi.createFile(rel);
+        await workspaceApi.createFile(rel, scope);
       } else {
-        await workspaceApi.createDir(rel);
+        await workspaceApi.createDir(rel, scope);
       }
       // Make sure the new entry is visible.
       setExpandedKeys((prev) =>
@@ -280,7 +305,7 @@ export function useWorkspace() {
           : d,
       );
     }
-  }, [createDraft, load, setExpandedKeys]);
+  }, [createDraft, load, setExpandedKeys, scope]);
 
   /** Pending delete confirmation (null = closed); a batch of one is a plain delete. */
   const [pendingDelete, setPendingDelete] = useState<{path: string; isDir: boolean}[] | null>(null);
@@ -308,7 +333,7 @@ export function useWorkspace() {
     const errors: string[] = [];
     for (const {path} of items) {
       try {
-        await workspaceApi.deleteFile(path);
+        await workspaceApi.deleteFile(path, scope);
         deleted.push(path);
       } catch (e) {
         errors.push(mapDeleteError(e instanceof Error ? e.message : "删除失败"));
@@ -336,7 +361,7 @@ export function useWorkspace() {
     } else {
       setPendingDelete(null);
     }
-  }, [pendingDelete, deleteBusy, load, previewPath, closePreview]);
+  }, [pendingDelete, deleteBusy, load, previewPath, closePreview, scope]);
 
   // ── Upload (files / whole folder) into a workspace directory ──
   /** True while an upload request is in flight. */
@@ -370,7 +395,7 @@ export function useWorkspace() {
         uploadNoticeTimer.current = setTimeout(() => setUploadNotice(null), 5000);
       };
       try {
-        await workspaceApi.uploadFiles(items, destDir);
+        await workspaceApi.uploadFiles(items, destDir, scope);
         const targetKey = destDir || HOME_DIR_ID;
         setExpandedKeys((prev) => (prev.includes(targetKey) ? prev : [...prev, targetKey]));
         await load(true);
@@ -382,10 +407,11 @@ export function useWorkspace() {
         setUploading(false);
       }
     },
-    [uploading, load, setExpandedKeys],
+    [uploading, load, setExpandedKeys, scope],
   );
 
   return {
+    scope,
     tab,
     setTab,
     tree,

@@ -1,0 +1,79 @@
+"""Summarize the paired run. No model calls. Run inside this directory."""
+import csv
+import json
+import random
+import statistics as st
+from collections import Counter
+from pathlib import Path
+import cases
+import workflows
+
+titles = dict(zip([*cases.CASES,*workflows.CASES],
+    '工单提取 今天星期几 库存计算 单位换算 日期推算 本轮附件 换话题 追问旧附件 指定路径读取 双文件对照 全文查找 单文件编辑 订单汇总交付 技能目录 项目资料引用 三步计划 缺失文件恢复 跨表汇总 修改长期记忆 技能摘要 多轮附件切换 并行子任务 多文件修改 更新任务清单'.split(),strict=True))
+questions = cases.CASES | workflows.CASES
+
+def read():
+    rows=[]
+    sources = ['runs','workflows']
+    if Path('delegates.jsonl').exists():
+        sources.append('delegates')
+    for path in sources:
+        # A bad SDK wrapper affected non-streaming delegates in the first workflow pass.
+        # Only that case was re-run in both arms. Keep the original JSONL intact.
+        for r in map(json.loads,Path(path+'.jsonl').read_text().splitlines()):
+            if not r['rep'] or (path=='workflows' and 'delegates' in sources and r['case']=='delegate'): continue
+            assert r['total']==r['input']+r['output']
+            assert all(q['total']==q['input']+q['output'] for q in r['requests'])
+            r['suite']='常规' if r['case'] in cases.CASES else '工作流'
+            r['pass']=r['success']
+            # Chinese dates may include spaces between digits and 月/日.
+            if r['case']=='skillrun':
+                r['pass']=r.get('finished') and workflows.grade('skillrun',''.join(r['answer'].split()),None,[])
+            r['tools']=len(r['calls'])
+            r['top']=len(r['sse_tools'])
+            r['llm']=len(r['requests'])
+            r['name']=titles[r['case']]
+            rows.append(r)
+    assert len(rows)==4*len(questions)
+    assert {(r['case'],r['rep'],r['arm']) for r in rows}=={(k,i,a) for k in questions for i in (1,2) for a in 'AB'}
+    return rows
+
+def summary(rows):
+    for group in ('常规','工作流','all'):
+        print(group)
+        y=[[r for r in rows if r['arm']==a and (group=='all' or r['suite']==group)] for a in 'AB']
+        assert [(r['case'],r['rep']) for r in y[0]]==[(r['case'],r['rep']) for r in y[1]]
+        for metric in ['first_model_s','seconds','input','output','total','tools','top','llm','success','pass']:
+            a,b=[[r[metric] for r in arm] for arm in y]
+            print(metric,'sum',round(sum(a),4),round(sum(b),4),'mean',round(st.mean(a),4),round(st.mean(b),4),
+                  'P50',round(st.median(a),4),round(st.median(b),4),'Δ%',round(100*(sum(b)/sum(a)-1),2),
+                  'lower',sum(j<i for i,j in zip(a,b)))
+            if metric=='seconds':
+                print('p90', [st.quantiles(v,n=10,method='inclusive')[8] for v in (a,b)])
+    for a in 'AB':
+        z=[r for r in rows if r['arm']==a]
+        print(a,'tools',Counter(n for r in z for n in r['calls']))
+        print(a,'reasoning tokens',sum(q['reasoning'] or 0 for r in z for q in r['requests']))
+        print(a,'failed',[(r['name'],r['rep'],r['answer']) for r in z if not r['pass']])
+    for k,title in titles.items():
+        z=[r for r in rows if r['case']==k]
+        print(title,*[tuple(round(st.mean(r[m] for r in z if r['arm']==a),3) for a in 'AB') for m in ('seconds','tools','total','pass')])
+    for metric in ('seconds','first_model_s','total','tools'):
+        rng=random.Random(91825)
+        pairs=[tuple(sum(r[metric] for r in rows if r['arm']==a and r['case']==k) for a in 'AB') for k in titles]
+        changes=[]
+        for _ in range(10000):
+            a,b=zip(*rng.choices(pairs,k=len(pairs)))
+            if sum(a):changes.append(100*(sum(b)/sum(a)-1))
+        ci=st.quantiles(changes,n=40,method='inclusive')
+        print(metric,'case bootstrap',round(ci[0],1),round(ci[-1],1))
+
+if __name__=='__main__':
+    rows=read()
+    summary(rows)
+    with open('details.csv','w',encoding='utf-8-sig',newline='') as f:
+        fields=['suite','case','name','rep','arm','position','timestamp','seconds','first_model_s','tools','top','llm','input','output','total','success','pass','calls','answer']
+        w=csv.DictWriter(f,fieldnames=fields,extrasaction='ignore')
+        w.writeheader()
+        for r in rows:
+            w.writerow({**r,'calls':', '.join(r['calls']),'answer':r['answer'].strip()})

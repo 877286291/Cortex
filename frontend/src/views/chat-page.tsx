@@ -21,13 +21,13 @@ export interface ChatPageProps {
 // (Kept in sync with thread-message.tsx — a "hidden" row must not count as the
 // previous visible sibling, or a tight row would be pulled up across a hole.)
 function rendersVisible(message: ChatMessage): boolean {
-  if (message.status === "streaming" && !message.live && !message.text?.trim() && !message.reasoning) {
+  if (message.status === "streaming" && !message.live && !message.text?.trim() && !message.reasoning && !message.fileGroup && !message.sourceGroup) {
     return false;
   }
   if (
     message.role === "assistant" && message.status === "complete" && message.runStartedAt == null &&
     !message.text?.trim() && !message.markdown?.trim() &&
-    !message.reasoning && !message.sourceGroup
+    !message.reasoning && !message.sourceGroup && !message.fileGroup
   ) {
     return false;
   }
@@ -64,6 +64,7 @@ export function ChatPage({threadId}: ChatPageProps) {
   // array actually changed (not on unrelated re-renders of this page).
   const uiMessages = useMemo(() => toUiMessages(messages), [messages]);
   const tightSet = useMemo(() => tightIds(uiMessages), [uiMessages]);
+  const stoppedBeforeAnswer = messages.at(-1)?.stoppedBeforeAnswer;
   // Regenerate lives only on the thread's LAST assistant reply — re-running
   // an earlier one would fork the conversation. The id is stable, so the
   // button keeps its identity across re-renders while that reply is newest.
@@ -143,7 +144,7 @@ export function ChatPage({threadId}: ChatPageProps) {
                 message={message}
                 tight={tightSet.has(message.id)}
                 onRegenerate={
-                  message.id === lastAssistantId && status === "ready"
+                  !stoppedBeforeAnswer && message.id === lastAssistantId && status === "ready"
                     ? handleRegenerate
                     : undefined
                 }
@@ -154,6 +155,14 @@ export function ChatPage({threadId}: ChatPageProps) {
                 }
               />
             ))}
+            {stoppedBeforeAnswer && !replaying && status === "ready" && (
+              <div className="text-muted flex items-center gap-3 text-sm">
+                已停止生成
+                <button type="button" className="text-foreground cursor-pointer underline underline-offset-4" onClick={handleRegenerate}>
+                  {chatStrings.actions.regenerate}
+                </button>
+              </div>
+            )}
           </div>
           <ChatConversation.ScrollAnchor />
         </ChatConversation.Content>
@@ -194,7 +203,7 @@ export function ChatPage({threadId}: ChatPageProps) {
           ) : null}
           {taskInfo ? (
             <div className="mb-3">
-              <TaskPanel info={taskInfo} />
+              <TaskPanel key={taskInfo.key} info={taskInfo} />
             </div>
           ) : null}
           <ChatComposer

@@ -9,16 +9,16 @@ from __future__ import annotations
 
 import asyncio
 import os
+import stat
 import re
 import shlex
-import shutil
 import subprocess
 import time
 import uuid
 from pathlib import Path
 from typing import Callable
 
-from . import config
+from . import artifacts, config, projects
 
 WORKDIR = config.WS_WORKDIR
 WS_USER = config.WS_USER
@@ -37,7 +37,7 @@ class WorkspaceError(Exception):
 
 def sanitize_user_id(raw: str) -> str:
     s = (raw or "").strip().lower()
-    if not s or len(s) > 32 or not re.fullmatch(r"[a-z0-9._-]+", s):
+    if s in {".", ".."} or not (projects.valid_key(s) or re.fullmatch(r"[a-z0-9._-]{1,32}", s)):
         raise WorkspaceError("invalid user id")
     return s
 
@@ -313,31 +313,38 @@ async def _rebuild_if_stale(name: str, directory: Path, target: str) -> bool:
 
 
 def prune_tmp_dir(directory: Path, max_age_s: float | None = None) -> int:
-    """Delete entries in ``<directory>/.tmp`` untouched for more than a week.
+    """Remove stale scratch entries without following links or deleting fresh descendants."""
+    cutoff = time.time() - (config.WS_TMP_MAX_AGE_S if max_age_s is None else max_age_s)
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW
 
-    The scratch dir is only "hidden" — without a sweep it grows without bound
-    and still eats the user's storage cap. Age is measured on the entry's own
-    mtime, so a task still writing to a file keeps it alive; 7 days is far
-    beyond any run. Returns the number of entries removed.
-    """
-    tmp = directory / config.WS_TMP_DIRNAME
-    try:
-        if not tmp.is_dir():
-            return 0
-        cutoff = time.time() - (config.WS_TMP_MAX_AGE_S if max_age_s is None else max_age_s)
+    def sweep(fd: int) -> int:
         removed = 0
-        for e in list(tmp.iterdir()):
+        for name in os.listdir(fd):
             try:
-                if e.stat().st_mtime >= cutoff:
+                entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if entry.st_mtime >= cutoff:
                     continue
-                if e.is_dir() and not e.is_symlink():
-                    shutil.rmtree(e, ignore_errors=True)
+                if stat.S_ISDIR(entry.st_mode):
+                    child = os.open(name, flags, dir_fd=fd)
+                    try:
+                        sweep(child)
+                    finally:
+                        os.close(child)
+                    # rmdir only succeeds if no fresh entries remain.
+                    os.rmdir(name, dir_fd=fd)
                 else:
-                    e.unlink(missing_ok=True)
+                    os.unlink(name, dir_fd=fd)
                 removed += 1
             except OSError:
                 continue
         return removed
+
+    try:
+        fd = os.open(directory / config.WS_TMP_DIRNAME, flags)
+        try:
+            return sweep(fd)
+        finally:
+            os.close(fd)
     except OSError:
         return 0
 
@@ -345,17 +352,21 @@ def prune_tmp_dir(directory: Path, max_age_s: float | None = None) -> int:
 async def _ensure_run(key: str) -> None:
     name = container_name(key)
     directory = host_dir(key)
-    # The recursive chown can take up to 30s on a large workspace — run it in
+    # The ownership check can take up to 30s on a large workspace — run it in
     # a worker thread or it stalls the whole event loop (every SSE stream)
     # during the user's first request after a backend restart.
-    async def _prep_dir() -> None:
+    def _prep_dir() -> None:
         (directory / "uploads").mkdir(parents=True, exist_ok=True)
         # Scratch space exists from the first run so the agent's `> .tmp/x.log`
         # never fails on a missing dir; stale leftovers are swept here.
         (directory / config.WS_TMP_DIRNAME).mkdir(parents=True, exist_ok=True)
-        await asyncio.to_thread(prune_tmp_dir, directory)
+        prune_tmp_dir(directory)
         try:
-            subprocess.run(["chown", "-R", f"{WS_UID}:{WS_UID}", str(directory)],
+            # A no-op chown still changes ctime, invalidating indexed project
+            # documents on every restart. Repair only mismatches, never follow links.
+            subprocess.run(["find", str(directory), "(", "!", "-uid", WS_UID,
+                            "-o", "!", "-gid", WS_UID, ")", "-exec", "chown",
+                            "-h", f"{WS_UID}:{WS_UID}", "{}", "+"],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
         except Exception:
             pass
@@ -691,7 +702,7 @@ async def exec_in_workspace(user_id: str, command: str, timeout_ms: int = DEFAUL
 
 def sanitize_filename(name: str) -> str:
     base = os.path.basename((name or "").replace("\\", "/")).strip()
-    clean = re.sub(r"[^a-zA-Z0-9._-]", "_", base)
+    clean = re.sub(r"[^\w. -]", "_", base)
     if not clean or clean in (".", ".."):
         raise WorkspaceError("invalid filename")
     return clean
@@ -712,19 +723,51 @@ def _chown_ws(paths: list[Path]) -> None:
         pass
 
 
+def _upload_bytes(key: str, target: Path, data: bytes) -> None:
+    try:
+        artifacts.write(key, target.relative_to(host_dir(key)).as_posix(), data, "upload")
+    except (artifacts.ArchiveError, OSError, ValueError) as exc:
+        raise WorkspaceError(str(exc)) from exc
+
+
+def _store_attachment(key: str, name: str, data: bytes) -> str:
+    """Publish a complete chat attachment without overwriting an earlier reference."""
+    with artifacts._parent(key, f"uploads/{name}", create=True) as (fd, _):
+        tmp = ".upload-" + uuid.uuid4().hex
+        out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
+        try:
+            with os.fdopen(out, "wb") as file:
+                file.write(data)
+                file.flush()
+                if os.geteuid() == 0:
+                    os.fchown(file.fileno(), int(WS_UID), int(WS_UID))
+            candidate = name
+            while True:
+                try:
+                    # A link is atomic and fails on collision, including concurrent uploads.
+                    os.link(tmp, candidate, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+                    return f"uploads/{candidate}"
+                except FileExistsError:
+                    stem, ext = os.path.splitext(name)
+                    suffix = "-" + uuid.uuid4().hex[:10] + ext
+                    budget = 255 - len(suffix.encode())
+                    if budget <= 0:
+                        raise WorkspaceError("文件扩展名过长")
+                    candidate = stem.encode()[:budget].decode(errors="ignore") + suffix
+        finally:
+            os.unlink(tmp, dir_fd=fd)
+
+
 async def upload_file(user_id: str, filename: str, data: bytes) -> dict:
     key = sanitize_user_id(user_id)
     await ensure_workspace(key)
     await _enforce_storage_limit(key, len(data))
     safe = sanitize_filename(filename)
-    dest = host_dir(key) / "uploads" / safe
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_bytes(data)
-    # Same ownership hand-over as upload_files: this single-file endpoint used
-    # to leave the upload root-owned, so the agent could read but not modify
-    # (or delete) a file the user had just uploaded through the UI.
-    await asyncio.to_thread(_chown_ws, [dest.parent, dest])
-    return {"path": f"uploads/{safe}"}
+    try:
+        path = await asyncio.to_thread(_store_attachment, key, safe, data)
+    except OSError as exc:
+        raise WorkspaceError("附件保存失败，请检查文件名、目录权限和可用空间") from exc
+    return {"path": path}
 
 
 def clean_rel_path(rel: str) -> str:
@@ -775,8 +818,7 @@ async def upload_files(user_id: str, entries: list[tuple[str, bytes]], dest_dir:
             continue
         target = base / clean
         new_dirs.add(target.parent)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
+        await asyncio.to_thread(_upload_bytes, key, target, data)
         targets.append(target)
         written.append(f"{dest}/{clean}" if dest else clean)
     # Host-side writes are root-owned; hand the written files and any new
@@ -862,17 +904,16 @@ async def read_workspace_file(user_id: str, rel_path: str) -> dict:
         size = abs_path.stat().st_size
         if size > FILE_READ_MAX:
             return {"path": rel_path, "size": size, "notice": f"文件较大（{size} 字节），暂不预览"}
-        data = abs_path.read_bytes()
-        # Preview only supports text: reject binaries (null bytes) and anything
-        # that is not valid UTF-8 (catches null-free binaries like some
-        # compressed/archived payloads, which would otherwise render as mojibake).
-        if b"\x00" in data:
-            return {"path": rel_path, "size": size, "notice": "二进制文件，暂不预览"}
-        try:
-            text = data.decode("utf-8")
-        except UnicodeDecodeError:
-            return {"path": rel_path, "size": size, "notice": "二进制文件，暂不预览"}
-        return {"path": rel_path, "size": size, "content": text}
+        return text_preview(rel_path, abs_path.read_bytes())
 
-    # Up to 200KB of read_bytes + decode — off the event loop.
     return await asyncio.to_thread(_read)
+
+
+def text_preview(path: str, data: bytes) -> dict:
+    result = {"path": path, "size": len(data)}
+    if b"\x00" not in data:
+        try:
+            return {**result, "content": data.decode("utf-8")}
+        except UnicodeDecodeError:
+            pass
+    return {**result, "notice": "二进制文件，暂不预览"}

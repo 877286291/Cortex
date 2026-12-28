@@ -20,8 +20,7 @@ tool never waits forever.
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import json
+from dataclasses import dataclass, field
 
 from . import config
 
@@ -30,140 +29,81 @@ from . import config
 Decision = bool | dict
 
 
+@dataclass
 class _Pending:
-    __slots__ = ("tool_call_id", "tool_name", "args", "event", "decision")
-
-    def __init__(self, tool_call_id: str, tool_name: str, args):
-        self.tool_call_id = tool_call_id
-        self.tool_name = tool_name
-        self.args = args
-        self.event = asyncio.Event()
-        self.decision: Decision | None = None
+    tool_name: str
+    args: dict
+    event: asyncio.Event = field(default_factory=asyncio.Event)
+    decision: Decision | None = None
+    claimed: bool = False
 
 
-def _fingerprint(tool_name: str, args) -> str:
-    """Stable key that the coordinator (model's raw args) and the tool
-    function (args with defaults filled in) must both compute.
-
-    ``exec`` is identified by its command alone and ``askUserQuestion`` by its
-    question+options alone: the tool cannot see which optional args the model
-    omitted (e.g. ``allow_multiple`` defaulting to False), so hashing full args
-    would mismatch on default values.
-    """
-    if tool_name == "exec":
-        payload = str((args or {}).get("command", ""))
-    elif tool_name == "askUserQuestion":
-        a = args or {}
-        payload = json.dumps({"question": str(a.get("question", "")),
-                              "options": list(a.get("options") or [])},
-                             sort_keys=True, ensure_ascii=False, default=str)
-    else:
-        payload = json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)
-    return hashlib.sha1(payload.encode()).hexdigest()[:16]
-
-
-# (user_id, thread_id) -> {fingerprint: _Pending}
+# The UI and LangChain both address a call by its ID. Two identical commands
+# in a parallel batch must never consume each other's approvals.
 _pending: dict[tuple[str, str], dict[str, _Pending]] = {}
-# (user_id, thread_id) -> {tool_call_id: fingerprint}
-_by_call: dict[tuple[str, str], dict[str, str]] = {}
 
 
-def register(user_id: str, thread_id: str, tool_call_id: str, tool_name: str, args) -> None:
-    if not (user_id and thread_id):
-        print(f"[approval] register SKIPPED: uid={user_id!r} thread={thread_id!r}")
-        return
-    key = (user_id, thread_id)
-    fp = _fingerprint(tool_name, args)
-    _pending.setdefault(key, {})[fp] = _Pending(tool_call_id, tool_name, args)
-    _by_call.setdefault(key, {})[tool_call_id] = fp
-    print(f"[approval] register thread={thread_id} call={tool_call_id} {tool_name} fp={fp}")
+def register(user_id: str, thread_id: str, tool_call_id: str, tool_name: str, args: dict) -> None:
+    if user_id and thread_id and tool_call_id:
+        _pending.setdefault((user_id, thread_id), {})[tool_call_id] = _Pending(tool_name, args)
 
 
 def resolve(user_id: str, thread_id: str, tool_call_id: str, decision: Decision) -> bool:
-    """Apply the user's decision (approval bool or question-answer dict).
-    Returns True if a pending entry matched."""
-    if not (user_id and thread_id and tool_call_id):
+    """Apply the first matching decision, including clicks arriving before the tool waits."""
+    pending = _pending.get((user_id, thread_id), {}).get(tool_call_id)
+    if pending is None or pending.decision is not None:
         return False
-    key = (user_id, thread_id)
-    fp = _by_call.get(key, {}).get(tool_call_id)
-    p = _pending.get(key, {}).get(fp) if fp else None
-    if p is None or p.decision is not None:
-        print(f"[approval] resolve MISSED thread={thread_id} call={tool_call_id} "
-              f"decision={decision!r} known_calls={list(_by_call.get(key, {}))}")
+    if (pending.tool_name in config.QUESTION_TOOLS) != isinstance(decision, dict):
         return False
-    p.decision = bool(decision) if isinstance(decision, bool) else dict(decision)
-    p.event.set()
-    print(f"[approval] resolve thread={thread_id} call={tool_call_id} decision={p.decision!r}")
+    pending.decision = decision
+    pending.event.set()
     return True
 
 
 def reject_all(user_id: str, thread_id: str) -> int:
-    """Reject every still-pending approval of a thread (run ended/cancelled)
-    and drop the entries. Returns how many were rejected."""
-    if not (user_id and thread_id):
-        return 0
-    key = (user_id, thread_id)
-    n = 0
-    for p in _pending.get(key, {}).values():
-        if p.decision is None:
-            p.decision = False
-            p.event.set()
-            n += 1
-    if n:
-        print(f"[approval] reject_all thread={thread_id} rejected={n}")
-    _pending.pop(key, None)
-    _by_call.pop(key, None)
-    return n
+    """Release all waiters on stop, disconnect or completion."""
+    rejected = 0
+    for pending in _pending.pop((user_id, thread_id), {}).values():
+        if pending.decision is None:
+            pending.decision = False
+            pending.event.set()
+            rejected += 1
+    return rejected
 
 
-async def wait_decision(user_id: str, thread_id: str, tool_name: str, args,
+async def _wait(user_id: str, thread_id: str, tool_call_id: str, tool_name: str,
+                timeout: float, *, command: str | None = None) -> Decision | None:
+    calls = _pending.get((user_id, thread_id), {})
+    pending = calls.get(tool_call_id)
+    if pending is None or pending.claimed or pending.tool_name != tool_name:
+        return None
+    if command is not None and pending.args.get("command") != command:
+        return None
+    pending.claimed = True
+    try:
+        await asyncio.wait_for(pending.event.wait(), timeout=timeout)
+    except asyncio.TimeoutError:
+        return None
+    finally:
+        # Consume each approval once. A late click cannot revive an expired call.
+        if calls.get(tool_call_id) is pending:
+            del calls[tool_call_id]
+    return pending.decision
+
+
+async def wait_decision(user_id: str, thread_id: str, tool_call_id: str, command: str,
                         timeout: float | None = None) -> bool:
-    """Block until the user decides (or the run ends / the wait times out).
-
-    Returns False for every non-approved outcome: no pending entry (run
-    already ended while the tool was starting), user rejected, or timeout.
-    """
-    if not (user_id and thread_id):
-        return False
-    key = (user_id, thread_id)
-    fp = _fingerprint(tool_name, args)
-    p = _pending.get(key, {}).get(fp)
-    if p is None:
-        known = _pending.get(key, {})
-        print(f"[approval] wait NO-ENTRY thread={thread_id} {tool_name} fp={fp} "
-              f"known_fp={list(known)} calls={list(_by_call.get(key, {}))}")
-        return False
-    try:
-        await asyncio.wait_for(p.event.wait(), timeout=timeout or config.APPROVAL_TIMEOUT_S)
-    except asyncio.TimeoutError:
-        p.decision = False  # mark so a late click cannot resurrect it
-        print(f"[approval] wait TIMEOUT thread={thread_id} {tool_name}")
-        return False
-    print(f"[approval] wait DECIDED thread={thread_id} {tool_name} -> {p.decision}")
-    return p.decision is True
+    """Only an explicit approval for this call and command may run it."""
+    decision = await _wait(user_id, thread_id, tool_call_id, "exec",
+                           timeout or config.APPROVAL_TIMEOUT_S, command=command)
+    return decision is True
 
 
-async def wait_answer(user_id: str, thread_id: str, tool_name: str, args,
+async def wait_answer(user_id: str, thread_id: str, tool_call_id: str,
                       timeout: float | None = None) -> dict | None:
-    """Block until the user answers a question (or the run ends / the wait
-    times out). Returns the answer dict ({"selected": [...], "custom": ...}),
-    or None for every non-answer outcome: no pending entry, user skipped, or
-    timeout."""
-    if not (user_id and thread_id):
-        return None
-    key = (user_id, thread_id)
-    fp = _fingerprint(tool_name, args)
-    p = _pending.get(key, {}).get(fp)
-    if p is None:
-        known = _pending.get(key, {})
-        print(f"[question] wait NO-ENTRY thread={thread_id} {tool_name} fp={fp} "
-              f"known_fp={list(known)} calls={list(_by_call.get(key, {}))}")
-        return None
-    try:
-        await asyncio.wait_for(p.event.wait(), timeout=timeout or config.QUESTION_TIMEOUT_S)
-    except asyncio.TimeoutError:
-        p.decision = False  # mark so a late click cannot resurrect it
-        print(f"[question] wait TIMEOUT thread={thread_id} {tool_name}")
-        return None
-    print(f"[question] wait ANSWERED thread={thread_id} {tool_name} -> {p.decision!r}")
-    return dict(p.decision) if isinstance(p.decision, dict) else None
+    """Return the answer for this question, or None if it was skipped or cancelled."""
+    decision = await _wait(user_id, thread_id, tool_call_id, "askUserQuestion",
+                           timeout or config.QUESTION_TIMEOUT_S)
+    if isinstance(decision, dict) and (decision.get("selected") or decision.get("custom")):
+        return decision
+    return None

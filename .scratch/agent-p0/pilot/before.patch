@@ -1,0 +1,456 @@
+--- b/agents/coordinator.py
++++ a/agents/coordinator.py
+@@ -37,8 +37,6 @@
+ from .auto_memory import fire_auto_remember
+ from .context_compression import compact_messages, last_user_text, record_turn
+ from .prompts import build_prompt
+-from ..tools.reuse import ReadCache
+-from .thinking import resolve_thinking
+ 
+ PROTO_VERSION = "1.0"
+ RECURSION_LIMIT = 60
+@@ -71,7 +69,7 @@
+ HEARTBEAT_S = 10
+ 
+ 
+-async def _heartbeat(stream: AsyncIterator, cache: ReadCache, interval: float = HEARTBEAT_S):
++async def _heartbeat(stream: AsyncIterator, interval: float = HEARTBEAT_S):
+     """Re-emit events from ``stream`` interleaved with SSE comment keep-alives.
+ 
+     A tool can block the graph for a long time with no events — most notably an
+@@ -86,9 +84,8 @@
+ 
+     async def feed():
+         try:
+-            with cache.activate():
+-                async for ev in stream:
+-                    await q.put(("event", ev))
++            async for ev in stream:
++                await q.put(("event", ev))
+         except Exception as exc:
+             # A broken stream must surface to the consumer as an error, not
+             # masquerade as a clean end — otherwise run() would finish the
+@@ -389,6 +386,11 @@
+     # Model pinned by the composer's picker (route-validated against
+     # config.MODEL_CHOICES); unset falls back to the deployment default.
+     llm.set_run_model(run_input.get("model") or None)
++    # Thinking controls from the composer's picker (route-validated against
++    # config.THINKING_EFFORT_CHOICES): enableThinking (bool) + thinkingEffort.
++    # Absent/None → no bind → provider default (current behaviour preserved).
++    llm.set_run_thinking(run_input.get("enableThinking"),
++                         run_input.get("thinkingEffort") or None)
+     lc_msgs = to_langchain_messages(run_input.get("messages") or [])
+     # Fold any @-referenced workspace files and an active skill command into the
+     # system prompt (the model requires the system message at the very front —
+@@ -399,9 +401,6 @@
+         asyncio.to_thread(_skill_note, lc_msgs),
+         asyncio.to_thread(build_prompt),
+     )
+-    llm.set_run_thinking(*resolve_thinking(
+-        run_input.get("enableThinking"), run_input.get("thinkingEffort") or None,
+-        last_user_text(lc_msgs), context_chars=len(ref_note) + len(skill_note)))
+     system = SystemMessage(content=base_prompt + ref_note + skill_note)
+     full = [system, *lc_msgs]
+     compacted = await compact_messages(full, thread_id)
+@@ -414,7 +413,6 @@
+     graph = create_react_agent(llm.main_model(), tools)
+ 
+     deliveries = []
+-    cache = ReadCache()
+     cancel_flag = register_cancel(thread_id)  # shared with request_stop()
+ 
+     # Wall-clock start of the whole run (model turns + tool calls + any
+@@ -492,7 +490,6 @@
+         # client ignores this for them.
+         md["reasoningEndedAt"] = int(time.time() * 1000)
+         # Whole-run timing (see run_started_ms): the client's "耗时" indicator.
+-        md["reusedToolCalls"] = cache.hits
+         md["runStartedAt"] = run_started_ms
+         md["runEndedAt"] = md["reasoningEndedAt"]
+         md["runDurationMs"] = max(0, md["runEndedAt"] - run_started_ms)
+@@ -516,7 +513,7 @@
+             # land within ~10s.
+             async for ev in _heartbeat(graph.astream_events(
+                     {"messages": msgs}, version="v2",
+-                    config={"recursion_limit": RECURSION_LIMIT}), cache):
++                    config={"recursion_limit": RECURSION_LIMIT})):
+                 yield ev
+ 
+         async def _run_passes():
+--- b/agents/prompts.py
++++ a/agents/prompts.py
+@@ -15,8 +15,7 @@
+ - 仅需今天的日期或星期时用下方服务器时间。日期运算、时区转换或精确时间用 date，单位换算用 unit，算术用 calculator。
+ - 时效性事实用 webSearch。已有网址或摘要缺少关键信息时用 fetchWeb。多角度交叉核实用 domain_search。离线摘要不能证明最新情况。
+ - 当前上下文缺少的历史对话用 conversation_search。仅在用户明确要求记住、更正、删除或列出记忆时用 userMemory，普通事实会自动记录。
+-- 需要跟踪多阶段进展时用 todo。创建清单时用 create 的 steps 和 updates 一次设好各项状态，后续多项变化合并为一次 update。以返回清单为准，无需再 list。
+-- 简单计划直接给出，复杂路线图可用 planTask。仅在需要筛选大量中间结果时用 researchTask。2–5 个独立且各需多步的分支可用 subtasks，给足背景和路径，直接交给子任务读取所需文件，协调器不重复读取；避免并发修改同一文件。
++- 需要跟踪多个阶段的复杂任务用 todo 并及时更新。简单计划直接给出，复杂路线图可用 planTask。仅在需要筛选大量中间结果时用 researchTask。2–5 个独立且各需多步的分支可用 subtasks，给足背景和路径，避免并发修改同一文件。
+ - 只有缺少用户才能决定的关键信息时才用 askUserQuestion，每轮至多一次。未获回答时仅在安全可行的范围内采用合理默认值并说明。
+ 
+ # 工作区与交付
+--- b/agents/thinking.py
++++ /dev/null
+@@ -1,38 +0,0 @@
+-"""Resolve the composer's automatic setting locally, without a routing model."""
+-from __future__ import annotations
+-
+-import re
+-
+-# Prefer reasoning on mixed requests. The fast path is limited to short, routine
+-# lookups, formatting and checklist maintenance, never selected just by length.
+-_COMPLEX = re.compile(
+-    r"分析|推理|论证|证明|推导|排查|诊断|调研|研究|审查|评审|重构|架构|风险|策略|方案|"
+-    r"多步|并行|子任务|规划|设计|为什么|解释|优化|复杂|深入|仔细|核实|核对|"
+-    r"\b(analy[sz]e|prove|reason|debug|review|refactor|design|research|explain|why|audit|subtasks)\b", re.I)
+-_REASON = re.compile(
+-    r"计算|统计|汇总|换算|合并|相差|之后|之前|多少|百分|比例|增长|对比|比较|计划|脚本|编程|"
+-    r"修改|删除|写入|覆盖|运行|执行|安装|还原|备份|[0-9]\s*[+\-×*/÷^]\s*[0-9]|"
+-    r"\b(calculate|compare|convert|sum|total|merge|edit|delete|run|install|plan|code|write)\b", re.I)
+-_ROUTINE = re.compile(
+-    r"你好|早上好|谢谢|星期几|周几|列出|读取|找出|查询|查一下|提取|改写|翻译|转成|转换为|"
+-    r"只回答|只回复|只返回|只给出|只输出|"
+-    r"\b(hello|thanks|list|read|lookup|extract|rewrite|translate|format)\b", re.I)
+-
+-
+-def resolve_thinking(enable: bool | None, effort: str | None, text: str,
+-                     *, context_chars: int = 0) -> tuple[bool | None, str | None]:
+-    """Keep manual choices and the no-setting provider default intact."""
+-    if enable is False:
+-        return False, None
+-    if effort != "auto":
+-        return enable, effort
+-    text = text.strip()
+-    if (not text or len(text) > 400 or context_chars > 8000 or text.startswith("/")
+-            or _COMPLEX.search(text)):
+-        return True, "medium"
+-    if len(text) <= 140 and context_chars <= 2000:
+-        if re.search(r"\btodo\b|待办清单|任务清单", text, re.I):
+-            return False, None
+-        if _ROUTINE.search(text) and not _REASON.search(text):
+-            return False, None
+-    return True, "low"
+--- b/config.py
++++ a/config.py
+@@ -37,8 +37,12 @@
+ # Thinking controls for the composer's picker. Two knobs, sent per run:
+ #   enableThinking (bool)  -> chat_template_kwargs={"enable_thinking": bool}
+ #                             (Qwen3 hybrid mode; sglang honours it)
+-#   thinkingEffort "auto" is resolved locally. Only provider efforts reach the model.
+-THINKING_EFFORT_CHOICES = ("auto", "low", "medium", "xhigh")
++#   thinkingEffort (str)   -> the OpenAI-compatible `reasoning_effort` field
++# sglang rejects unknown efforts with a 400 — its valid set is low/medium/
++# xhigh (xhigh is the provider default). The frontend picker sends these wire
++# values directly (its middle tier is "medium"/中, the default); an "off"
++# choice disables thinking entirely and sends no effort.
++THINKING_EFFORT_CHOICES = ("low", "medium", "xhigh")
+ 
+ # ── Per-user workspace (host bind dir backing the Docker containers) ──────
+ WORKSPACE_BASE = Path(
+--- b/stores.py
++++ a/stores.py
+@@ -94,42 +94,17 @@
+     s = (t or "").strip()
+     if not s:
+         raise ValueError("步骤不能为空")
+-    if "\n" in s or "\r" in s:
+-        raise ValueError("每个步骤仅限一行")
+     if len(s) > TODO_MAX_ITEM_LEN:
+         raise ValueError(f"步骤过长（>{TODO_MAX_ITEM_LEN} 字），请拆分")
+     return s
+ 
+ 
+-def _apply_updates(todos: list[dict], updates: list[dict]) -> None:
+-    """Validate the entire batch in memory before committing TODO.md once."""
+-    seen = set()
+-    for change in updates:
+-        index = change["index"]
+-        if not 1 <= index <= len(todos):
+-            raise ValueError(f"没有第 {index} 步（当前共 {len(todos)} 步，index 从 1 开始）")
+-        if index in seen:
+-            raise ValueError(f"第 {index} 步重复，请合并修改")
+-        seen.add(index)
+-        text, status = change.get("text"), change.get("status")
+-        if text is None and status is None:
+-            raise ValueError("update needs status or text")
+-        if text is not None:
+-            todos[index - 1]["text"] = _assert_item_len(text)
+-        if status is not None:
+-            if status not in _STATUS_MARK:
+-                raise ValueError(f"无效状态 {status}")
+-            todos[index - 1]["status"] = status
+-
+-
+-def create_todos(user_id: str, items: list[str], *, updates: list[dict] | None = None) -> list[dict]:
++def create_todos(user_id: str, items: list[str]) -> list[dict]:
+     if not items:
+         raise ValueError("create 至少需要 1 个步骤")
+     if len(items) > TODO_MAX_ITEMS:
+         raise ValueError(f"最多 {TODO_MAX_ITEMS} 个步骤")
+     todos = [{"text": _assert_item_len(t), "status": "pending"} for t in items]
+-    todos[0]["status"] = "in_progress"
+-    _apply_updates(todos, updates or [])
+     write_todos(user_id, todos)
+     return todos
+ 
+@@ -143,11 +118,15 @@
+     return todos
+ 
+ 
+-def update_todos(user_id: str, updates: list[dict]) -> list[dict]:
+-    if not updates:
+-        raise ValueError("至少需要一项修改")
++def update_todo(user_id: str, index: int, text: str | None = None, status: str | None = None) -> list[dict]:
+     todos = read_todos(user_id)
+-    _apply_updates(todos, updates)
++    i = index - 1
++    if i < 0 or i >= len(todos):
++        raise ValueError(f"没有第 {index} 步（当前共 {len(todos)} 步，index 从 1 开始）")
++    if text is not None:
++        todos[i]["text"] = _assert_item_len(text)
++    if status is not None:
++        todos[i]["status"] = status
+     write_todos(user_id, todos)
+     return todos
+ 
+--- b/tools/file_tools.py
++++ a/tools/file_tools.py
+@@ -6,7 +6,6 @@
+ from langchain_core.tools import tool
+ 
+ from .. import identity, files
+-from .reuse import reuse
+ 
+ 
+ def _uid():
+@@ -29,18 +28,7 @@
+     # files.* are synchronous disk I/O — off the event loop (a run streams
+     # over SSE on the same loop). to_thread propagates the contextvars, so
+     # _uid() may read the acting user.
+-    uid = _uid()
+-
+-    def version():
+-        try:
+-            stat = files.resolve_in_workspace(uid, path).stat()
+-        except OSError:
+-            raise FileNotFoundError("not found (not a file)") from None
+-        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+-
+-    key = ("read", path, offset, limit, await asyncio.to_thread(version))
+-    return await reuse(key, lambda: asyncio.to_thread(files.read_text_file, uid, path, offset, limit),
+-                       ttl=60)
++    return await asyncio.to_thread(files.read_text_file, _uid(), path, offset, limit)
+ 
+ 
+ @tool
+@@ -77,7 +65,7 @@
+     """
+     # _walk_files is a recursive directory walk (up to 20k entries) — off the
+     # event loop.
+-    return await reuse(("glob", pattern), lambda: asyncio.to_thread(files.glob_files, _uid(), pattern))
++    return await asyncio.to_thread(files.glob_files, _uid(), pattern)
+ 
+ 
+ @tool
+@@ -93,8 +81,5 @@
+         maxMatches: Max matches to return (default 200).
+     """
+     # grep reads every workspace file (up to 256KB each) — off the event loop.
+-    return await reuse(
+-        ("grep", pattern, dir, include, caseSensitive, maxMatches),
+-        lambda: asyncio.to_thread(files.grep_files, _uid(), pattern, dir=dir, include=include,
+-                                  case_sensitive=caseSensitive, max_matches=maxMatches),
+-    )
++    return await asyncio.to_thread(files.grep_files, _uid(), pattern, dir=dir, include=include,
++                                   case_sensitive=caseSensitive, max_matches=maxMatches)
+--- b/tools/reuse.py
++++ /dev/null
+@@ -1,62 +0,0 @@
+-"""Coalesce identical read-only work within a single agent run."""
+-from __future__ import annotations
+-
+-import asyncio
+-import time
+-from contextlib import contextmanager
+-from contextvars import ContextVar
+-from typing import Awaitable, Callable
+-
+-from .. import identity
+-
+-
+-class ReadCache:
+-    def __init__(self):
+-        self.hits = 0
+-        self.pending: dict[tuple, asyncio.Task] = {}
+-        self.results: dict[tuple, tuple[float, dict | list]] = {}
+-
+-    @contextmanager
+-    def activate(self):
+-        token = _current.set(self)
+-        try:
+-            yield
+-        finally:
+-            _current.reset(token)
+-
+-
+-_current: ContextVar[ReadCache | None] = ContextVar("read_cache", default=None)
+-
+-
+-async def reuse(key: tuple, fetch: Callable[[], Awaitable], *, ttl: float = 0):
+-    """By default share only in-flight work. Keep tool call IDs outside the cache."""
+-    cache = _current.get()
+-    if cache is None:
+-        return await fetch()
+-    key = (identity.workspace_id(), *key)
+-    if key in cache.results:
+-        expires, result = cache.results[key]
+-        if time.monotonic() < expires:
+-            cache.hits += 1
+-            return result
+-        del cache.results[key]
+-    if key in cache.pending:
+-        cache.hits += 1
+-        return await asyncio.shield(cache.pending[key])
+-
+-    task = cache.pending[key] = asyncio.create_task(fetch())
+-    try:
+-        result = await task
+-        if ttl and result and _successful(result):
+-            if len(cache.results) >= 16:
+-                del cache.results[next(iter(cache.results))]
+-            cache.results[key] = time.monotonic() + ttl, result
+-        return result
+-    finally:
+-        del cache.pending[key]
+-
+-
+-def _successful(result: dict | list) -> bool:
+-    if isinstance(result, list):
+-        return all(item.get("source") != "offline" for item in result)
+-    return result.get("ok", True) and not result.get("error") and bool(result.get("content"))
+--- b/tools/state_tools.py
++++ a/tools/state_tools.py
+@@ -2,11 +2,9 @@
+ from __future__ import annotations
+ 
+ import asyncio
+-import threading
+-from typing import Annotated, Literal
++from typing import Literal
+ 
+ from langchain_core.tools import tool
+-from pydantic import BaseModel, Field
+ 
+ from .. import identity, stores
+ 
+@@ -18,58 +16,39 @@
+     return uid
+ 
+ 
+-TodoStatus = Literal["pending", "in_progress", "done"]
+-
+-
+-class TodoUpdate(BaseModel):
+-    index: int = Field(ge=1)
+-    status: TodoStatus | None = None
+-    text: str | None = None
+-
+-
+-_todo_locks: dict[str, threading.Lock] = {}
+-
+-
+ @tool
+ async def todo(action: Literal["create", "add", "update", "remove", "list"],
+                steps: list[str] | None = None, step: str | None = None,
+-               index: int | None = None, status: TodoStatus | None = None,
+-               text: str | None = None,
+-               updates: Annotated[list[TodoUpdate], Field(min_length=1, max_length=20)] | None = None) -> dict:
+-    """Manage TODO.md. create replaces the list with 1–20 steps (first in_progress, others pending).
+-    Supply updates on create or update to apply all changes in ONE call, using 1-based indices.
+-    For a single update use index and status/text. add takes step, remove takes index.
++               index: int | None = None, status: Literal["pending", "in_progress", "done"] | None = None,
++               text: str | None = None) -> dict:
++    """Track complex tasks in TODO.md. create replaces the list with 1–20 steps and marks
++    step 1 in_progress automatically. add takes one step. update and remove use a 1-based
++    index. Set status and/or text for update. Apply changes sequentially.
+     """
+-    if updates is not None and action not in ("create", "update"):
+-        raise ValueError("updates only applies to create or update")
+-    if (action == "create" or updates is not None) and any(v is not None for v in (index, text, status)):
+-        raise ValueError("use updates alone for batch changes")
+-    changes = [u.model_dump() for u in updates or []]
+-    if action == "update" and not changes:
+-        if not index:
+-            raise ValueError("update needs index (1-based) or updates")
+-        changes = [{"index": index, "text": text, "status": status}]
+-    uid = _uid()
+-
+-    def apply():
+-        # ToolNode can run parallel calls on different worker threads.
+-        with _todo_locks.setdefault(uid, threading.Lock()):
+-            return _todo_sync(uid, action, steps, step, index, changes)
+-
+-    return await asyncio.to_thread(apply)
++    # TODO.md is a workspace file — the read-modify-write stays off the
++    # event loop (a run streams over SSE on the same loop).
++    return await asyncio.to_thread(
++        _todo_sync, _uid(), action, steps, step, index, status, text)
+ 
+ 
+ def _todo_sync(uid: str, action: str, steps: list[str] | None, step: str | None,
+-               index: int | None, changes: list[dict]) -> dict:
++               index: int | None, status: str | None, text: str | None) -> dict:
+     if action == "create":
+-        todos = stores.create_todos(uid, steps or [], updates=changes)
+-        message = f"Created {len(todos)} TODO steps."
++        todos = stores.create_todos(uid, steps or [])
++        if todos:
++            todos[0]["status"] = "in_progress"
++            stores.write_todos(uid, todos)
++        message = f"Created {len(todos)} TODO steps (step 1 in progress)."
+     elif action == "add":
+         todos = stores.add_todo(uid, step or "")
+         message = f"Appended 1 step, {len(todos)} total."
+     elif action == "update":
+-        todos = stores.update_todos(uid, changes)
+-        message = f"Updated {len(changes)} TODO steps."
++        if not index:
++            raise ValueError("update needs index (1-based)")
++        todos = stores.update_todo(uid, index, text=text, status=status)
++        t = todos[index - 1]
++        message = (f"Step {index} done, {sum(1 for x in todos if x['status'] != 'done')} remaining."
++                   if t["status"] == "done" else f"Step {index} set to {t['status']}.")
+     elif action == "remove":
+         if not index:
+             raise ValueError("remove needs index (1-based)")
+--- b/tools/web.py
++++ a/tools/web.py
+@@ -9,7 +9,6 @@
+ from langchain_core.tools import tool
+ 
+ from .. import config
+-from .reuse import reuse
+ 
+ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+@@ -125,8 +124,7 @@
+     """Search current facts (up to 8 results). Returns titles, URLs and snippets.
+     Results marked offline cannot verify current information.
+     """
+-    limit = min(max(1, maxResults), 8)
+-    return await reuse(("webSearch", query, limit), lambda: search_web(query, limit), ttl=30)
++    return await search_web(query, min(max(1, maxResults), 8))
+ 
+ 
+ MAX_TEXT = 12_000
+@@ -163,10 +161,6 @@
+     Check ok and note for failures or truncation. Returns at most 12000 characters.
+     """
+     cap = max(1, min(maxChars, MAX_TEXT))
+-    return await reuse(("fetchWeb", url, cap), lambda: _fetch_page(url, cap), ttl=30)
+-
+-
+-async def _fetch_page(url: str, cap: int) -> dict:
+     # Only http(s): a model-supplied "file://" or "http://user:pass@host" must
+     # never reach the client.
+     if urlparse(url).scheme not in ("http", "https"):

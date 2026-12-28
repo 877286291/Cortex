@@ -1,29 +1,39 @@
-/**
- * Composer model selection, persisted in localStorage so it survives reloads
- * and is shared by every composer instance (main chat + /new page). The chat
- * hook reads it at send time and passes it to the backend run payload
- * (`model`); the backend pins that model for the whole run and falls back to
- * the deployment default when the field is absent. An unknown id (stale value
- * after the registry changes) falls back to the first entry.
- */
-import {CHAT_MODELS} from "../data/chat";
-
 const KEY = "cortex-model-choice";
+let models: readonly string[] = [];
+let selected: string | undefined;
 
-export function getModelChoice(): string {
+// Until the registry is available, omit the model so the backend picks its default.
+export async function loadModels(signal: AbortSignal): Promise<readonly string[]> {
   try {
-    const v = globalThis.localStorage.getItem(KEY);
-    if (v && CHAT_MODELS.some((m) => m.id === v)) return v;
+    const response = await fetch("/agent/models", {signal, cache: "no-store"});
+    if (!response.ok) throw new Error("Model list unavailable");
+    const {models: choices} = await response.json();
+    if (!Array.isArray(choices) || !choices.every((id) => typeof id === "string" && id)) {
+      throw new Error("Invalid model list");
+    }
+    if (!signal.aborted) models = choices;
   } catch {
-    // private mode / storage full: fall through to the default
+    if (!signal.aborted) models = [];
   }
-  return CHAT_MODELS[0]?.id ?? "";
+  return models;
+}
+
+export function getModelChoice(): string | undefined {
+  let id = selected;
+  try {
+    id ??= globalThis.localStorage.getItem(KEY) ?? undefined;
+  } catch {
+    // Storage may be unavailable in private browsing.
+  }
+  return id && models.includes(id) ? id : models[0];
 }
 
 export function setModelChoice(id: string): void {
+  if (!models.includes(id)) return;
+  selected = id;
   try {
     globalThis.localStorage.setItem(KEY, id);
   } catch {
-    // private mode / storage full: the selection still works for this render tree
+    // The in-memory selection is still available to the chat hook.
   }
 }

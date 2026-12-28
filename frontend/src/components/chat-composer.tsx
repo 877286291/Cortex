@@ -2,7 +2,7 @@
 
 import type {ChatAttachmentListItem} from "./chat-attachment-list";
 import type {ChatStatus} from "@heroui-pro/react";
-import type {ChangeEvent} from "react";
+import type {ChangeEvent, ReactNode} from "react";
 
 import {
   Bulb,
@@ -10,32 +10,30 @@ import {
   Folder as FolderIcon,
   Globe,
   MagicWand,
-  Paperclip,
+  Plus,
   Shield,
   ShieldCheck,
 } from "@gravity-ui/icons";
 import {ListBox, Select} from "@heroui/react";
 import {PromptInput, TokenFieldValue, usePromptInputTokens} from "@heroui-pro/react";
-import {useCallback, useEffect, useRef, useState, type ClipboardEvent, type DragEvent} from "react";
+import {useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ClipboardEvent, type DragEvent} from "react";
 
-import {CHAT_MODELS, CHAT_THINKING_MODES, type ThinkingMode} from "../data/chat";
+import {CHAT_THINKING_MODES, type ThinkingMode} from "../data/chat";
 import {chatStrings} from "../i18n/strings";
 import {getAutoApprove, setAutoApprove} from "../lib/auto-approve";
-import {getModelChoice, setModelChoice} from "../lib/model-choice";
+import {getModelChoice, loadModels, setModelChoice} from "../lib/model-choice";
 import {getThinkingMode, setThinkingMode} from "../lib/thinking-choice";
 import {
   WORKSPACE_REF_MIME,
   WORKSPACE_TREE_CHANGED_EVENT,
   skillsApi,
-  workspaceApi,
   type SkillInfo,
 } from "../lib/api";
 import {
-  flattenEntries,
   isSpace,
   resolveFileRef,
   resolveSkill,
-  setWorkspaceEntries,
+  useWorkspaceEntries,
   tokenizePlainText,
   type FileRef,
 } from "../lib/workspace-refs";
@@ -43,6 +41,16 @@ import {
 import {ChatAttachmentList} from "./chat-attachment-list";
 
 const MAX_SKILL_MENU_ITEMS = 8;
+
+const PREFERENCE_CHANGED = "cortex:composer-preference";
+function subscribePreferences(refresh: () => void) {
+  window.addEventListener(PREFERENCE_CHANGED, refresh);
+  window.addEventListener("storage", refresh);
+  return () => {
+    window.removeEventListener(PREFERENCE_CHANGED, refresh);
+    window.removeEventListener("storage", refresh);
+  };
+}
 
 /** A prefill that is exactly a skill command (market card: `/name `). */
 const SKILL_PREFILL_RE = /^\/([一-鿿a-z0-9][一-鿿a-z0-9-]{0,63})\s*$/i;
@@ -175,6 +183,8 @@ function findCompleteInlineToken(
 
 export interface ChatComposerProps {
   className?: string;
+  /** Only the new-chat page provides a starter menu. */
+  starters?: ReactNode;
   placeholder?: string;
   /** Composer lifecycle, driven by the chat run. */
   status: ChatStatus;
@@ -189,6 +199,7 @@ export interface ChatComposerProps {
 
 export function ChatComposer({
   className,
+  starters,
   placeholder = chatStrings.composer.placeholder,
   prefill = null,
   prefillSeq = 0,
@@ -202,22 +213,24 @@ export function ChatComposer({
   const [isFileDragging, setIsFileDragging] = useState(false);
   // "自动授权" toggle: persisted per browser (localStorage), hydrated after
   // mount (SSR-safe) and shared with the chat hook via the same store.
-  const [autoApprove, setAutoApproveState] = useState(false);
-  useEffect(() => {
-    setAutoApproveState(getAutoApprove());
-  }, []);
+  const autoApprove = useSyncExternalStore(subscribePreferences, getAutoApprove, () => false);
   const toggleAutoApprove = useCallback(() => {
-    setAutoApproveState((prev) => {
-      setAutoApprove(!prev);
-      return !prev;
-    });
+    setAutoApprove(!getAutoApprove());
+    window.dispatchEvent(new Event(PREFERENCE_CHANGED));
   }, []);
   // Model picker: the selected model id rides along with every run — the chat
   // hook reads the same store at send time (see lib/model-choice). Hydrated
   // after mount (SSR-safe), like the auto-approve toggle.
-  const [model, setModel] = useState(CHAT_MODELS[0]?.id ?? "");
+  const [models, setModels] = useState<readonly string[]>([]);
+  const [model, setModel] = useState<string | null>(null);
   useEffect(() => {
-    setModel(getModelChoice());
+    const controller = new AbortController();
+    void loadModels(controller.signal).then((choices) => {
+      if (controller.signal.aborted) return;
+      setModels(choices);
+      setModel(getModelChoice() ?? null);
+    });
+    return () => controller.abort();
   }, []);
   const changeModel = useCallback((id: string) => {
     setModel(id);
@@ -226,34 +239,33 @@ export function ChatComposer({
   // Thinking picker: "off" or an effort level. Rides along with every run
   // (the chat hook reads the same store at send time, see lib/thinking-choice).
   // Hydrated after mount (SSR-safe), like the model picker.
-  const [thinking, setThinking] = useState<ThinkingMode>("medium");
-  useEffect(() => {
-    setThinking(getThinkingMode());
-  }, []);
+  const thinking = useSyncExternalStore<ThinkingMode>(subscribePreferences, getThinkingMode, () => "auto");
   const changeThinking = useCallback((mode: ThinkingMode) => {
-    setThinking(mode);
     setThinkingMode(mode);
+    window.dispatchEvent(new Event(PREFERENCE_CHANGED));
   }, []);
   // Slash menus: `/` = skills, `@` = workspace files. Fetched lists + the
   // token-field state that tracks the active trigger, query, and inserts chips.
   const [skills, setSkills] = useState<SkillInfo[]>([]);
-  const [files, setFiles] = useState<FileRef[]>([]);
+  const {entries, refresh: loadFiles} = useWorkspaceEntries();
+  const files = entries.slice(0, 500);
   // allowsSpaces: workspace folder names contain spaces — without it the @
   // menu would close at the first space and such paths could never be picked.
   const tokens = usePromptInputTokens<ComposerToken>({triggers: ["/", "@"], allowsSpaces: true});
   const tokensRef = useRef(tokens);
-  tokensRef.current = tokens;
+  useLayoutEffect(() => {
+    tokensRef.current = tokens;
+  }, [tokens]);
   const skillsRef = useRef<SkillInfo[]>([]);
   useEffect(() => {
     skillsRef.current = skills;
   }, [skills]);
-  const filesRef = useRef<FileRef[]>([]);
-  useEffect(() => {
-    filesRef.current = files;
-  }, [files]);
   // Uncapped entry list for @ref resolution (the menu state above is sliced
   // to 500 — deep paths must still resolve to chips).
-  const filesAllRef = useRef<FileRef[]>([]);
+  const filesAllRef = useRef(entries);
+  useLayoutEffect(() => {
+    filesAllRef.current = entries;
+  }, [entries]);
   const attachmentsRef = useRef<PendingAttachment[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
   // The token field's contenteditable node — re-focused when a run settles
@@ -265,41 +277,16 @@ export function ChatComposer({
   // from flickering while the pointer moves inside the composer.
   const dragDepthRef = useRef(0);
   const skillsInFlightRef = useRef(false);
-  const filesInFlightRef = useRef(false);
   const prevStatusRef = useRef<ChatStatus>(status);
 
-  const loadSkills = useCallback(async () => {
+  const loadSkills = useCallback(() => {
     if (skillsInFlightRef.current) return;
     skillsInFlightRef.current = true;
-    try {
-      // Shared (marketplace) skills are not invocable until installed — the
-      // `/` menu only lists what the user can actually run.
-      setSkills((await skillsApi.list()).filter((s) => s.source !== "shared"));
-    } catch {
-      // backend offline or no skills: the menu simply stays closed
-    } finally {
-      skillsInFlightRef.current = false;
-    }
-  }, []);
-
-  const loadFiles = useCallback(async () => {
-    if (filesInFlightRef.current) return;
-    filesInFlightRef.current = true;
-    try {
-      // depth=8 is the backend's max — the default (4) hid deeply nested files
-      const tree = await workspaceApi.tree(8);
-      const entries = flattenEntries(tree);
-      filesAllRef.current = entries;
-      // publish for the user-message bubble (resolves @refs whose directory
-      // names contain spaces)
-      setWorkspaceEntries(entries);
-      // cap the candidate pool; the menu shows at most MAX_MENU_ITEMS anyway
-      setFiles(entries.slice(0, 500));
-    } catch {
-      // backend offline or empty workspace: the @ menu simply stays closed
-    } finally {
-      filesInFlightRef.current = false;
-    }
+    // Shared skills are not invocable until installed.
+    void skillsApi.list()
+      .then((available) => setSkills(available.filter((s) => s.source !== "shared")))
+      .catch(() => undefined)
+      .finally(() => {skillsInFlightRef.current = false;});
   }, []);
 
   useEffect(() => {
@@ -371,6 +358,10 @@ export function ChatComposer({
     lastPrefillText.current = prefill;
     lastPrefillSeq.current = prefillSeq;
     applyPrefill(prefill, skillsRef.current);
+    if (prefillSeq > 0) {
+      const frame = requestAnimationFrame(() => tokenInputRef.current?.focus());
+      return () => cancelAnimationFrame(frame);
+    }
   }, [prefill, prefillSeq, applyPrefill]);
 
   // The skill list loads async: when a skill-command prefill was applied as
@@ -401,6 +392,17 @@ export function ChatComposer({
   const skillItems = tokens.trigger === "/" ? filterSkills(skills, tokens.query) : [];
   const fileItems = tokens.trigger === "@" ? filterFiles(files, tokens.query) : [];
   const menuOpen = tokens.isOpen && (skillItems.length > 0 || fileItems.length > 0);
+
+  const openPicker = (trigger: "/" | "@") => {
+    const field = tokensRef.current;
+    const pos = field.value.caretPosition;
+    // Insert at the caret just as if the trigger had been typed. Preserve
+    // existing text, attachments and structured tokens in the draft.
+    field.setValue((prev) =>
+      prev.replaceRangeWithSegments(pos, pos, [{type: "text", text: value ? ` ${trigger}` : trigger}], false),
+    );
+    tokenInputRef.current?.focus();
+  };
 
   const insertSkill = useCallback((skill: SkillInfo) => {
     // Token text keeps the leading `/` so the serialized message still starts
@@ -611,7 +613,7 @@ export function ChatComposer({
         onSubmit={handleSubmit}
         onValueChange={setValue}
       >
-        <PromptInput.Shell>
+        <PromptInput.Shell className="cortex-composer">
           <PromptInput.Content>
             {attachments.length ? (
               <PromptInput.Attachments>
@@ -628,7 +630,7 @@ export function ChatComposer({
             <div className="contents" onPaste={handleTokenPaste}>
             <PromptInput.Tokens>
               <PromptInput.TokenInput
-                className="min-h-24"
+                className="min-h-16"
                 placeholder={placeholder}
                 ref={tokenInputRef}
                 tokens={tokens}
@@ -650,6 +652,7 @@ export function ChatComposer({
               </PromptInput.TokenInput>
               <PromptInput.TokenSuggestions
                 className="bg-background border-border shadow-popover rounded-2xl border"
+                aria-label={tokens.trigger === "@" ? "引用文件" : "调用技能"}
                 isOpen={menuOpen}
                 tokens={tokens}
               >
@@ -657,7 +660,7 @@ export function ChatComposer({
                     the popover element itself is not honored, so the list must
                     be wrapped to stay bounded (and scrollable). */}
                 <div className="max-h-[20rem] overflow-y-auto p-1">
-                  <ListBox>
+                  <ListBox aria-label={tokens.trigger === "@" ? "工作区文件" : "技能"}>
                   {tokens.trigger === "@"
                     ? fileItems.map((file) => (
                         <ListBox.Item
@@ -706,7 +709,7 @@ export function ChatComposer({
             </PromptInput.Tokens>
             </div>
           </PromptInput.Content>
-          <PromptInput.Toolbar>
+          <PromptInput.Toolbar className="@container">
             <PromptInput.ToolbarStart>
               <input
                 ref={fileInputRef}
@@ -724,42 +727,34 @@ export function ChatComposer({
                 tooltip={chatStrings.composer.attach}
                 onPress={() => fileInputRef.current?.click()}
               >
-                <Paperclip className="size-4" />
+                <Plus className="size-5" />
               </PromptInput.Action>
-              {/* Model + thinking pickers share a hover group: the thinking
-                  picker reveals right after the model picker on hover. It stays
-                  mounted (display:none never unmounts) and reveals while either
-                  Select inside the group is open (RAC sets data-open on the
-                  Select root only while its popover is up) — group-has covers
-                  the model picker, whose dropdown is a portal: moving the
-                  pointer onto its items leaves the group's hover, and without
-                  this the thinking trigger would vanish mid-interaction. */}
-              <div className="group/model flex items-center gap-2">
+              <div className="flex min-w-0 items-center gap-1">
                 <Select
                   aria-label={chatStrings.composer.model}
                   selectedKey={model}
                   onSelectionChange={(key) => changeModel(String(key))}
-                  isDisabled={isGenerating || disabled}
-                  placeholder="选择模型"
+                  isDisabled={isGenerating || disabled || !models.length}
+                  placeholder="默认模型"
                   variant="secondary"
                 >
-                  <Select.Trigger className="flex items-center gap-2">
-                    <Globe className="size-4 shrink-0" />
-                    <Select.Value />
-                    <Select.Indicator />
+                  <Select.Trigger className="flex items-center gap-2 @max-[32rem]:size-10 @max-[32rem]:justify-center @max-[32rem]:p-0">
+                    <Globe className="hidden size-4 shrink-0 @max-[32rem]:block" />
+                    <Select.Value className="max-w-40 truncate @max-[32rem]:hidden" />
+                    <Select.Indicator className="@max-[32rem]:hidden" />
                   </Select.Trigger>
                   <Select.Popover>
                     <ListBox>
-                      {CHAT_MODELS.map((model) => (
-                        <ListBox.Item key={model.id} id={model.id} textValue={model.label}>
-                          {model.label}
+                      {models.map((model) => (
+                        <ListBox.Item key={model} id={model} textValue={model}>
+                          {model}
                           <ListBox.ItemIndicator />
                         </ListBox.Item>
                       ))}
                     </ListBox>
                   </Select.Popover>
                 </Select>
-                <div className="hidden group-hover/model:flex group-has-[[data-open]]/model:flex">
+                <div className="flex">
                   <Select
                     aria-label={chatStrings.composer.thinking}
                     selectedKey={thinking}
@@ -767,10 +762,12 @@ export function ChatComposer({
                     isDisabled={isGenerating || disabled}
                     variant="secondary"
                   >
-                    <Select.Trigger className="flex items-center gap-2">
+                    <Select.Trigger className="flex items-center gap-2 @max-[32rem]:size-10 @max-[32rem]:justify-center @max-[32rem]:p-0">
                       <Bulb className="size-4 shrink-0" />
-                      <Select.Value />
-                      <Select.Indicator />
+                      <Select.Value className="@max-[32rem]:hidden">
+                        思考 · {CHAT_THINKING_MODES.find((mode) => mode.id === thinking)?.label}
+                      </Select.Value>
+                      <Select.Indicator className="@max-[32rem]:hidden" />
                     </Select.Trigger>
                     {/* min-w-64: the trigger is narrow (icon + value); the
                         popover must be wide enough for the option descriptions. */}
@@ -802,12 +799,23 @@ export function ChatComposer({
               </PromptInput.Action>
             </PromptInput.ToolbarStart>
             <PromptInput.ToolbarEnd>
-              <PromptInput.Send aria-label={sendLabel} isDisabled={!canSend} />
+              <PromptInput.Send className="cortex-send" aria-label={sendLabel} isDisabled={!canSend} />
             </PromptInput.ToolbarEnd>
           </PromptInput.Toolbar>
         </PromptInput.Shell>
-        <PromptInput.Footer>{chatStrings.disclaimer}</PromptInput.Footer>
+        {!starters && <PromptInput.Footer>{chatStrings.disclaimer}</PromptInput.Footer>}
       </PromptInput>
+      {starters && (
+        <div className="mt-5 flex flex-wrap justify-center gap-2 @lg:gap-3">
+          {starters}
+          <button type="button" className="cortex-shortcut" onClick={() => openPicker("/")}>
+            <MagicWand className="size-4" aria-hidden />调用技能
+          </button>
+          <button type="button" className="cortex-shortcut" onClick={() => openPicker("@")}>
+            <FolderIcon className="size-4" aria-hidden />引用文件
+          </button>
+        </div>
+      )}
       {isFileDragging && (
         <div className="border-primary/60 bg-background/80 pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-3xl border-2 border-dashed backdrop-blur-[1px]">
           <span className="text-primary text-sm font-medium">{chatStrings.composer.dropFiles}</span>

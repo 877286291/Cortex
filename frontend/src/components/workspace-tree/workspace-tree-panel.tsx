@@ -9,6 +9,8 @@ import {
   FolderArrowUp,
   FolderOpen,
   FolderTree,
+  Terminal,
+  FileText,
   House,
   TrashBin,
 } from "@gravity-ui/icons";
@@ -50,6 +52,7 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
   // Destructure stable (useCallback) refs so effect deps don't track the
   // whole ws object (recreated every render).
   const {
+    scope,
     load,
     openPreview,
     closePreview,
@@ -328,8 +331,8 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
     [setSelectedKeys],
   );
 
-  // Clicking a directory row (anywhere except the chevron, which toggles on
-  // its own) expands/collapses it, like an OS file explorer — except the
+  // Clicking a directory row (outside its drag handle and chevron)
+  // expands/collapses it, like an OS file explorer — except the
   // synthetic 家目录 root, which selects but never toggles: everything in
   // the workspace is nested under it, so collapsing it would empty the
   // whole tree (it read as "the workspace got hidden"). Right-clicking
@@ -353,6 +356,7 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
       // it, so plain clicks only.
       if (e.ctrlKey || e.metaKey || e.shiftKey) return;
       const target = e.target as HTMLElement;
+      if (target.closest('[data-slot="file-tree-drag-handle"]')) return;
       const chevron = target.closest(".file-tree__chevron");
       if (chevron) {
         // The home row's chevron slot hosts the 全部展开/折叠 control
@@ -491,6 +495,7 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
       const errors: string[] = [];
       for (const rawKey of keys) {
         const id = String(rawKey);
+        if (id === HOME_DIR_ID) continue;
         if (id === targetParent || targetParent.startsWith(id + "/")) {
           errors.push(`「${nameOf(id)}」不能移动到自身或其子目录`);
           continue;
@@ -499,7 +504,7 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
         const to = relTarget ? `${relTarget}/${name}` : name;
         if (to === id) continue; // dropped back onto its own location
         try {
-          await workspaceApi.moveFile(id, to);
+          await workspaceApi.moveFile(id, to, scope);
           moved += 1;
         } catch (e) {
           errors.push(`「${name}」${mapMoveError(e instanceof Error ? e.message : "移动失败")}`);
@@ -523,7 +528,7 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
         flashDndNotice(errors.join("；"));
       }
     },
-    [byId, closePreview, flashDndNotice, load, previewPath],
+    [byId, closePreview, flashDndNotice, load, previewPath, scope],
   );
 
   // Counts for the delete confirmation (single item keeps the classic text).
@@ -535,7 +540,7 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
     // The custom MIME marks this as a workspace-path drag so the chat composer
     // can accept it (drop = @-reference) without colliding with plain-text drags.
     getItems: (keys) =>
-      [...keys].map((k) => ({
+      [...keys].filter((k) => k !== HOME_DIR_ID).map((k) => ({
         "text/plain": String(k),
         [WORKSPACE_REF_MIME]: String(k),
       })),
@@ -548,10 +553,10 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
   });
 
   return (
-    <div className="bg-background flex h-full w-full flex-col">
-      <div className="border-border bg-background sticky top-0 z-10 flex items-center gap-2 border-b px-3 py-2">
-        <FolderTree className="text-muted size-4" />
-        <span className="text-foreground text-sm font-semibold">工作区</span>
+    <div className="cortex-workspace @container/workspace bg-background flex h-full w-full flex-col">
+      <div className="border-border bg-background sticky top-0 z-10 flex items-center border-b p-2 @[18rem]/workspace:gap-2 @[18rem]/workspace:px-3">
+        <FolderTree className="hidden size-5 text-[var(--cortex-ink)] @[18rem]/workspace:block" />
+        <span className="text-foreground shrink-0 text-sm font-semibold">工作区</span>
         <span className="flex-1" />
         {deleteTargetKeys.length > 1 ? (
           <Tooltip delay={0}>
@@ -633,11 +638,11 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
         onSelectionChange={(key) => ws.setTab(String(key))}
         selectedKey={ws.tab}
       >
-        <Tabs.List className="shrink-0">
-          <Tabs.Tab id="dirs">目录</Tabs.Tab>
-          <Tabs.Tab id="term">终端</Tabs.Tab>
+        <Tabs.List className="mx-2 mt-2 w-auto min-w-0 shrink-0 self-stretch">
+          <Tabs.Tab id="dirs" className="gap-1.5 px-2"><Folder aria-hidden className="hidden size-3.5 @[18rem]/workspace:block" />目录</Tabs.Tab>
+          <Tabs.Tab id="term" className="gap-1.5 px-2"><Terminal aria-hidden className="hidden size-3.5 @[18rem]/workspace:block" />终端</Tabs.Tab>
           {/* The preview tab only exists while a file is open. */}
-          {ws.previewPath != null && <Tabs.Tab id="preview">预览</Tabs.Tab>}
+          {ws.previewPath != null && <Tabs.Tab id="preview" className="gap-1.5 px-2"><FileText aria-hidden className="hidden size-3.5 @[18rem]/workspace:block" />预览</Tabs.Tab>}
         </Tabs.List>
 
         {/* Flex column so the inner wrapper can GROW with a long tree:
@@ -714,16 +719,16 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
                 const isDir = item.type === "dir";
                 return (
                   <FileTree.Item
-                    dragIcon={false}
+                    className={item.id === HOME_DIR_ID ? "[&_.file-tree__drag-handle]:invisible" : undefined}
                     icon={
                       item.id === HOME_DIR_ID ? (
-                        <House className="text-accent size-4" />
+                        <House className="text-[var(--cortex-ink)] size-4" />
                       ) : isDir ? (
                         ({isExpanded}) =>
                           isExpanded ? (
-                            <FolderOpen className="text-accent size-4" />
+                            <FolderOpen className="text-[var(--cortex-ink)] size-4" />
                           ) : (
-                            <Folder className="text-accent size-4" />
+                            <Folder className="text-[var(--cortex-ink)] size-4" />
                           )
                       ) : (
                         <FileIcon name={item.name} />
@@ -820,7 +825,7 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
         onDownload={() => {
           setMenu(null);
           if (menuNode?.type === "file")
-            window.open(workspaceApi.downloadUrl(menuNode.id), "_blank", "noopener");
+            window.open(workspaceApi.downloadUrl(menuNode.id, scope), "_blank", "noopener");
         }}
         onCopyPath={() => {
           setMenu(null);

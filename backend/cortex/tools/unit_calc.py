@@ -1,7 +1,7 @@
 """Unit conversion + safe calculator tools."""
 from __future__ import annotations
 
-import math
+from decimal import Decimal, DecimalException, localcontext, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Underflow
 import re
 
 from langchain_core.tools import tool
@@ -147,23 +147,43 @@ async def unit(value: float, from_: str, to: str) -> dict:
         "(temperature also supports 摄氏/华氏/开尔文). Check unit names, e.g. km/mi, kg/lb, gb/mb.")
 
 
-def _tokenize(s: str):
+_IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,31}")
+_ROUNDING = {"floor": ROUND_FLOOR, "ceil": ROUND_CEILING}
+_EXTREMA = {"min": min, "max": max}
+_FUNCTIONS = _ROUNDING.keys() | _EXTREMA.keys() | {"round"}
+
+
+def _tokenize(s: str, variables):
+    if len(s) > 4096:
+        raise ValueError("Expression too long")
     toks = []
     i = 0
-    s = re.sub(r"\s+", "", s)
     while i < len(s):
         c = s[i]
+        if c.isspace():
+            i += 1
+            continue
+        if match := _IDENTIFIER.match(s, i):
+            key = match[0]
+            if key in _FUNCTIONS:
+                toks.append(("func", key))
+            elif key in variables:
+                toks.append(("num", variables[key]))
+            else:
+                raise ValueError(f"Unknown variable {key}")
+            i = match.end()
+            continue
         if c.isdigit() or c == ".":
             j = i
             while j < len(s) and (s[j].isdigit() or s[j] == "."):
                 j += 1
             raw = s[i:j]
-            if raw.count(".") > 1:
+            if raw == "." or raw.count(".") > 1:
                 raise ValueError(f'Invalid number "{raw}"')
-            toks.append(("num", float(raw)))
+            toks.append(("num", Decimal(raw)))
             i = j
             continue
-        if c in "+-*/%^()":
+        if c in "+-*/%^(),":
             toks.append(("op", c))
             i += 1
             continue
@@ -171,8 +191,8 @@ def _tokenize(s: str):
     return toks
 
 
-def _calc(s: str):
-    toks = _tokenize(s)
+def _calc(s: str, variables=None):
+    toks = _tokenize(s, variables or {})
     pos = 0
 
     def peek():
@@ -209,7 +229,11 @@ def _calc(s: str):
                         raise ValueError("Division by zero")
                     left = left / right
                 else:
-                    left = left % right
+                    if not right:
+                        raise ValueError("Division by zero")
+                    left %= right
+                    if left and left.is_signed() != right.is_signed():
+                        left += right
             else:
                 return left
 
@@ -218,7 +242,8 @@ def _calc(s: str):
         t = peek()
         if t and t[0] == "op" and t[1] == "^":
             nxt()
-            return base ** power()
+            exponent = power()
+            return Decimal(1) if not exponent else base ** exponent
         return base
 
     def unary():
@@ -235,12 +260,34 @@ def _calc(s: str):
             raise ValueError("Unexpected end of expression")
         if t[0] == "num":
             return t[1]
-        if t[0] == "op" and t[1] == "(":
+        function = None
+        if t[0] == "func":
+            function = t[1]
+            t = nxt()
+            if t != ("op", "("):
+                raise ValueError("Expected parenthesized argument")
+        if t == ("op", "("):
             v = additive()
+            if function == "round":
+                places = Decimal(0)
+                if peek() == ("op", ","):
+                    nxt()
+                    places = additive()
+                if not -32 <= places <= 32 or places != int(places):
+                    raise ValueError("round requires integer places between -32 and 32")
+                with localcontext() as ctx:
+                    ctx.prec = 600
+                    v = v.quantize(Decimal(1).scaleb(-int(places)), rounding=ROUND_HALF_UP)
+            if function in _EXTREMA:
+                if peek() != ("op", ","):
+                    raise ValueError("Expected two or more arguments")
+                while peek() == ("op", ","):
+                    nxt()
+                    v = _EXTREMA[function](v, additive())
             close = nxt()
             if not close or close[0] != "op" or close[1] != ")":
                 raise ValueError("Missing closing parenthesis")
-            return v
+            return v.to_integral_value(rounding=_ROUNDING[function]) if function in _ROUNDING else v
         raise ValueError(f'Unexpected token "{t[1]}"')
 
     result = additive()
@@ -249,15 +296,84 @@ def _calc(s: str):
     return result
 
 
+def _evaluate(expression, variables):
+    result = _calc(expression, variables)
+    if not result.is_finite() or abs(result.as_tuple().exponent) > 600 or result.adjusted() > 500:
+        raise ValueError("Result outside supported range")
+    return result
+
+
+def _batch(expression):
+    if len(expression) > 4096:
+        raise ValueError("Expression too long")
+    parts = expression.strip().rstrip(";").split(";")
+    values = {}
+    outputs = []
+    assignments = 0
+    for position, item in enumerate(parts):
+        # Accept only static labels followed by references. Never evaluate strings.
+        label = r'"[^"\\]{0,64}"'
+        reference = r'[A-Za-z][A-Za-z0-9_]{0,31}'
+        if '"' in item:
+            fields = re.split(r'\s*\+\s*', item.strip())
+            if len(fields) % 2 or not all(re.fullmatch(label, x) for x in fields[::2]) or not all(
+                    re.fullmatch(reference, x) for x in fields[1::2]):
+                raise ValueError("Only literal labels and assigned names can be returned")
+            item = ",".join(fields[1::2])
+        name, separator, formula = item.partition("=")
+        last = position == len(parts) - 1
+        if last and separator and _IDENTIFIER.fullmatch(name.strip()) and name.strip() not in values:
+            selection = formula.strip()
+            if (selection.startswith("{") and selection.endswith("}")) or (
+                    selection.startswith("[") and selection.endswith("]")):
+                item, separator = selection, ""
+        if not separator:
+            if last and not outputs and re.search(r"[+*/%^()-]", item):
+                # A trailing arithmetic expression returns the prior variables and its value.
+                result = _evaluate(item, values)
+                key = "result"
+                while key in values:
+                    key += "_"
+                values[key] = result
+                continue
+            # Models may explicitly list the variables to return after the assignments.
+            fields = item.strip()
+            if fields and fields[0] in "{[" and fields[-1] == {"{": "}", "[": "]"}[fields[0]]:
+                fields = fields[1:-1]
+            for field in fields.split(","):
+                key = field.strip()
+                if key not in values or key in outputs:
+                    raise ValueError("Expected distinct previously assigned result names")
+                outputs.append(key)
+            continue
+        assignments += 1
+        if outputs or assignments > 32:
+            raise ValueError("Use at most 32 assignments followed by optional result names")
+        name = name.strip()
+        update = name in values and re.search(r"\b" + re.escape(name) + r"\b", formula)
+        if not _IDENTIFIER.fullmatch(name) or name in _FUNCTIONS or (name in values and not update):
+            raise ValueError("Expected a unique variable name for each assignment")
+        values[name] = _evaluate(formula, values)
+    return {key: format(values[key], "f") for key in outputs or values}
+
+
 @tool
 async def calculator(expression: str) -> dict:
     """Evaluate an arithmetic expression. Supports + - * / % ^ (power), parentheses,
-    unary minus, and decimals. Returns the numeric result as a string.
+    unary minus, decimals, ceil and floor. A single expression returns a result string.
+    For dependent expressions use "a=3*2;b=ceil(a/4)" to get named results.
 
     Args:
         expression: The arithmetic expression, e.g. "(3 + 5) * 2 ^ 3 / 4".
     """
-    result = _calc(expression)
-    if not math.isfinite(result):
-        raise ValueError("Result is not a finite number")
-    return {"expression": expression, "result": str(round(result, 10))}
+    try:
+        with localcontext() as ctx:
+            ctx.prec = 64
+            ctx.Emax, ctx.Emin = 500, -500
+            ctx.traps[Underflow] = True
+            if "=" in expression:
+                return {"expression": expression, "results": _batch(expression)}
+            result = _evaluate(expression, {})
+            return {"expression": expression, "result": format(result, "f")}
+    except (DecimalException, RecursionError) as exc:
+        raise ValueError("Invalid expression or arithmetic outside supported range") from exc

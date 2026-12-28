@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 from langchain_core.tools import tool
 
 from .web import search_web, fetchWeb
+from .reuse import reuse
 
 
 def _domain_of(url):
@@ -43,66 +44,78 @@ def _extract_evidence(text, tokens, max_lines=12):
     return "\n".join(ordered) if ordered else "\n".join(lines[:4])
 
 
+async def _search_one(query: str) -> list[dict]:
+    try:
+        return await reuse(("webSearch", query, 6), lambda: search_web(query, 6), ttl=30)
+    except Exception:
+        return []
+
+
 @tool
-async def domain_search(topic: str, sub_queries: list | None = None, max_sources: int = 5) -> dict:
-    """Run a systematic, multi-source external research pass on a topic. Runs several query
-    angles, gathers results across DISTINCT sources, fetches each top page, and returns the
-    evidence-relevant text per source with its URL. Use for deep research where a single
-    webSearch snippet is not enough. Write the answer citing the source urls it returns.
+async def domain_search(topic: str, sub_queries: list[str] | None = None, max_sources: int = 5) -> dict:
+    """Research a topic across distinct domains in parallel. Cite the returned URLs.
+    Use webSearch for quick facts. Offline snippets are background only.
 
     Args:
         topic: The research topic or question (full context).
         sub_queries: Explicit search angles (2-5 recommended). Omit to search the topic.
         max_sources: How many pages to fetch across sources (default 5, max 8).
     """
-    queries = (sub_queries or [topic])[:5]
+    queries = []
+    for query in sub_queries or []:
+        query = query.strip()
+        if query and query not in queries:
+            queries.append(query)
+        if len(queries) == 5:
+            break
+    if not queries and topic.strip():
+        queries.append(topic.strip())
     max_sources = max(1, min(max_sources, 8))
 
-    candidates, seen_url = [], set()
-    for q in queries:
-        try:
-            res = await search_web(q, 6)
-        except Exception:
-            continue
-        for r in res:
-            if r["url"] in seen_url:
-                continue
-            seen_url.add(r["url"])
-            candidates.append({"title": r["title"], "url": r["url"], "snippet": r.get("snippet", "")})
-    if not candidates:
+    # gather preserves the query order even when later searches finish first.
+    batches = await asyncio.gather(*(_search_one(q) for q in queries))
+    by_domain, offline = {}, {}
+    for batch in batches:
+        for hit in batch:
+            domain = _domain_of(hit["url"])
+            group = offline if hit.get("source") == "offline" else by_domain
+            if domain not in group or len(hit.get("snippet", "")) > len(group[domain].get("snippet", "")):
+                group[domain] = hit
+    # A fallback result must never displace a live hit or trigger a network fetch.
+    for domain, hit in offline.items():
+        by_domain.setdefault(domain, hit)
+    if not by_domain:
         return {"topic": topic, "queries": queries, "sources": [], "distinctDomains": 0,
                 "usefulSources": 0, "note": "No usable results from any angle (network-limited or too narrow)."}
 
-    by_domain = {}
-    for c in candidates:
-        d = _domain_of(c["url"])
-        if d not in by_domain or len(c["snippet"]) > len(by_domain[d]["snippet"]):
-            by_domain[d] = c
     deduped = list(by_domain.values())[:max_sources]
     tokens = _topic_tokens(topic, queries)
 
     async def fetch_one(c):
-        evidence, fetched = "", False
+        result = {"title": c["title"], "url": c["url"], "domain": _domain_of(c["url"]),
+                  "source": c.get("source", "web"), "snippet": c.get("snippet", ""),
+                  "evidence": "", "fetched": False}
+        if result["source"] == "offline":
+            return result
+        result["evidence"] = result["snippet"]
         try:
             fr = await fetchWeb.ainvoke({"url": c["url"], "maxChars": 6000})
             if fr.get("ok") and (fr.get("content") or "").strip():
-                fetched = True
-                evidence = _extract_evidence(fr["content"], tokens)
+                result["evidence"] = _extract_evidence(fr["content"], tokens)
+                result["fetched"] = True
         except Exception:
             pass
-        return {"title": c["title"], "url": c["url"], "domain": _domain_of(c["url"]),
-                "snippet": c["snippet"], "evidence": evidence if fetched else c["snippet"], "fetched": fetched}
+        return result
 
     sources = await asyncio.gather(*(fetch_one(c) for c in deduped))
-    distinct = len({s["domain"] for s in sources})
-    useful = sum(1 for s in sources if s["fetched"] or s["snippet"])
-    note = None
+    useful = sum(1 for s in sources if s["evidence"])
+    out = {"topic": topic, "queries": queries, "sources": sources,
+           "distinctDomains": len(sources), "usefulSources": useful}
+    notes = []
+    if any(s["source"] == "offline" for s in sources):
+        notes.append("Offline snippets are background only and cannot verify current facts.")
     if useful < 2:
-        note = "Few usable sources; be cautious and note the limited sources."
-    elif distinct < 2:
-        note = "Sources concentrate on a few domains; cross-verify. Add sub_queries to widen."
-    out = {"topic": topic, "queries": queries, "sources": list(sources),
-           "distinctDomains": distinct, "usefulSources": useful}
-    if note:
-        out["note"] = note
+        notes.append("Few usable sources; be cautious and note the limited sources.")
+    if notes:
+        out["note"] = " ".join(notes)
     return out

@@ -16,19 +16,21 @@ from typing import AsyncIterator
 from fastapi import APIRouter, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from . import approval, config, identity, skills, stores
+from . import approval, background_runs, config, identity, projects, skills, stores, task_store
 from .acting import resolve_identity
-from .agents.coordinator import frame, request_stop, run as run_agent
+from .agents.coordinator import frame, run as run_agent
 from .thread_history import ThreadHistory  # noqa: F401 (re-exported for tests)
 # The replay domain (HISTORY + frame builders) lives in agui_replay; re-exported
 # here so existing imports from this module keep working.
 from .agui_replay import (  # noqa: F401
-    HISTORY,
+    HISTORY, history_key,
     _assistant_turn_frames,
     _bucket_intact,
     _materialize_recorded,
     _record_frame,
+    _run_prefix,
     _seed_history_from_store,
+    _stored_frames,
     _user_turn_frames,
 )
 
@@ -95,9 +97,9 @@ async def _run_stream(thread_id: str, run_id: str, run_input: dict) -> AsyncIter
     """Stream one run live, recording every frame into the thread history for replay."""
     await _seed_history_from_store(thread_id)
     regenerate = bool(run_input.get("regenerate"))
-    # Regenerate re-answers an existing user turn: no user-turn frames of its
-    # own (they would duplicate the bubble on replay).
-    recorded: list[dict] = [] if regenerate else list(_user_turn_frames(run_input))
+    key = history_key(thread_id)
+    prefix = _run_prefix(HISTORY.get(key), run_input)
+    recorded: list[dict] = []
     async for chunk in run_agent(thread_id, run_id, run_input):
         raw = chunk[len("data: "):].strip()
         if raw:
@@ -107,12 +109,11 @@ async def _run_stream(thread_id: str, run_id: str, run_input: dict) -> AsyncIter
                 pass
         yield chunk
     if regenerate:
-        # Replace, don't stack: drop the previous reply's frames now that the
-        # new ones are complete (a failed regenerate leaves the old reply
-        # intact).
-        HISTORY.drop_last_run(thread_id)
+        last = recorded[-1] if recorded else {}
+        if last.get("type") != "RUN_FINISHED" or (last.get("outcome") or {}).get("type") == "cancelled":
+            return
     _materialize_recorded(recorded)
-    HISTORY.append(thread_id, recorded)
+    HISTORY.replace(key, prefix + recorded)
 
 
 async def _connect_stream(thread_id: str, _run_id: str) -> AsyncIterator[str]:
@@ -125,27 +126,13 @@ async def _connect_stream(thread_id: str, _run_id: str) -> AsyncIterator[str]:
     fall back to the durable conversation records (user/assistant text turns) so
     the conversation still renders with its user question and thinking block.
     """
-    events = HISTORY.get(thread_id)
+    events = HISTORY.get(history_key(thread_id))
     if events and _bucket_intact(events):
         for ev in events:
             yield frame(ev)
         return
-    uid = identity.user_id()
-    if not uid or not thread_id:
-        return
-    msg_id = 0
-    for turn in await asyncio.to_thread(stores.thread_turns, uid, thread_id):
-        msg_id += 1
-        mid = f"hist-{msg_id}"
-        if turn["role"] == "user":
-            if not (turn.get("text") or "").strip():
-                continue
-            yield frame({"type": "TEXT_MESSAGE_START", "messageId": mid, "role": "user"})
-            yield frame({"type": "TEXT_MESSAGE_CONTENT", "messageId": mid, "delta": turn["text"]})
-            yield frame({"type": "TEXT_MESSAGE_END", "messageId": mid})
-        else:
-            for ev in _assistant_turn_frames(mid, turn, thread_id):
-                yield frame(ev)
+    for ev in await _stored_frames(thread_id):
+        yield frame(ev)
 
 
 @router.post("/copilotkit")
@@ -168,6 +155,16 @@ async def copilotkit(request: Request):
     if method not in _VALID_METHODS:
         return JSONResponse({"error": "Not found", "method": method}, status_code=404)
     body = envelope.get("body") or {}
+
+    if method in ("agent/run", "agent/connect"):
+        thread = body.get("threadId") or ""
+        if not isinstance(thread, str):
+            return JSONResponse({"message": "会话标识无效"}, status_code=400)
+        try:
+            scope = await asyncio.to_thread(projects.for_thread, uid, thread)
+        except projects.MissingProject:
+            return JSONResponse({"message": "项目会话不存在"}, status_code=404)
+        identity.set_project(scope)
 
     if method == "info":
         return JSONResponse(_info_response())
@@ -198,23 +195,25 @@ async def copilotkit(request: Request):
                 {"error": "invalid_param", "message": f"未知的思考力度：{effort}"},
                 status_code=400,
             )
-        return _sse_response(_run_stream(thread_id, run_id, run_input))
+        if not isinstance(thread_id, str) or not thread_id or not isinstance(run_id, str) or not run_id:
+            return JSONResponse({"message": "缺少会话或运行标识"}, status_code=400)
+        try:
+            run = background_runs.start(uid, thread_id, run_id, run_input, _run_stream)
+        except ValueError as err:
+            return JSONResponse({"message": str(err)}, status_code=409)
+        return _sse_response(run.stream())
 
     if method == "agent/connect":
         thread_id = body.get("threadId") or ""
         run_id = body.get("runId") or ""
-        return _sse_response(_connect_stream(thread_id, run_id))
+        live = background_runs.active.get((uid, thread_id))
+        return _sse_response(live.stream(replay=True) if live else _connect_stream(thread_id, run_id))
 
     if method == "agent/stop":
-        # CopilotKit's stop button POSTs this with the threadId. Flag the active
-        # run so its generator emits RUN_FINISHED(outcome=cancelled) at the next
-        # event boundary (instead of silently no-op'ing and letting the model
-        # keep streaming).
-        run_body = envelope.get("body") or {}
-        params = envelope.get("params") or {}
-        stop_thread = (run_body.get("threadId") or params.get("threadId") or "").strip()
-        if stop_thread:
-            request_stop(stop_thread)
+        stop_thread = (body.get("threadId") or (envelope.get("params") or {}).get("threadId") or "").strip()
+        live = background_runs.active.get((uid, stop_thread))
+        if live and (not body.get("runId") or body["runId"] == live.run_id):
+            live.stop()
         return JSONResponse({"ok": True})
 
     if method == "agent/suggest":
@@ -316,6 +315,37 @@ def _skill_item(s: skills.Skill, uid: str, shared: dict[str, skills.Skill]) -> d
         if s.name in shared and skills.has_skill_update(uid, s.name):
             item["update_available"] = True
     return item
+
+
+@router.get("/agent/tasks")
+async def tasks_list(request: Request):
+    ident = await resolve_identity(request)
+    if ident is None:
+        return _unauthorized()
+    uid = ident[0]
+    unread = request is not None and request.query_params.get("unread") == "1"
+    tasks = await asyncio.to_thread(task_store.history, uid, unread)
+    if not unread:
+        tasks = [run.summary() for run in background_runs.active.values() if run.uid == uid] + tasks
+    return JSONResponse({"tasks": tasks}, headers={"Cache-Control": "no-store"})
+
+
+@router.post("/agent/tasks/read")
+async def mark_task_read(request: Request):
+    ident = await resolve_identity(request)
+    if ident is None:
+        return _unauthorized()
+    body = _parse_envelope(await request.body())
+    await asyncio.to_thread(task_store.acknowledge, ident[0], body.get("threadId"), body.get("runId"))
+    return {"ok": True}
+
+
+@router.get("/agent/models")
+async def models_list(request: Request):
+    """The first model is the deployment default."""
+    if await resolve_identity(request) is None:
+        return _unauthorized()
+    return {"models": config.MODEL_CHOICES}
 
 
 @router.get("/agent/skills")

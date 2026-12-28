@@ -1,11 +1,12 @@
 "use client";
 
-import {ArrowDownToLine, ChevronsCollapseUpRight, ChevronsExpandUpRight} from "@gravity-ui/icons";
+import {Archive, ArrowDownToLine, ChevronsCollapseUpRight, ChevronsExpandUpRight} from "@gravity-ui/icons";
 import {Button, Tooltip} from "@heroui/react";
 import {useCallback, useEffect, useRef, useState} from "react";
 import * as pdfjsLib from "pdfjs-dist";
 import * as XLSX from "xlsx";
 
+import {archiveFile, versionPreviewUrl, versionUrl} from "../../lib/artifacts";
 import {workspaceApi} from "../../lib/api";
 import {docxToHtml} from "../../lib/docx-preview";
 import {Markdown} from "../chat-markdown";
@@ -46,11 +47,6 @@ interface PreviewPanelProps {
 function ImagePreview({name, nonce, url}: {name: string; nonce: number; url: string}) {
   const [status, setStatus] = useState<"loading" | "ok" | "error">("loading");
 
-  // Refresh bumps `nonce` (img src is unchanged) — reset so the spinner returns.
-  useEffect(() => {
-    setStatus("loading");
-  }, [url, nonce]);
-
   if (status === "error") {
     return (
       <div className="text-muted flex min-h-80 flex-col items-center justify-center gap-1 px-4 text-center text-sm">
@@ -62,6 +58,7 @@ function ImagePreview({name, nonce, url}: {name: string; nonce: number; url: str
   return (
     <div className="flex min-h-80 items-center justify-center">
       {status === "loading" && <span className="text-muted text-sm">加载中…</span>}
+      {/* eslint-disable-next-line @next/next/no-img-element -- authenticated workspace URL */}
       <img
         key={`${url}#${nonce}`}
         src={url}
@@ -93,7 +90,7 @@ function columnLabel(index: number): string {
  * it in the browser (SheetJS) — the user sees the actual workbook (sheets,
  * cells, formatted values) with no server-side conversion.
  */
-function SheetPreview({name, nonce, path}: {name: string; nonce: number; path: string}) {
+function SheetPreview({nonce, url}: {name: string; nonce: number; url: string}) {
   const [state, setState] = useState<"loading" | "ready" | "error">("loading");
   const [message, setMessage] = useState("");
   const [sheets, setSheets] = useState<{name: string; rows: string[][]; total: number}[]>([]);
@@ -101,11 +98,9 @@ function SheetPreview({name, nonce, path}: {name: string; nonce: number; path: s
 
   useEffect(() => {
     let cancelled = false;
-    setState("loading");
-    setMessage("");
     (async () => {
       try {
-        const res = await fetch(workspaceApi.previewUrl(path, {raw: true}), {cache: "no-store"});
+        const res = await fetch(url, {cache: "no-store"});
         if (!res.ok) {
           if (cancelled) return;
           const data = (await res.json().catch(() => null)) as {error?: string} | null;
@@ -132,7 +127,7 @@ function SheetPreview({name, nonce, path}: {name: string; nonce: number; path: s
     return () => {
       cancelled = true;
     };
-  }, [path, nonce]);
+  }, [url, nonce]);
 
   if (state === "error") {
     return (
@@ -182,7 +177,7 @@ function SheetPreview({name, nonce, path}: {name: string; nonce: number; path: s
       ) : null}
       <div className="min-h-0 flex-1 overflow-auto">
         <table className="w-full border-collapse text-xs">
-          <thead className="text-muted sticky top-0 z-10 bg-muted">
+          <thead className="text-foreground sticky top-0 z-10 bg-surface-secondary">
             <tr>
               <th className="border-border w-12 select-none border px-2 py-1 text-right font-normal">#</th>
               {Array.from({length: colCount}, (_, ci) => (
@@ -239,7 +234,6 @@ function PdfPage({
   useEffect(() => {
     let cancelled = false;
     let renderTask: pdfjsLib.RenderTask | null = null;
-    setStatus("rendering");
     (async () => {
       try {
         const page = await pdf.getPage(pageNum);
@@ -277,7 +271,7 @@ function PdfPage({
         className="block rounded-md bg-white shadow-sm"
       />
       {status !== "done" ? (
-        <div className="bg-white/80 text-muted absolute inset-0 flex items-center justify-center rounded-md text-xs">
+        <div className="bg-white/80 text-zinc-700 absolute inset-0 flex items-center justify-center rounded-md text-xs">
           {status === "error" ? "该页渲染失败" : "渲染中…"}
         </div>
       ) : null}
@@ -291,7 +285,7 @@ function PdfPage({
  * would just pop a download dialog for a plain <iframe>, so we render
  * client-side. `url` may be a real .pdf or a LibreOffice-converted PDF.
  */
-function PdfPreview({name, nonce, url}: {name: string; nonce: number; url: string}) {
+function PdfPreview({nonce, url}: {name: string; nonce: number; url: string}) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
   const [pdf, setPdf] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
@@ -319,9 +313,6 @@ function PdfPreview({name, nonce, url}: {name: string; nonce: number; url: strin
     // without it, rapidly clicking through documents keeps every previous
     // fetch alive to completion.
     const ctrl = new AbortController();
-    setPdf(null);
-    setNumPages(0);
-    setError("");
     fetch(url, {cache: "no-store", signal: ctrl.signal})
       .then(async (res) => {
         if (!res.ok) throw new Error(`PDF 加载失败 (${res.status})`);
@@ -371,7 +362,7 @@ function PdfPreview({name, nonce, url}: {name: string; nonce: number; url: strin
           {Array.from({length: Math.min(numPages, PDF_MAX_PAGES)}, (_, i) => (
             // Math.max: the guard above only checks width > 0, and a collapsed
             // panel (width <= 12) would hand PdfPage a zero/negative scale.
-            <PdfPage key={i} pdf={pdf} pageNum={i + 1} width={Math.max(64, width - 12)} />
+            <PdfPage key={i + ":" + width} pdf={pdf} pageNum={i + 1} width={Math.max(64, width - 12)} />
           ))}
           {numPages > PDF_MAX_PAGES ? (
             <div className="text-muted py-2 text-center text-xs">
@@ -390,15 +381,13 @@ function PdfPreview({name, nonce, url}: {name: string; nonce: number; url: strin
  * and images render directly (rich formatting like fonts/margins is
  * simplified by design).
  */
-function DocxPreview({name, nonce, path}: {name: string; nonce: number; path: string}) {
+function DocxPreview({nonce, url}: {name: string; nonce: number; url: string}) {
   const [state, setState] = useState<"loading" | "ok" | "error">("loading");
   const [html, setHtml] = useState("");
 
   useEffect(() => {
     let cancelled = false;
-    setState("loading");
-    setHtml("");
-    fetch(workspaceApi.previewUrl(path, {raw: true}), {cache: "no-store"})
+    fetch(url, {cache: "no-store"})
       .then(async (res) => {
         if (!res.ok) throw new Error(`文件加载失败 (${res.status})`);
         const buf = await res.arrayBuffer();
@@ -413,7 +402,7 @@ function DocxPreview({name, nonce, path}: {name: string; nonce: number; path: st
     return () => {
       cancelled = true;
     };
-  }, [path, nonce]);
+  }, [url, nonce]);
 
   if (state === "error") {
     return (
@@ -430,8 +419,8 @@ function DocxPreview({name, nonce, path}: {name: string; nonce: number; path: st
   }
   return (
     <div
-      key={`${path}#${nonce}`}
-      className="docx-preview bg-white min-h-80 rounded-md px-6 py-5 shadow-sm"
+      key={`${url}#${nonce}`}
+      className="docx-preview bg-background min-h-80 rounded-md px-6 py-5 shadow-sm"
       dangerouslySetInnerHTML={{__html: html}}
     />
   );
@@ -444,14 +433,13 @@ function DocxPreview({name, nonce, path}: {name: string; nonce: number; path: st
  * progress; the PDF then renders via pdf.js. Spreadsheets use SheetPreview,
  * .docx uses DocxPreview — neither is converted.
  */
-function OfficePreview({name, nonce, path}: {name: string; nonce: number; path: string}) {
+function OfficePreview({name, nonce, url}: {name: string; nonce: number; url: string}) {
   const [state, setState] = useState<"converting" | "ready" | "error">("converting");
   const [message, setMessage] = useState("");
 
   useEffect(() => {
     let cancelled = false;
-    setState("converting");
-    fetch(workspaceApi.previewUrl(path), {method: "HEAD", cache: "no-store"})
+    fetch(url, {method: "HEAD", cache: "no-store"})
       .then(async (res) => {
         if (cancelled) return;
         if (!res.ok) {
@@ -470,9 +458,7 @@ function OfficePreview({name, nonce, path}: {name: string; nonce: number; path: 
     return () => {
       cancelled = true;
     };
-  }, [path, nonce]);
-
-  const url = workspaceApi.previewUrl(path);
+  }, [url, nonce]);
 
   if (state === "error") {
     return (
@@ -491,6 +477,34 @@ function OfficePreview({name, nonce, path}: {name: string; nonce: number; path: 
       )}
       {state === "ready" && <PdfPreview name={name} nonce={nonce} url={url} />}
     </div>
+  );
+}
+
+function ArchiveButton({path}: {path: string}) {
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState(false);
+  return (
+    <>
+      <Tooltip delay={0}>
+        <Button aria-label="保存到成果库" isIconOnly size="sm" variant="ghost" isDisabled={busy}
+          onPress={async () => {
+            setBusy(true);
+            try {
+              const version = await archiveFile(path);
+              setMessage("已保存到成果库 · V" + version);
+            } catch (err) {
+              setMessage(err instanceof Error ? err.message : "归档失败");
+            } finally {
+              setBusy(false);
+            }
+          }}>
+          <Archive className="size-4" />
+        </Button>
+        <Tooltip.Content placement="bottom">保存到成果库</Tooltip.Content>
+      </Tooltip>
+      {message && <button className="bg-surface border-border absolute top-full right-2 z-20 w-48 max-w-[calc(100%-1rem)] rounded-lg border p-2 text-xs shadow-md"
+        onClick={() => setMessage("")} aria-live="polite">{message} ×</button>}
+    </>
   );
 }
 
@@ -526,6 +540,12 @@ export function PreviewPanel({nonce, path, result}: PreviewPanelProps) {
   const isSheet = isSheetFile(fileName); // xlsx/xls/csv — in-browser, no conversion
   const isDocx = isDocxFile(fileName); // docx — parsed in-browser, no conversion
   const isOffice = isOfficeFile(fileName) && !isSheet && !isDocx; // .doc/.pptx/… → LibreOffice PDF
+  const previewUrl = current?.artifactId
+    ? versionPreviewUrl(current.artifactId, isOffice)
+    : path ? workspaceApi.previewUrl(path, {raw: isSheet || isDocx}) : "";
+  const downloadUrl = current?.artifactId
+    ? versionUrl(current.artifactId)
+    : path && current ? workspaceApi.downloadUrl(path) : null;
   // JSON fetch is still used for the size; unknown (0) counts as "small enough".
   const binaryTooLarge = isImage
     ? (current?.size ?? 0) > IMAGE_PREVIEW_MAX
@@ -544,18 +564,23 @@ export function PreviewPanel({nonce, path, result}: PreviewPanelProps) {
         </div>
       ) : (
         <>
-          <div className="border-border flex shrink-0 items-center gap-2 border-b px-3 py-2">
-            <FileIcon name={fileName} />
-            <span className="text-foreground min-w-0 truncate text-sm font-semibold">{fileName}</span>
+          <div className="border-border relative flex shrink-0 flex-wrap items-center gap-1 border-b p-2 @[18rem]/workspace:gap-2 @[18rem]/workspace:px-3">
+            <div className="flex min-w-0 basis-full items-center gap-2 @[18rem]/workspace:flex-1">
+              <FileIcon name={fileName} />
+              <span className="text-foreground min-w-0 truncate text-sm font-semibold" title={fileName}>{fileName}</span>
+            </div>
             <span className="text-muted shrink-0 text-xs">{formatBytes(current?.size)}</span>
-            <span className="flex-1" />
+            <span className="flex-1 @[18rem]/workspace:hidden" />
+            {current?.version && <span className="text-muted text-xs">v{current.version}</span>}
+            {current && !current.artifactId && <ArchiveButton key={path} path={path} />}
             <Tooltip delay={0}>
               <Button
                 aria-label="下载文件"
                 isIconOnly
                 size="sm"
                 variant="secondary"
-                onPress={() => window.open(workspaceApi.downloadUrl(path), "_blank", "noopener")}
+                isDisabled={!downloadUrl}
+                onPress={() => {if (downloadUrl) window.open(downloadUrl, "_blank", "noopener");}}
               >
                 <ArrowDownToLine className="size-4" />
               </Button>
@@ -584,8 +609,16 @@ export function PreviewPanel({nonce, path, result}: PreviewPanelProps) {
               </Tooltip.Content>
             </Tooltip>
           </div>
-          <div className="min-h-0 flex-1 overflow-y-auto p-3">
-            {isImage || isPdf || isOffice || isSheet || isDocx ? (
+          {/* A restore can change the bytes without changing the path. Reset all
+              preview state, including pending renders, for each file generation. */}
+          <div key={path + ":" + nonce} className="min-h-0 flex-1 overflow-y-auto p-3">
+            {loading ? (
+              <div className="text-muted flex h-32 items-center justify-center text-sm">加载中…</div>
+            ) : error ? (
+              <div className="text-danger-soft-foreground bg-danger-soft flex h-32 items-center justify-center rounded-md px-4 text-sm">
+                {error}
+              </div>
+            ) : isImage || isPdf || isOffice || isSheet || isDocx ? (
               binaryTooLarge ? (
                 <div className="text-muted flex h-32 items-center justify-center px-4 text-center text-sm">
                   {isImage
@@ -595,22 +628,16 @@ export function PreviewPanel({nonce, path, result}: PreviewPanelProps) {
                       : "文件过大（超过 50MB），暂不在线预览，可下载后查看"}
                 </div>
               ) : isImage ? (
-                <ImagePreview name={fileName} nonce={nonce} url={workspaceApi.previewUrl(path)} />
+                <ImagePreview name={fileName} nonce={nonce} url={previewUrl} />
               ) : isSheet ? (
-                <SheetPreview name={fileName} nonce={nonce} path={path} />
+                <SheetPreview name={fileName} nonce={nonce} url={previewUrl} />
               ) : isDocx ? (
-                <DocxPreview name={fileName} nonce={nonce} path={path} />
+                <DocxPreview name={fileName} nonce={nonce} url={previewUrl} />
               ) : isOffice ? (
-                <OfficePreview name={fileName} nonce={nonce} path={path} />
+                <OfficePreview name={fileName} nonce={nonce} url={previewUrl} />
               ) : (
-                <PdfPreview name={fileName} nonce={nonce} url={workspaceApi.previewUrl(path)} />
+                <PdfPreview name={fileName} nonce={nonce} url={previewUrl} />
               )
-            ) : loading ? (
-              <div className="text-muted flex h-32 items-center justify-center text-sm">加载中…</div>
-            ) : error ? (
-              <div className="text-danger-soft-foreground bg-danger-soft flex h-32 items-center justify-center rounded-md px-4 text-sm">
-                {error}
-              </div>
             ) : current?.notice ? (
               <div className="text-muted flex h-32 items-center justify-center px-4 text-center text-sm">
                 {current.notice}
@@ -620,7 +647,7 @@ export function PreviewPanel({nonce, path, result}: PreviewPanelProps) {
                 <Markdown>{current.content}</Markdown>
               </div>
             ) : current?.content != null ? (
-              <pre className="text-foreground border-border bg-background-secondary rounded-md p-3 font-mono text-xs leading-5">
+              <pre className="text-foreground border-border bg-background-secondary overflow-x-auto rounded-xl p-4 font-mono text-[13px] leading-6">
                 {current.content}
               </pre>
             ) : (

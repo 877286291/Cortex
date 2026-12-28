@@ -6,10 +6,11 @@ import asyncio
 from langchain_core.tools import tool
 
 from .. import identity, files
+from .reuse import reuse
 
 
 def _uid():
-    uid = identity.user_id()
+    uid = identity.workspace_id()
     if not uid:
         raise ValueError("no user identified for this request")
     return uid
@@ -28,7 +29,18 @@ async def read(path: str, offset: int = 1, limit: int = 2000) -> dict:
     # files.* are synchronous disk I/O — off the event loop (a run streams
     # over SSE on the same loop). to_thread propagates the contextvars, so
     # _uid() may read the acting user.
-    return await asyncio.to_thread(files.read_text_file, _uid(), path, offset, limit)
+    uid = _uid()
+
+    def version():
+        try:
+            stat = files.resolve_in_workspace(uid, path).stat()
+        except OSError:
+            raise FileNotFoundError("not found (not a file)") from None
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+    key = ("read", path, offset, limit, await asyncio.to_thread(version))
+    return await reuse(key, lambda: asyncio.to_thread(files.read_text_file, uid, path, offset, limit),
+                       ttl=60)
 
 
 @tool
@@ -65,7 +77,7 @@ async def glob(pattern: str) -> dict:
     """
     # _walk_files is a recursive directory walk (up to 20k entries) — off the
     # event loop.
-    return await asyncio.to_thread(files.glob_files, _uid(), pattern)
+    return await reuse(("glob", pattern), lambda: asyncio.to_thread(files.glob_files, _uid(), pattern))
 
 
 @tool
@@ -81,5 +93,8 @@ async def grep(pattern: str, dir: str | None = None, include: str | None = None,
         maxMatches: Max matches to return (default 200).
     """
     # grep reads every workspace file (up to 256KB each) — off the event loop.
-    return await asyncio.to_thread(files.grep_files, _uid(), pattern, dir=dir, include=include,
-                                   case_sensitive=caseSensitive, max_matches=maxMatches)
+    return await reuse(
+        ("grep", pattern, dir, include, caseSensitive, maxMatches),
+        lambda: asyncio.to_thread(files.grep_files, _uid(), pattern, dir=dir, include=include,
+                                  case_sensitive=caseSensitive, max_matches=maxMatches),
+    )

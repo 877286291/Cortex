@@ -1,0 +1,246 @@
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from cortex import agui_bridge, artifact_routes, config, files, identity, project_routes, projects, stores, task_store
+from cortex.agents.prompts import build_prompt
+from cortex.workspace import routes
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    for name in ("PROJECT_DB", "WORKSPACE_BASE", "ARTIFACT_DB", "TASK_DB"):
+        monkeypatch.setattr(config, name, tmp_path / name)
+    monkeypatch.setattr(config, "EMBED_URL", "")
+    task_store.initialize()
+    app = FastAPI()
+
+    async def resolve(request):
+        uid = request.headers.get("x-user", "alice")
+        return uid, uid, True
+
+    for module in (project_routes, artifact_routes, routes, agui_bridge):
+        monkeypatch.setattr(module, "resolve_identity", resolve)
+        app.include_router(module.router)
+    with TestClient(app) as session:
+        yield session
+
+
+def test_private_project(client):
+    key = client.post("/agent/projects", json={"name": "Research"}).json()["id"]
+    path = "/agent/projects/" + key
+    thread = client.post(path + "/threads").json()["id"]
+    client.headers["x-user"] = "bob"
+    assert client.get("/agent/projects").json() == []
+    for url in (path, f"/workspace/{key}/tree", "/agent/artifacts?project=" + key):
+        assert client.get(url).status_code == 404
+    assert client.post(path + "/threads").status_code == 404
+    assert client.delete("/workspace/me/threads/" + thread).status_code == 404
+    for method in ("agent/run", "agent/connect"):
+        body = {"method": method, "body": {"threadId": thread}}
+        assert client.post("/copilotkit", json=body).status_code == 404
+
+
+def test_shared_context_and_cleanup(client):
+    a, b = [projects.save("alice", name, "Use short sentences")["id"] for name in ("A", "B")]
+    first, second = [projects.new_thread("alice", a) for _ in range(2)]
+    for owner in (a, b, "alice"):
+        files.write_text_file(owner, "report.md", owner)
+    stores.save_fact(a, "color", "blue")
+    stores.record_conversation(a, first, "collect samples", "done")
+    identity.set_identity("alice", "Alice", True)
+    try:
+        identity.set_project(projects.for_thread("alice", second, "Review"))
+        assert identity.workspace_id() == a
+        assert "Use short sentences" in build_prompt()
+        assert stores.thread_turns(identity.workspace_id(), first)
+    finally:
+        identity.set_identity("alice", "Alice", True)
+    assert identity.workspace_id() == "alice"
+    for key in (a, b):
+        versions = client.get("/agent/artifacts?project=" + key).json()["versions"]
+        assert len(versions) == 1
+        assert client.get(f"/workspace/{key}/file?path=report.md").json()["content"] == key
+    assert not client.get("/agent/projects/" + b).json()["facts"]
+    assert client.delete("/workspace/me/threads").status_code == 200
+    path = "/agent/projects/" + a
+    project = client.get(path).json()
+    assert len(project["threads"]) == 2
+    assert project["facts"][0]["value"] == "blue"
+    assert stores.thread_turns(a, first)
+    assert client.delete("/workspace/me/threads/" + first).status_code == 200
+    assert not stores.thread_turns(a, first)
+    assert [t["id"] for t in client.get(path).json()["threads"]] == [second]
+    for archived in (True, False):
+        assert client.put(path, json={"name": "A", "archived": archived}).json()["archived"] == archived
+
+
+def test_run_uses_project_workspace(client, monkeypatch):
+    key = projects.save("alice", "Research", "Write in French")["id"]
+    tid = projects.new_thread("alice", key)
+
+    async def agent(thread, run, body):
+        yield agui_bridge.frame({"type": "RUN_STARTED"})
+        files.write_text_file(identity.workspace_id(), "result.md", identity.user_id())
+        yield agui_bridge.frame({"type": "RUN_FINISHED"})
+
+    monkeypatch.setattr(agui_bridge, "run_agent", agent)
+    body = {"threadId": tid, "runId": "sample", "messages": [{"role": "user", "content": "Draft"}]}
+    response = client.post("/copilotkit", json={"method": "agent/run", "body": body})
+    assert "RUN_FINISHED" in response.text
+    assert (files.workspace_root(key) / "result.md").read_text() == "alice"
+    assert not (files.workspace_root("alice") / "result.md").exists()
+    assert projects.get("alice", key)["threads"][0]["title"] == "Draft"
+
+
+def test_project_knowledge_lifecycle(client):
+    import asyncio
+    from cortex.tools import project_search
+
+    a, b = [projects.save("alice", name, "")["id"] for name in ("a", "b")]
+    path = "uploads/产品 计划.md"
+    source = {"path": path}
+    files.write_text_file(a, path, "交付时间为五月。")
+    url = f"/agent/projects/{a}/knowledge"
+    assert path in client.get(url).json()["candidates"]
+    assert client.post(url, json=source).json()["count"] == 1
+    search = {"query": "交付时间"}
+    hit = client.post(url + "/search", json=search).json()["hits"][0]
+    assert hit["location"] == "片段 1"
+    assert client.get(hit["url"]).content.decode() == hit["text"]
+    assert not client.post(f"/agent/projects/{b}/knowledge/search", json=search).json()["hits"]
+    identity.set_project(projects.get("alice", a))
+    try:
+        assert asyncio.run(project_search.ainvoke(search))["hits"][0] == hit
+    finally:
+        identity.set_project(None)
+    assert "error" in asyncio.run(project_search.ainvoke(search))
+    foreign = {"x-user": "bob"}
+    assert client.get(url, headers=foreign).status_code == 404
+    assert client.post(url + "/search", headers=foreign, json=search).status_code == 404
+    assert client.request("DELETE", url, headers=foreign, json=source).status_code == 404
+    files.write_text_file(a, path, "新内容")
+    assert client.get(url).json()["documents"][0]["stale"]
+    assert not client.post(url + "/search", json=search).json()["hits"]
+    assert client.post(url, json=source).is_success
+    assert client.request("DELETE", url, json=source).is_success
+    assert path in client.get(url).json()["candidates"]
+
+
+def test_knowledge_formats_and_invalid_paths(client):
+    from docx import Document
+    from cortex import knowledge
+    key = projects.save("alice", "research", "")["id"]
+    root = files.workspace_root(key)
+    root.mkdir(parents=True, exist_ok=True)
+    doc = Document()
+    doc.add_paragraph("Roadmap")
+    doc.add_table(1, 1).cell(0, 0).text = "里程碑"
+    doc.save(root / "a.docx")
+    knowledge.index(key, "a.docx")
+    assert knowledge.search(key, "里程碑")["hits"]
+    (root / "broken.pdf").write_bytes(b"bad")
+    (root / "link.docx").symlink_to(root / "a.docx")
+    for path in ("../a.txt", "USER.md", ".skills/help.md", "broken.pdf", "link.docx"):
+        with pytest.raises(knowledge.KnowledgeError):
+            knowledge.index(key, path)
+    (root / "a.docx").unlink()
+    assert knowledge.listing(key)["documents"][0]["missing"]
+    assert not knowledge.search(key, "roadmap")["hits"]
+
+
+def test_semantic_search_and_fallback(client, monkeypatch):
+    from cortex import knowledge
+    import httpx
+    monkeypatch.setattr(config, "EMBED_URL", "https://example.invalid/embeddings")
+    monkeypatch.setattr(config, "EMBED_MODEL", "test")
+
+    def embed(self, url, json):
+        if json["input"] == ["automobile"]:
+            raise httpx.ConnectError("offline")
+        return httpx.Response(200, request=httpx.Request("POST", url),
+                              json={"data": [{"index": 0, "embedding": [3, 4]}]})
+
+    monkeypatch.setattr(httpx.Client, "post", embed)
+    key = projects.save("alice", "vehicles", "")["id"]
+    files.write_text_file(key, "car.txt", "An automobile")
+    knowledge.index(key, "car.txt")
+    assert knowledge.search(key, "汽车")["hits"]
+    result = knowledge.search(key, "automobile")
+    assert result["degraded"] and result["hits"]
+
+
+def test_pdf_page_citation(client):
+    from pypdf import PdfWriter
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+    from cortex import knowledge
+
+    key = projects.save("alice", "pdf", "")["id"]
+    root = files.workspace_root(key)
+    root.mkdir(parents=True, exist_ok=True)
+    writer = PdfWriter()
+    writer.add_blank_page(width=300, height=300)
+    page = writer.add_blank_page(width=300, height=300)
+    font = DictionaryObject({NameObject("/Type"): NameObject("/Font"),
+                             NameObject("/Subtype"): NameObject("/Type1"),
+                             NameObject("/BaseFont"): NameObject("/Helvetica")})
+    page["/Resources"][NameObject("/Font")] = DictionaryObject({NameObject("/F1"): font})
+    content = DecodedStreamObject()
+    content.set_data(b"BT /F1 12 Tf 10 100 Td (Delivery date) Tj ET")
+    page[NameObject("/Contents")] = writer._add_object(content)
+    writer.write(str(root / "plan.pdf"))
+    knowledge.index(key, "plan.pdf")
+    assert knowledge.search(key, "Delivery")["hits"][0]["location"] == "第 2 页 · 片段 1"
+
+
+def test_workspace_restart_keeps_unchanged_sources_searchable(client, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from cortex import knowledge, workspace_sandbox as ws
+
+    project = projects.save("alice", "Research", "")["id"]
+    files.write_text_file(project, "report.md", "weekly")
+    knowledge.index(project, "report.md")
+    # Simulate the first container check in a new worker, with real file preparation.
+    monkeypatch.setattr(ws, "_docker", AsyncMock(return_value={"exit": 0, "stdout": "true"}))
+    monkeypatch.setattr(ws, "_rebuild_if_stale", AsyncMock(return_value=False))
+    monkeypatch.setattr(ws, "_migrate_workspace_user", AsyncMock())
+    asyncio.run(ws.ensure_workspace(project))
+
+    assert not knowledge.listing(project)["documents"][0]["stale"]
+    assert knowledge.search(project, "weekly")["hits"][0]["text"] == "weekly"
+
+
+def test_metadata_only_change_keeps_index_but_same_size_edit_invalidates_it(client):
+    import os
+    from cortex import knowledge
+
+    project = projects.save("alice", "Research", "")["id"]
+    files.write_text_file(project, "report.md", "weekly")
+    path = files.workspace_root(project) / "report.md"
+    knowledge.index(project, "report.md")
+    before = path.stat()
+    path.chmod(0o640)
+    assert len(knowledge.search(project, "weekly")["hits"]) == 1
+    path.write_text("edited")
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert not knowledge.search(project, "weekly")["hits"]
+    assert knowledge.listing(project)["documents"][0]["stale"]
+
+
+def test_cited_context_is_current_and_scoped(client):
+    from cortex import knowledge
+    key = projects.save("alice", "planning", "")["id"]
+    other = projects.save("alice", "other", "")["id"]
+    root = files.workspace_root(key)
+    root.mkdir(parents=True, exist_ok=True)
+    source = root / "plans.md"
+    source.write_text("收到通知后七日内确认")
+    knowledge.index(key, source.name)
+    url = knowledge.search(key, "通知")["hits"][0]["url"]
+    answer = f"[政策]({url})"
+    assert knowledge.cited_context(key, answer) == {url: source.read_text()}
+    assert knowledge.cited_context(other, answer) == {}
+    assert knowledge.cited_context(key, "no reference") == {}
+    source.write_text("收到通知后当日确认")
+    assert knowledge.cited_context(key, answer) == {}

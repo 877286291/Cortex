@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import re
+from typing import Annotated, Literal
 from datetime import datetime, timedelta, timezone
 
 from langchain_core.tools import tool
+from pydantic import Field
 
 WD = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
 
@@ -47,26 +49,14 @@ def _parse_date(s: str):
 
 
 @tool
-async def date(action: str, base: str | None = None, addDays: int = 0, addWeeks: int = 0,
+async def date(action: Literal["now", "shift", "difference", "nextWeekday", "timezone"],
+               base: str | None = None, addDays: int = 0, addWeeks: int = 0,
                addMonths: int = 0, addYears: int = 0, from_: str | None = None, to: str | None = None,
-               weekday: int | None = None, toTimezone: str | None = None) -> dict:
-    """Date/time helper. Always returns the current server date & time. Also computes:
-    (shift) add/subtract days/weeks/months/years to a date, (difference) days between two dates,
-    (nextWeekday) the next date that is a given weekday, (timezone) a date in a target IANA
-    timezone. Use for "今天/明天/下周一/3天后/两周前", scheduling, or any relative-date math.
-    Do not guess dates from memory — call this first.
-
-    Args:
-        action: One of now, shift, difference, nextWeekday, timezone.
-        base: Date to operate on (ISO like 2026-12-01, or 'YYYY-MM-DD HH:mm'); defaults to now.
-        addDays: shift: days to add (negative = subtract).
-        addWeeks: shift: weeks to add.
-        addMonths: shift: months to add.
-        addYears: shift: years to add.
-        from_: difference: start date (named from_ because from is reserved).
-        to: difference: end date.
-        weekday: nextWeekday: target weekday, 0=Sun 1=Mon ... 6=Sat.
-        toTimezone: timezone: IANA tz, e.g. Asia/Shanghai, America/New_York.
+               weekday: Annotated[int, Field(ge=0, le=6)] | None = None,
+               toTimezone: str | None = None) -> dict:
+    """Use now for a fresh timestamp, or compute dates using ISO base (defaults to now).
+    shift adds signed days/weeks/months/years. difference uses from_ and to.
+    nextWeekday takes weekday (0=Sun to 6=Sat). timezone takes IANA toTimezone (e.g. Asia/Shanghai).
     """
     now = _now_local()
     out = {"now": _local_str(now), "nowISO": now.isoformat(), "serverTimezone": _tz_offset(now),

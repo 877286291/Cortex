@@ -3,7 +3,7 @@
 import type {ChatNavItem, ChatNavItemId, ChatThread} from "../data/chat";
 
 import {
-  Comment,
+  ChevronUp,
   EllipsisVertical,
   Pencil,
   Person,
@@ -18,9 +18,9 @@ import {Sidebar} from "@heroui-pro/react";
 import Link from "next/link";
 import {useRouter} from "next/navigation";
 import {useCallback, useMemo, useState} from "react";
-import type {CSSProperties} from "react";
+import {CortexMark} from "./cortex-mark";
 
-import {CHAT_NAV_ITEMS, DEFAULT_AVATAR} from "../data/chat";
+import {CHAT_NAV_ITEMS} from "../data/chat";
 import {resolveChatActivePage} from "../data/chat";
 import {useCortex} from "../lib/cortex-context";
 import {chatStrings} from "../i18n/strings";
@@ -54,7 +54,7 @@ export function ChatSidebar({
         <SidebarContents {...contentProps} />
         <Sidebar.Rail />
       </Sidebar>
-      <Sidebar.Mobile>
+      <Sidebar.Mobile aria-label="主导航">
         <SidebarContents {...contentProps} idPrefix="mobile-" />
       </Sidebar.Mobile>
     </>
@@ -77,22 +77,7 @@ function initialsOf(name: string): string {
     .toUpperCase();
 }
 
-// 认证系统没有头像照片，用 soft 语义色做彩色底（对齐模板的彩色头像观感）；
-// 按用户 ID 哈希取色，同一用户颜色稳定。
-const AVATAR_TONES: CSSProperties[] = [
-  {backgroundColor: "var(--accent-soft)", color: "var(--accent-soft-foreground)"},
-  {backgroundColor: "var(--success-soft)", color: "var(--success-soft-foreground)"},
-  {backgroundColor: "var(--warning-soft)", color: "var(--warning-soft-foreground)"},
-  {backgroundColor: "var(--danger-soft)", color: "var(--danger-soft-foreground)"},
-];
-
-function avatarToneOf(key: string): CSSProperties {
-  let hash = 0;
-  for (let i = 0; i < key.length; i++) hash = (hash * 31 + key.charCodeAt(i)) >>> 0;
-  return AVATAR_TONES[hash % AVATAR_TONES.length];
-}
-
-function SidebarUserHeader({disableNavigation = false}: {disableNavigation?: boolean}) {
+function SidebarAccount({disableNavigation = false}: {disableNavigation?: boolean}) {
   const {user, authReady, logout} = useCortex();
 
   const handleLogout = useCallback(async () => {
@@ -103,7 +88,6 @@ function SidebarUserHeader({disableNavigation = false}: {disableNavigation?: boo
     return (
       <div className="flex items-center gap-3 px-1 py-1">
         <Avatar className="size-9">
-          <Avatar.Image alt="加载中" src={DEFAULT_AVATAR} />
           <Avatar.Fallback>-</Avatar.Fallback>
         </Avatar>
         <div className="flex min-w-0 flex-col" data-sidebar="label">
@@ -119,8 +103,7 @@ function SidebarUserHeader({disableNavigation = false}: {disableNavigation?: boo
     const block = (
       <>
         <Avatar className="size-9">
-          <Avatar.Image alt="未登录" src={DEFAULT_AVATAR} />
-          <Avatar.Fallback style={AVATAR_TONES[0]}>
+          <Avatar.Fallback className="bg-default">
             <Person className="size-4" />
           </Avatar.Fallback>
         </Avatar>
@@ -138,7 +121,7 @@ function SidebarUserHeader({disableNavigation = false}: {disableNavigation?: boo
     return (
       <Link
         aria-label="登录 / 注册"
-        className="hover:bg-default flex w-full items-center gap-3 rounded-lg px-1 py-1 text-left outline-none"
+        className="hover:bg-default flex w-full items-center gap-3 rounded-lg p-2 text-left focus-visible:outline-focus"
         href="/login"
       >
         {block}
@@ -150,17 +133,17 @@ function SidebarUserHeader({disableNavigation = false}: {disableNavigation?: boo
   // 退出登录通过点击用户块唤起的下拉菜单完成。
   return (
     <Dropdown>
-      <Dropdown.Trigger className="hover:bg-default flex w-full items-center gap-3 rounded-lg px-1 py-1 text-left outline-none">
+      <Dropdown.Trigger className="hover:bg-default flex w-full items-center gap-3 rounded-lg p-2 text-left focus-visible:outline-focus">
         <Avatar className="size-9">
-          <Avatar.Image alt={user.name} src={DEFAULT_AVATAR} />
-          <Avatar.Fallback style={avatarToneOf(user.id)}>{initialsOf(user.name)}</Avatar.Fallback>
+          <Avatar.Fallback className="bg-accent text-accent-foreground font-semibold">{initialsOf(user.name)}</Avatar.Fallback>
         </Avatar>
         <div className="flex min-w-0 flex-col" data-sidebar="label">
-          <span className="text-foreground text-sm font-medium leading-tight">{user.name}</span>
-          <span className="text-muted text-xs font-medium leading-tight">{user.id}</span>
+          <span className="text-foreground truncate text-sm font-medium leading-tight">{user.name}</span>
+          <span className="text-muted mt-0.5 truncate text-xs leading-tight">{user.id}</span>
         </div>
+        <ChevronUp aria-hidden className="text-muted ml-auto size-4 shrink-0" />
       </Dropdown.Trigger>
-      <Dropdown.Popover placement="bottom start">
+      <Dropdown.Popover placement="top start">
         <Dropdown.Menu aria-label="账号操作">
           <Dropdown.Item id="logout" textValue="退出登录" variant="danger" onPress={handleLogout}>
             <Power className="text-danger size-4" />
@@ -226,10 +209,14 @@ function SidebarContents({
 
   return (
     <>
-      <Sidebar.Header>
-        <SidebarUserHeader disableNavigation={disableNavigation} />
+      <Sidebar.Header className="px-4 py-3">
+        <div className="flex min-h-10 items-center gap-2 text-lg font-semibold tracking-tight">
+          <CortexMark className="size-6" />
+          Cortex
+          {!idPrefix && <Sidebar.Trigger className="ml-auto" aria-label="收起侧边栏" />}
+        </div>
       </Sidebar.Header>
-      <Sidebar.Content>
+      <Sidebar.Content className="px-2">
         <Sidebar.Group>
           <Sidebar.Menu aria-label="会话操作">
             {CHAT_NAV_ITEMS.map((item) => (
@@ -245,7 +232,6 @@ function SidebarContents({
             ))}
           </Sidebar.Menu>
         </Sidebar.Group>
-        <Sidebar.Separator />
         {pinnedThreads.length > 0 ? (
           <Sidebar.Group>
             <Sidebar.GroupLabel>{chatStrings.threads.pinnedGroup}</Sidebar.GroupLabel>
@@ -272,7 +258,7 @@ function SidebarContents({
               最近
               {!disableNavigation && threads.length > 0 ? (
                 <button
-                  aria-label="清空全部会话"
+                  aria-label="清空个人会话"
                   className="text-muted hover:text-danger text-xs font-medium transition-colors"
                   onClick={() => setClearOpen(true)}
                   type="button"
@@ -304,6 +290,10 @@ function SidebarContents({
           ) : null}
         </Sidebar.Group>
       </Sidebar.Content>
+      <Sidebar.Separator />
+      <Sidebar.Footer className="p-2">
+        <SidebarAccount disableNavigation={disableNavigation} />
+      </Sidebar.Footer>
 
       {pendingDelete ? (
         <AlertDialog.Backdrop isOpen onOpenChange={() => setPendingDelete(null)}>
@@ -425,6 +415,7 @@ function ChatSidebarActionItem({
 
   return (
     <Sidebar.MenuItem
+      className={isCurrent ? "cortex-row cortex-current" : "cortex-row"}
       href={item.href && !disableNavigation ? fullHref : undefined}
       id={`${idPrefix}${item.id}`}
       isCurrent={Boolean(isCurrent)}
@@ -471,18 +462,16 @@ function ChatSidebarThreadItem({
 
   return (
     <Sidebar.MenuItem
+      className={isCurrent ? "cortex-row cortex-current" : "cortex-row"}
       href={disableNavigation ? undefined : fullHref}
       id={`${idPrefix}${thread.id}`}
       isCurrent={isCurrent}
       textValue={thread.title}
     >
-      <Sidebar.MenuIcon>
-        <Comment className="size-4" />
-      </Sidebar.MenuIcon>
       <Sidebar.MenuLabel>
         {thread.pinned ? (
           <span className="flex min-w-0 items-center gap-1">
-            <PinFill className="text-muted size-3 shrink-0" />
+            <PinFill className="text-[var(--cortex-ink)] size-3 shrink-0" />
             <span className="truncate">{thread.title}</span>
           </span>
         ) : (

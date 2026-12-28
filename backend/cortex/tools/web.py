@@ -9,6 +9,7 @@ import httpx
 from langchain_core.tools import tool
 
 from .. import config
+from .reuse import reuse
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
@@ -121,15 +122,11 @@ async def search_web(query: str, max_results: int = 3) -> list[dict]:
 
 @tool
 async def webSearch(query: str, maxResults: int = 3) -> list[dict]:
-    """Search the live web for current information (news, weather, prices, definitions, recent events).
-    Returns up to N results with title and url (snippet when available). If results are
-    empty or irrelevant, rephrase the query or answer from knowledge and say so.
-
-    Args:
-        query: The search query.
-        maxResults: Maximum number of results to return (default 3, max 8).
+    """Search current facts (up to 8 results). Returns titles, URLs and snippets.
+    Results marked offline cannot verify current information.
     """
-    return await search_web(query, min(max(1, maxResults), 8))
+    limit = min(max(1, maxResults), 8)
+    return await reuse(("webSearch", query, limit), lambda: search_web(query, limit), ttl=30)
 
 
 MAX_TEXT = 12_000
@@ -162,16 +159,14 @@ def _is_useful(raw: str) -> bool:
 
 @tool
 async def fetchWeb(url: str, maxChars: int = MAX_TEXT) -> dict:
-    """Fetch a web page by URL and return its visible text content (tags stripped, truncated).
-    Use AFTER webSearch to read the full content of a specific result (e.g. a weather page,
-    an article, a product spec) when the search snippet alone is too short to answer
-    precisely. Returns a short summary-style text plus a flag if the page was unreachable.
-
-    Args:
-        url: Absolute http(s) URL to fetch.
-        maxChars: Max characters of text to return (default 12000, max 30000).
+    """Read visible text from a known http(s) URL or verify an incomplete search snippet.
+    Check ok and note for failures or truncation. Returns at most 12000 characters.
     """
-    cap = min(maxChars, MAX_TEXT)
+    cap = max(1, min(maxChars, MAX_TEXT))
+    return await reuse(("fetchWeb", url, cap), lambda: _fetch_page(url, cap), ttl=30)
+
+
+async def _fetch_page(url: str, cap: int) -> dict:
     # Only http(s): a model-supplied "file://" or "http://user:pass@host" must
     # never reach the client.
     if urlparse(url).scheme not in ("http", "https"):

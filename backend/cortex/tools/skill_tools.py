@@ -1,4 +1,4 @@
-"""get_skill / save_skill — the agent's access to the user's own skill store.
+"""Discover invocable skills and manage the user's own skills.
 
 Skills are NO LONGER workspace files: they live in the hidden per-user store
 (``~/.cortex/skills/<uid>/``), so the agent creates/edits them through these
@@ -21,16 +21,16 @@ def _uid():
 
 
 @tool
-async def get_skill(name: str) -> dict:
-    """Read one of the user's OWN skills (name / description / category / full instruction
-    body). Call this BEFORE save_skill when MODIFYING an existing skill, to get the current
-    content. Only the user's own skills are readable here (not builtin or installed ones).
-    The result also lists ``files`` — helper files shipped with the skill (relative paths
-    like prompts/a.md); when the skill is invoked via /<name> they are synced into the
-    workspace under ``.skills/<name>/`` and can be read with the read tool from there.
+async def list_skills() -> list[dict]:
+    """List available /commands when the user asks about skills. Explicit /commands activate automatically."""
+    available = await asyncio.to_thread(skills.available_skills, _uid())
+    return [{"name": s.name, "description": s.description, "source": s.source} for s in available]
 
-    Args:
-        name: Exact skill name as listed (e.g. 周报助手 or my-skill; case preserved).
+
+@tool
+async def get_skill(name: str) -> dict:
+    """Read a custom skill's full instructions and helper file names before editing.
+    Use the exact name without '/'. Builtin and installed skills are read-only and unavailable here.
     """
     # the hidden skill store is disk I/O — off the event loop.
     return await asyncio.to_thread(skills.get_my_skill_content, _uid(), name)
@@ -38,16 +38,13 @@ async def get_skill(name: str) -> dict:
 
 @tool
 async def save_skill(name: str, description: str, body: str, category: str | None = None) -> dict:
-    """Create or overwrite one of the user's OWN skills. Use when the user asks to create,
-    save or modify a skill (e.g. "把这套流程做成技能", "把第 3 步改成…"). For an existing
-    skill, call get_skill first and pass the FULL updated content. The skill becomes
-    invocable as /<name> immediately; the skill market (发布) stays a user action.
+    """Create or overwrite a private /command on request. For edits, call get_skill first.
 
     Args:
-        name: Skill name — Chinese / letters / digits / hyphens, ≤64 chars, no spaces; use EXACTLY the name the user asks for (case preserved, Chinese fine).
-        description: One short Chinese sentence of what the skill does.
-        body: The full instruction body (concrete steps + output format) — plain markdown, NO frontmatter.
-        category: Optional market category id, one of: idea, research, writing, efficiency, language, engineering, other.
+        name: Exact name, 1–64 Chinese characters, letters, digits or hyphens. No leading hyphen.
+        description: One short Chinese sentence.
+        body: Full Markdown steps and output format without frontmatter.
+        category: Optional idea, research, writing, efficiency, language, engineering or other.
     """
     s = await asyncio.to_thread(skills.save_my_skill, _uid(), name, description, body, category)
     return {

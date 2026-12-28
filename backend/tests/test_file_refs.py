@@ -114,3 +114,27 @@ def test_ref_folder_with_spaces(tmp_path, monkeypatch):
     note = _note("看看 @案例八 （练习案例）大理石板材/ 里有什么")
     assert "文件夹引用" in note
     assert "案例八 （练习案例）大理石板材/D1.txt" in note
+
+
+def test_only_current_refs_use_inline_budget(tmp_path, monkeypatch):
+    monkeypatch.setattr(files, "workspace_root", lambda uid: tmp_path)
+    old = HumanMessage(content=" ".join(f"@old{i}.txt" for i in range(5)))
+    body = "\n".join(f"    line {n}" for n in range(15))
+    (tmp_path / "current.txt").write_text(body)
+    latest = HumanMessage(content="请阅读 @current.txt 和 @current.txt")
+    note = coordinator._file_reference_note([old, latest])
+    assert "old0.txt" not in note
+    assert note.count("### current.txt") == 1
+    assert note.endswith(body)
+
+    def unexpected_walk(*args):
+        raise AssertionError("no workspace scan for a plain follow-up")
+
+    monkeypatch.setattr(files, "list_workspace_rel_paths", unexpected_walk)
+    assert coordinator._file_reference_note([old, latest, HumanMessage(content="谢谢")]) == ""
+
+
+def test_binary_reference_explains_missing_content(tmp_path, monkeypatch):
+    monkeypatch.setattr(files, "workspace_root", lambda uid: tmp_path)
+    (tmp_path / "data.bin").write_bytes(b"\x00binary")
+    assert "二进制文件" in _note("@data.bin")

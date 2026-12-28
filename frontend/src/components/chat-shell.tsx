@@ -15,8 +15,10 @@ import {
 } from "react";
 
 import {CHAT_NAV_ITEMS, resolveChatActivePage} from "../data/chat";
+import {projectAt} from "../lib/projects";
 import {useCortex} from "../lib/cortex-context";
-import {WorkspacePreviewContext} from "../lib/workspace-preview";
+import {useWorkspaceIndex, WorkspaceIndexContext} from "../lib/workspace-refs";
+import {WorkspacePreviewContext, type OpenWorkspacePreview} from "../lib/workspace-preview";
 
 import {ChatNavbar} from "./chat-navbar";
 import {ChatSearchDialog} from "./chat-search-dialog";
@@ -129,6 +131,7 @@ function ChatShellInner({
   // Workspace panel state, owned here (above AppLayout) so aside remounts
   // on responsive breakpoint changes don't lose tabs/terminal/preview state.
   const ws = useWorkspace();
+  const index = useWorkspaceIndex(ws.scope);
   // Bridge the workspace preview panel into the routed page content: chat
   // messages render a clickable list of the files a reply wrote/edited, and
   // clicking one opens it in the preview aside. ChatShell owns the workspace
@@ -137,8 +140,8 @@ function ChatShellInner({
   // hook closes it when the route changes).
   const pathname = usePathname();
   const wsOpenPreview = ws.openPreview;
-  const openWorkspacePreview = useCallback(
-    (path: string) => wsOpenPreview(path, pathname),
+  const openWorkspacePreview = useCallback<OpenWorkspacePreview>(
+    (path, revision) => wsOpenPreview(path, pathname, revision),
     [wsOpenPreview, pathname],
   );
   // The saved width must NOT be used during SSR or the hydration render: RAC
@@ -148,15 +151,15 @@ function ChatShellInner({
   // defaultSize at group initialization only, so a later prop change alone
   // would be ignored. (Panel state lives in useWorkspace above, so the
   // remount is safe.)
-  const savedAsideWidth = useSyncExternalStore(
+  // Capture this once. Reading localStorage on every render would pick up
+  // ResizeObserver writes and remount AppLayout on the next interaction,
+  // collapsing the workspace and discarding unsaved input.
+  const [initialAsideWidth] = useState(readSavedAsideWidth);
+  const asideDefaultSize = useSyncExternalStore(
     subscribeNoop,
-    () => {
-      const saved = readSavedAsideWidth();
-      return saved === ASIDE_WIDTH_DEFAULT ? null : saved;
-    },
-    () => null,
+    () => initialAsideWidth,
+    () => ASIDE_WIDTH_DEFAULT,
   );
-  const asideDefaultSize = savedAsideWidth ?? ASIDE_WIDTH_DEFAULT;
   const handleSearch = useCallback(() => setIsSearchOpen(true), []);
   const onSearch = disableNavigation ? undefined : handleSearch;
 
@@ -183,9 +186,8 @@ function ChatShellInner({
       window.clearTimeout(timer);
       observer.disconnect();
     };
-    // `savedAsideWidth` is a remount key, not a read value: when it flips the
-    // layout remounts and the observed element is replaced, so re-attach.
-  }, [savedAsideWidth]);
+    // The observed element is replaced when hydration applies a saved width.
+  }, [asideDefaultSize]);
 
   const navigate = useCallback(
     (href: string) => {
@@ -245,7 +247,7 @@ function ChatShellInner({
 
   return (
     <AppLayout
-      key={savedAsideWidth ?? "default"}
+      key={asideDefaultSize}
       navigate={navigate}
       scrollMode="content"
       sidebarCollapsible="offcanvas"
@@ -287,7 +289,7 @@ function ChatShellInner({
       }
     >
       <WorkspacePreviewContext.Provider value={openWorkspacePreview}>
-        {children}
+        <WorkspaceIndexContext.Provider value={index}>{children}</WorkspaceIndexContext.Provider>
       </WorkspacePreviewContext.Provider>
       <ChatSearchDialog
         isOpen={isSearchOpen}
@@ -317,10 +319,12 @@ export function ChatShell({
   defaultAsideOpen = false,
   disableNavigation = false,
 }: ChatShellProps) {
+  const workspace = projectAt(usePathname());
   // CortexProvider now lives in the root layout (src/app/layout.tsx) so routes
   // outside the (app) group — e.g. /login — share the same auth state.
   return (
     <ChatShellInner
+      key={workspace ?? "personal"}
       basePath={basePath}
       defaultAsideOpen={defaultAsideOpen}
       disableNavigation={disableNavigation}

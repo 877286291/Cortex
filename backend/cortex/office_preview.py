@@ -71,6 +71,28 @@ async def office_preview_pdf(user_id: str, rel_path: str) -> Path:
     cache_dir = CACHE_ROOT / key
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_path = cache_dir / f"{st.st_size}-{st.st_mtime_ns}-{digest}.pdf"
+    return await _convert(src, cache_path)
+
+
+async def archived_office_preview_pdf(user_id: str, name: str, data: bytes) -> Path:
+    """Render immutable archive bytes without reading or replacing a workspace file."""
+    suffix = Path(name).suffix.lower()
+    if suffix not in OFFICE_EXTS:
+        raise WorkspaceError("该文件不支持 Office 预览")
+    cache_dir = CACHE_ROOT / workspace_sandbox.sanitize_user_id(user_id)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    digest = await asyncio.to_thread(hashlib.sha256, data)
+    cache_path = cache_dir / f"archive-{digest.hexdigest()}{suffix}.pdf"
+    if cache_path.is_file():
+        return cache_path
+    with tempfile.TemporaryDirectory(prefix="soffice-archive-") as tmp:
+        src = Path(tmp) / ("source" + suffix)
+        await asyncio.to_thread(src.write_bytes, data)
+        return await _convert(src, cache_path)
+
+
+async def _convert(src: Path, cache_path: Path) -> Path:
+    cache_dir = cache_path.parent
     if cache_path.is_file():
         return cache_path
 

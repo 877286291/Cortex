@@ -14,6 +14,7 @@ import {
   setToolState,
   toAguiHistory,
 } from "../lib/agui-chat";
+import {threadProject} from "../lib/projects";
 import {getAutoApprove} from "../lib/auto-approve";
 import {getModelChoice} from "../lib/model-choice";
 import {thinkingRunFields} from "../lib/thinking-choice";
@@ -54,13 +55,15 @@ export interface UseCortexChatResult {
  * - On mount / thread switch: replay stored history via `agent/connect`.
  * - `send`: appends the user turn, uploads attachments into the workspace,
  *   streams `agent/run` and folds AG-UI events into `messages`.
- * - `stop`: aborts the stream and flags the backend run for cancellation.
+ * - `stop`: requests cancellation and waits for the terminal event.
  */
 export function useCortexChat(threadId: string): UseCortexChatResult {
   const {touchThread} = useCortex();
   const [messages, setMessages] = useState<LiveMessage[]>([]);
   const [status, setStatus] = useState<ChatStatus>("ready");
   const [error, setError] = useState<string | null>(null);
+  const [connection, reconnect] = useState(0);
+  const retries = useRef(0);
   const [replaying, setReplaying] = useState(true);
 
   // Working buffer: SSE frames can arrive several per network chunk and are
@@ -97,6 +100,10 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
   // ── Replay the thread when it changes ─────────────────────────────────────
   useEffect(() => {
     let cancelled = false;
+    let attached = false;
+    let replacing = false;
+    let rollback = false;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
     const controller = new AbortController();
     // Cut any run that was in flight for the previous thread.
     runAbortRef.current?.abort();
@@ -133,6 +140,15 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
         threadId,
         (ev) => {
           if (cancelled) return;
+          if (ev.type === "RUN_ATTACHED") {
+            attached = true;
+            replacing = ev.replacing;
+            setStatus("streaming");
+            setReplaying(false);
+            return;
+          }
+          if (attached && replacing && (ev.type === "RUN_ERROR" ||
+              (ev.type === "RUN_FINISHED" && ev.outcome?.type === "cancelled"))) rollback = true;
           messagesRef.current = applyAguiEvent(messagesRef.current, ev);
           if (flushTimer == null) flushTimer = setTimeout(flush, 400);
         },
@@ -144,7 +160,12 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
           clearTimeout(flushTimer);
           flushTimer = null;
         }
-        // Approvals can never outlive the page load that started the run.
+        retries.current = 0;
+        if (rollback) {
+          reconnect((n) => n + 1);
+          return;
+        }
+        setStatus("ready");
         update(clearStaleApprovals(finalizeAll(messagesRef.current)));
         setReplaying(false);
         // A first turn stashed by the /new page rides along with the navigation.
@@ -157,16 +178,23 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
           flushTimer = null;
         }
         if (cancelled || isAbortError(err)) return;
+        if (err instanceof TypeError && retries.current < 3) {
+          retryTimer = setTimeout(() => reconnect((n) => n + 1), 1000 * 2 ** retries.current++);
+          setError("连接中断，正在重新连接…");
+          return;
+        }
+        setStatus("ready");
         setError(err instanceof Error ? err.message : "无法连接后端，请确认服务已启动。");
         setReplaying(false);
       });
 
     return () => {
       cancelled = true;
+      clearTimeout(retryTimer);
       if (flushTimer != null) clearTimeout(flushTimer);
       controller.abort();
     };
-  }, [threadId, update]);
+  }, [threadId, update, connection]);
 
   // Abort an in-flight run when the page unmounts. Without this the SSE keeps
   // being read (and update()/setStatus() keep firing) until the BACKEND run
@@ -179,14 +207,23 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
 
   // ── Stream one run into the working buffer (shared by send/regenerate) ───
   const startRun = useCallback(
-    (history: AguiMessage[], opts: {regenerate?: boolean} = {}) => {
+    (history: AguiMessage[], opts: {previous?: LiveMessage[]} = {}) => {
       const controller = new AbortController();
       runAbortRef.current = controller;
       let started = false;
+      let completed = false;
+      let failure = "重新生成未完成，已保留原回复。";
+      const restore = () => {
+        if (!opts.previous || completed) return false;
+        update(opts.previous);
+        setError(failure);
+        setStatus("ready");
+        return true;
+      };
 
       // If the user navigated to another thread, this stream is stale:
       // it must not write into the new thread's buffer or meta.
-      const isStale = () => threadRef.current !== threadId;
+      const isStale = () => threadRef.current !== threadId || runAbortRef.current !== controller;
 
       return agui.run(
         {
@@ -200,13 +237,15 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
           // disables the model's reasoning; an effort level turns it on at
           // that strength (the effort is only sent when thinking is on).
           ...thinkingRunFields(),
-          regenerate: opts.regenerate,
+          regenerate: Boolean(opts.previous),
         },
         (ev) => {
           // A stale stream (user navigated away) must not write into the
           // new thread's buffer — TODO_UPDATE included, since the card is
           // per-thread now.
           if (isStale()) return;
+          if (ev.type === "RUN_FINISHED") completed = ev.outcome?.type !== "cancelled";
+          if (ev.type === "RUN_ERROR") failure = ev.message;
           if (!started) {
             started = true;
             setStatus("streaming");
@@ -216,10 +255,15 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
         controller.signal,
       ).then(
         () => {
-          if (!isStale()) finalizeRun("ready");
+          if (!isStale() && !restore()) finalizeRun("ready");
         },
         (err: unknown) => {
           if (isStale()) return;
+          if (err instanceof TypeError && started) {
+            reconnect((n) => n + 1);
+            return;
+          }
+          if (restore()) return;
           if (isAbortError(err)) {
             // User pressed stop: keep what we have, mark it complete.
             finalizeRun("ready");
@@ -270,7 +314,7 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
         const refs: string[] = [];
         try {
           for (const file of files) {
-            const {path} = await workspaceApi.uploadFile(file);
+            const {path} = await workspaceApi.uploadFile(file, threadProject(threadId) ?? "me");
             refs.push(`@${path}`);
           }
           if (refs.length) {
@@ -301,7 +345,7 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
       setError(null);
       void startRun(history);
     },
-    [status, threadId, update, finalizeRun, startRun],
+    [status, threadId, update, startRun],
   );
 
   // Regenerate: re-run the thread's last turn, replacing the trailing
@@ -324,8 +368,8 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
         break;
       }
     }
-    // No user turn yet, or the last turn is still unanswered: nothing to redo.
-    if (userIdx === -1 || userIdx === all.length - 1) return;
+    // An early stop can leave just the question, with no assistant token.
+    if (userIdx === -1 || (userIdx === all.length - 1 && !all[userIdx].stoppedBeforeAnswer)) return;
     const base = all.slice(0, userIdx + 1);
     const history = toAguiHistory(base);
     const thinking: LiveMessage = {
@@ -339,7 +383,7 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
     update([...base, thinking]);
     setStatus("submitted");
     setError(null);
-    await startRun(history, {regenerate: true});
+    await startRun(history, {previous: all});
   }, [status, update, startRun]);
 
   useEffect(() => {
@@ -348,8 +392,10 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
 
   // ── Stop the active run ───────────────────────────────────────────────────
   const stop = useCallback(() => {
-    runAbortRef.current?.abort();
-    void agui.stop(threadRef.current);
+    const thread = threadRef.current;
+    void agui.stop(thread).then((ok) => {
+      if (!ok && threadRef.current === thread) setError("停止请求失败，请重试。");
+    });
   }, []);
 
   // ── Approve / reject a pending tool call ─────────────────────────────────

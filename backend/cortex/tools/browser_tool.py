@@ -11,7 +11,7 @@ import asyncio
 import base64
 import json
 import time
-from typing import Annotated, Union
+from typing import Annotated, Literal, Union
 
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import InjectedToolCallId, tool
@@ -74,7 +74,7 @@ def _save_shot(uid: str, data: bytes) -> str:
 
 @tool
 async def browser(
-    action: str,
+    action: Literal["open", "screenshot", "click", "type", "snapshot", "eval", "console", "close"],
     url: str = "",
     selector: str = "",
     text: str = "",
@@ -83,27 +83,12 @@ async def browser(
     waitMs: int = 1000,
     tool_call_id: Annotated[str, InjectedToolCallId] = "",
 ) -> Union[dict, ToolMessage]:
-    """Drive a headless browser (Chromium over CDP) to open, inspect and interact with web pages.
-    Primary use: VERIFY web pages you built. Start the page's server in the BACKGROUND with exec
-    (e.g. `nohup python3 -m http.server 8000 >server.log 2>&1 &` so it survives the exec timeout),
-    then: open http://localhost:8000 → screenshot → look at the image → fix the code → open again.
-
-    Actions:
-      open       — navigate to `url` (http/https; use http://localhost:<port> for workspace servers)
-      screenshot — capture the rendered page as an image; YOU CAN SEE THE IMAGE (returned to you).
-                   A copy is saved under .tmp/shots/ in the workspace — present_files it to show the user.
-      click      — click the first element matching CSS `selector`
-      type       — set the input/textarea at CSS `selector` to `text` (React-safe input events)
-      snapshot   — the rendered text the user actually sees (whole page, or `selector` if given)
-      eval       — run `expression` JS in the page, return its JSON value
-      console    — console output + page errors captured since the last open
-      close      — stop this user's browser (frees memory)
-
-    The one page is kept between actions until the next `open` or `close`. Results include the
-    final url/title; console errors are attached when present. If a screenshot looks blank or
-    broken, check `console` and the server log before retrying.
+    """Control one persistent browser page sequentially. Start local servers in the background
+    via exec, then open an http(s) url (localhost for workspace servers). screenshot returns
+    an image and a saved path, snapshot reads visible text. click/type use a CSS selector,
+    type takes text. eval runs a JS expression. Check console for page errors.
     """
-    uid = identity.user_id()
+    uid = identity.workspace_id()
     if not uid:
         return {"error": "no user identified for this request"}
     act = (action or "").strip().lower()

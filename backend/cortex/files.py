@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from . import config
+from . import artifacts, config, projects
 
 MAX_READ_BYTES = 256 * 1024
 MAX_WRITE_BYTES = 1024 * 1024
@@ -29,7 +29,7 @@ SKIP_DIRS = {
 
 def workspace_root(user_id: str) -> Path:
     s = (user_id or "").strip().lower()
-    if not s or len(s) > 32 or not re.fullmatch(r"[a-z0-9._-]+", s):
+    if s in {".", ".."} or not (projects.valid_key(s) or re.fullmatch(r"[a-z0-9._-]{1,32}", s)):
         raise ValueError("invalid user id")
     return config.WORKSPACE_BASE / s
 
@@ -204,16 +204,24 @@ def list_workspace_rel_paths(user_id: str, max_entries: int = 2000) -> list[str]
 
 
 def write_text_file(user_id: str, rel_path: str, content: str):
-    abs_path = resolve_in_workspace(user_id, rel_path)
-    nbytes = len(content.encode("utf8"))
+    data = content.encode("utf8")
+    nbytes = len(data)
     if nbytes > MAX_WRITE_BYTES:
         raise ValueError(f"content too large ({nbytes} bytes > {MAX_WRITE_BYTES})")
-    abs_path.parent.mkdir(parents=True, exist_ok=True)
-    abs_path.write_text(content, encoding="utf8")
-    return {"path": rel_path, "bytes": nbytes}
+    row = artifacts.write_with_id(user_id, rel_path, data, "write")
+    return {**delivery_metadata(rel_path, row), "bytes": nbytes}
 
 
-def edit_text_file(user_id, rel_path, old_string, new_string, replace_all=False):
+def delivery_metadata(path: str, row: dict | None) -> dict:
+    if row:
+        return {"path": row["path"], "version": row["version"], "artifactId": row["id"]}
+    result = {"path": path}
+    if Path(path).parts[:1] == (config.WS_TMP_DIRNAME,):
+        result["temporaryDays"] = config.WS_TMP_MAX_AGE_S // 86400
+    return result
+
+
+def edit_text_file(user_id, rel_path, old_string, new_string, replace_all=False, *, validate=None):
     abs_path = resolve_in_workspace(user_id, rel_path)
     if not abs_path.is_file():
         raise FileNotFoundError("not found (not a file)")
@@ -223,15 +231,18 @@ def edit_text_file(user_id, rel_path, old_string, new_string, replace_all=False)
         raise ValueError("old_string is empty")
     if old_string == new_string:
         raise ValueError("old_string and new_string are identical")
-    text = abs_path.read_text(encoding="utf8")
+    original = abs_path.read_bytes()
+    text = original.decode("utf8")
     count = text.count(old_string)
     if count == 0:
         raise ValueError("old_string not found in file (check exact whitespace)")
     if not replace_all and count > 1:
         raise ValueError(f"old_string appears {count} times; add surrounding context to make it unique, or set replace_all=true")
     nxt = text.replace(old_string, new_string) if replace_all else text.replace(old_string, new_string, 1)
-    abs_path.write_text(nxt, encoding="utf8")
-    return {"path": rel_path, "replacements": count if replace_all else 1}
+    if validate:
+        validate(nxt)
+    row = artifacts.write_with_id(user_id, rel_path, nxt.encode("utf8"), "edit", expected=original)
+    return {**delivery_metadata(rel_path, row), "replacements": count if replace_all else 1}
 
 
 def _glob_to_regex(pattern: str) -> re.Pattern:

@@ -74,6 +74,8 @@ export interface LiveMessage {
   text: string;
   /** Text actually sent to the backend (may include @workspace refs). */
   backendText?: string;
+  /** The cancelled turn has no answer row to host the normal retry button. */
+  stoppedBeforeAnswer?: boolean;
   attachments?: ChatMessageAttachment[];
   tools: ToolCallState[];
   /**
@@ -241,6 +243,7 @@ export function resetRunState(): void {
   prevUiIn = null;
   prevUiOut = null;
   prevGroups = null;
+  prevFileGroups = null;
 }
 
 /**
@@ -250,6 +253,7 @@ export function resetRunState(): void {
  */
 export function applyAguiEvent(msgs: LiveMessage[], ev: AguiEvent): LiveMessage[] {
   switch (ev.type) {
+    case "RUN_ATTACHED": return msgs;
     case "RUN_STARTED": {
       runActivityIndex = -1;
       currentRunId = ev.runId || null;
@@ -484,7 +488,14 @@ export function applyAguiEvent(msgs: LiveMessage[], ev: AguiEvent): LiveMessage[
       const endedAt = ev.metadata?.reasoningEndedAt;
       const base = endedAt ? closeOpenTimers(msgs, endedAt) : msgs;
       // Freeze the task timer at the run's real end (see stampRunTiming).
-      return finalizeAll(stampRunTiming(base, ev.metadata?.runEndedAt ?? null));
+      const finished = finalizeAll(stampRunTiming(base, ev.metadata?.runEndedAt ?? null));
+      if (ev.outcome?.type !== "cancelled") return finished;
+      const stopped = clearStaleApprovals(finished);
+      const tail = stopped.at(-1);
+      // Before the first token, finalizeAll drops the empty placeholder. Keep
+      // the retry affordance on the remaining question or activity instead.
+      if (!tail || (tail.role === "assistant" && tail.text.trim() && !tail.preamble)) return stopped;
+      return [...stopped.slice(0, -1), {...tail, stoppedBeforeAnswer: true}];
     }
 
     case "RUN_ERROR": {
@@ -717,10 +728,18 @@ function extractSources(tools: readonly ToolCallState[]): ChatMessageSource[] {
  */
 const FILE_TOOLS = new Set(["write", "edit"]);
 
-// toolCallId -> the file parsed from that tool's output (null when the output
-// is not parseable). A tool's output is written once and never mutated, so
-// caching by id keeps toUiMessages from re-parsing on every streaming frame.
-const fileCache = new Map<string, ChatMessageFile | null>();
+// Tool ids can recur across threads. Cache only for the lifetime of this tool object.
+const fileCache = new WeakMap<ToolCallState, ChatMessageFile | null>();
+
+function delivery(path: string, data: Record<string, unknown>, label?: string): ChatMessageFile {
+  const file: ChatMessageFile = {path, name: label || path.slice(path.lastIndexOf("/") + 1)};
+  for (const key of ["version", "artifactId", "temporaryDays"] as const) {
+    const value = data[key];
+    if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) file[key] = value;
+  }
+  if (typeof data.archiveError === "string" && data.archiveError) file.archiveError = data.archiveError;
+  return file;
+}
 
 function parseToolFile(output: string): ChatMessageFile | null {
   let data: unknown;
@@ -732,18 +751,21 @@ function parseToolFile(output: string): ChatMessageFile | null {
   if (!data || typeof data !== "object") return null;
   const path = (data as {path?: unknown}).path;
   if (typeof path !== "string" || !path) return null;
-  const slash = path.lastIndexOf("/");
-  return {name: slash === -1 ? path : path.slice(slash + 1), path};
+  return delivery(path, data as Record<string, unknown>);
 }
 
 function extractFiles(tools: readonly ToolCallState[]): ChatMessageFile[] {
   const out: ChatMessageFile[] = [];
   for (const t of tools) {
+    if (t.name === "present_files") {
+      out.push(...presentation(t).files);
+      continue;
+    }
     if (!FILE_TOOLS.has(t.name) || !t.output) continue;
-    let parsed = fileCache.get(t.id);
+    let parsed = fileCache.get(t);
     if (parsed === undefined) {
       parsed = parseToolFile(t.output);
-      fileCache.set(t.id, parsed);
+      fileCache.set(t, parsed);
     }
     if (parsed) out.push(parsed);
   }
@@ -751,6 +773,36 @@ function extractFiles(tools: readonly ToolCallState[]): ChatMessageFile[] {
 }
 
 const MAX_SOURCES = 8;
+
+type Presentation = {files: ChatMessageFile[]; links: ChatMessageSource[]};
+const presentations = new WeakMap<ToolCallState, Presentation>();
+
+function presentation(tool: ToolCallState): Presentation {
+  const cached = presentations.get(tool);
+  if (cached) return cached;
+  const result: Presentation = {files: [], links: []};
+  presentations.set(tool, result);
+  if (!tool.output) return result;
+  let data;
+  try {
+    data = JSON.parse(tool.output);
+  } catch {
+    return result;
+  }
+  if (data?.kind !== "present_files" || !Array.isArray(data.items)) return result;
+  for (const item of data.items) {
+    const path = item?.target;
+    if (typeof path !== "string" || !path.trim()) continue;
+    const label = typeof item.label === "string" ? item.label.trim() : "";
+    if (item.kind === "link" && /^https?:\/\//i.test(path)) {
+      result.links.push({sourceType: "url", url: path, title: label || path,
+        description: typeof item.description === "string" ? item.description : undefined});
+    } else if (item.kind === "file") {
+      result.files.push(delivery(path, item, label));
+    }
+  }
+  return result;
+}
 
 /**
  * Sources are collected per user-delimited reply segment (across the whole
@@ -765,10 +817,14 @@ function segmentSourceGroups(
 ): Map<string, ChatMessageSourceGroup> {
   const groups = new Map<string, ChatMessageSourceGroup>();
   let sources: ChatMessageSource[] = [];
+  let links: ChatMessageSource[] = [];
   let activityId: string | null = null;
   let answerId: string | null = null;
   const flush = () => {
-    const shown = sources.slice(0, MAX_SOURCES);
+    const shown = [...links, ...sources.slice(0, MAX_SOURCES)].filter((source, index, all) =>
+      source.sourceType !== "url" || all.findIndex((s) => s.sourceType === "url" && s.url === source.url) === index,
+    );
+    links = [];
     if (shown.length) {
       const target = answerId ?? activityId;
       if (target) {
@@ -793,6 +849,9 @@ function segmentSourceGroups(
       flush();
       continue;
     }
+    for (const tool of m.tools) {
+      if (tool.name === "present_files") links.push(...presentation(tool).links);
+    }
     for (const s of extractSources(m.tools)) {
       if (!sources.some((x) => x.sourceType === "url" && s.sourceType === "url" && x.url === s.url)) {
         sources.push(s);
@@ -801,7 +860,7 @@ function segmentSourceGroups(
     if (activityId === null && (m.text.trim() || m.tools.length > 0 || hasThinking(m))) {
       activityId = m.id;
     }
-    if (m.text.trim()) answerId = m.id;
+    if (!m.preamble && m.text.trim()) answerId = m.id;
   }
   flush();
   return groups;
@@ -812,7 +871,7 @@ function segmentSourceGroups(
  * results are collected across the whole run (the tools may fire in later
  * ReAct turns) and attached to the segment's answer message — falling back to
  * the opening activity block when the run produced no text answer. Paths are
- * deduped, keeping the first occurrence.
+ * kept in first-seen order with the last delivered version and label.
  */
 function segmentFileGroups(
   msgs: readonly LiveMessage[],
@@ -823,13 +882,7 @@ function segmentFileGroups(
   let activityId: string | null = null;
   let answerId: string | null = null;
   const flush = () => {
-    const uniq: ChatMessageFile[] = [];
-    const seen = new Set<string>();
-    for (const f of files) {
-      if (seen.has(f.path)) continue;
-      seen.add(f.path);
-      uniq.push(f);
-    }
+    const uniq = [...new Map(files.map((file) => [file.path, file])).values()];
     if (uniq.length) {
       const target = answerId ?? activityId;
       if (target) {
@@ -842,7 +895,7 @@ function segmentFileGroups(
           prev !== undefined &&
           prev.label === label &&
           prev.files.length === uniq.length &&
-          prev.files.every((f, i) => f.path === uniq[i].path);
+          prev.files.every((f, i) => f === uniq[i]);
         groups.set(target, same ? prev : {label, files: uniq});
       }
     }
@@ -859,7 +912,7 @@ function segmentFileGroups(
     if (activityId === null && (m.text.trim() || m.tools.length > 0 || hasThinking(m))) {
       activityId = m.id;
     }
-    if (m.text.trim()) answerId = m.id;
+    if (!m.preamble && m.text.trim()) answerId = m.id;
   }
   flush();
   return groups;
@@ -1124,6 +1177,8 @@ export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
         avatar: ASSISTANT_AVATAR,
         id: m.id,
         role: "assistant",
+        sourceGroup: sourceGroups.get(m.id),
+        fileGroup: fileGroups.get(m.id),
         reasoning: toMergedPreambleReasoningCached(
           segPreambles.get(pseg) ?? [],
           segStreaming.get(pseg) === true,

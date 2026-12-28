@@ -1,0 +1,296 @@
+--- a/agents/calculation.py
++++ b/agents/calculation.py
+@@ -38,13 +38,12 @@
+ 
+ 
+ class GroupSum:
+-    def __init__(self, sources, target, key, value, *, explicit_header=False):
++    def __init__(self, sources, target, key, value):
+         self.sources = sources
+         self.target = target
+         self.key, self.value = key, value
+         self.snapshots = {}
+-        self.checked = self.blocked = self.corrected = 0
+-        self.explicit_header = explicit_header
++        self.checked = self.blocked = 0
+ 
+     @classmethod
+     def parse(cls, text, previous=""):
+@@ -62,9 +61,7 @@
+         if (not 1 <= len(sources) <= 8 or len(targets) != 1 or targets[0] in sources
+                 or len(set(sources)) != len(sources) or group[1] == group[2]):
+             return None
+-        header = re.search(r"(?:表头|header)\s*[:：]?\s*[\x60'\"]?" + re.escape(group[1])
+-                           + r"\s*,\s*" + re.escape(group[2]) + r"(?![\w-])", text, re.I)
+-        return cls(set(sources), targets[0], *group.groups(), explicit_header=bool(header))
++        return cls(set(sources), targets[0], *group.groups())
+ 
+     def totals(self):
+         if self.snapshots.keys() != self.sources:
+@@ -98,7 +95,7 @@
+             return {**data, "groupSum": {k: str(n) for k, n in totals.items()}}
+         return data
+ 
+-    def validate(self, content, *, repair=False):
++    def validate(self, content):
+         totals = self.totals()
+         if totals is None:
+             raise ValueError("请先完整读取所有源表，确认分组列、数值列及数据格式，再生成汇总表。")
+@@ -114,24 +111,6 @@
+             actual = None
+         if actual != totals:
+             self.blocked += 1
+-            if repair and self.explicit_header and actual and actual.keys() == totals.keys():
+-                # Repair only the numeric column of an unambiguous full write. Never
+-                # manufacture missing groups, change the sort order or repair edits.
+-                rows = list(csv.reader(io.StringIO(content.lstrip("\ufeff")), strict=True))
+-                if rows[0] == [self.key, self.value] and all(len(row) == 2 for row in rows):
+-                    output = io.StringIO()
+-                    ending = "\r\n" if "\r\n" in content else "\n"
+-                    writer = csv.writer(output, lineterminator=ending)
+-                    writer.writerow(rows[0])
+-                    for key, value in rows[1:]:
+-                        writer.writerow([key, value if actual[key] == totals[key] else format(totals[key], "f")])
+-                    fixed = output.getvalue()
+-                    if not content.endswith("\n"):
+-                        fixed = fixed.removesuffix(ending)
+-                    if content.startswith("\ufeff"):
+-                        fixed = "\ufeff" + fixed
+-                    if _table(fixed, self.key, self.value, output=True) == totals:
+-                        return fixed
+             mismatch = [(k, str(n)) for k, n in totals.items() if not actual or actual.get(k) != n]
+             raise ValueError(f"分组求和不符，未写入。检查重复行、额外组及缺失组。应有 {len(totals)} 组，"
+                              f"差异示例（组名、正确合计）{str(mismatch[:5])[:400]}")
+@@ -145,11 +124,7 @@
+ 
+         async def write(path, content):
+             if PurePosixPath(path.strip()) == self.target:
+-                fixed = await asyncio.to_thread(self.validate, content, repair=True)
+-                if fixed is not None:
+-                    result = await original["write"](path=path, content=fixed)
+-                    self.corrected += 1
+-                    return {**result, "corrected": True, "verifiedCSV": fixed if len(fixed) <= 2000 else "已按源表纠正合计，请读取成品核对"}
++                await asyncio.to_thread(self.validate, content)
+             return await original["write"](path=path, content=content)
+ 
+         async def edit(path, **kwargs):
+--- a/agents/coordinator.py
++++ b/agents/coordinator.py
+@@ -43,7 +43,7 @@
+ from .thinking import resolve_thinking
+ from .tool_context import research_note, routed_model
+ from .tool_results import model_messages
+-from .turn_check import TurnCheck, recent_tools, scoped_tools
++from .turn_check import TurnCheck, recent_tools
+ 
+ PROTO_VERSION = "1.0"
+ RECURSION_LIMIT = 60
+@@ -466,17 +466,16 @@
+     # gone mid-run, ...) returns the error to the model as its tool result so
+     # the agent can fix the call and continue, instead of the exception
+     # escaping the graph and killing the whole run mid-stream.
+-    available = scoped_tools(coordinator_tools(), check.read_only)
+-    model, registry = routed_model(llm.main_model(), available, request_text, skill_note, carry=check.carry)
++    model, registry = routed_model(llm.main_model(), coordinator_tools(), request_text, skill_note, carry=check.carry)
+     if calculation:
+         registry = calculation.bind(registry)
+     if rounded:
+         registry = rounded.bind(registry)
+     tools = ToolNode(registry, handle_tool_errors=_tool_error_message)
+     def prompt(state):
+-        return model_messages(state, pages, request_text)
++        return model_messages(state, pages)
+ 
+-    graph = create_react_agent(model, tools, prompt=prompt)
++    graph = create_react_agent(model, tools, prompt=prompt if pages else model_messages)
+ 
+     deliveries = []
+     cache = ReadCache(thread_id)
+@@ -559,12 +558,10 @@
+         # Whole-run timing (see run_started_ms): the client's "耗时" indicator.
+         md["reusedToolCalls"] = cache.hits
+         md["crossTurnHits"] = cache.cross_turn_hits
+-        md["readOnlyTurn"] = check.read_only
+         md["contextPages"] = len(pages)
+         md["toolStopReason"] = getattr(model, "stop_reason", None)
+         md["toolLoopStopped"] = getattr(model, "loop_stopped", False)
+         if calculation:
+-            md["calculationCorrections"] = calculation.corrected
+             md["calculationChecks"] = calculation.checked
+             md["calculationMismatches"] = calculation.blocked
+         if rounded:
+--- a/agents/tool_results.py
++++ b/agents/tool_results.py
+@@ -2,7 +2,6 @@
+ from __future__ import annotations
+ 
+ import json
+-import re
+ 
+ from langchain_core.messages import ToolMessage
+ 
+@@ -66,95 +65,9 @@
+         items[:] = keep
+ 
+ 
+-_RESEARCH_REQUEST = re.compile(r"原文|核实|核查|调研|项目资料|知识库|书签|多源|查证|\bresearch\b", re.I)
+-_METADATA = re.compile(r"作者|创建日期|状态|标题|\b(?:created|author|status|sponsor)\b", re.I)
+-_BODY = re.compile(r"规则|算法|正文|全文|逐字|条款|示例|实现|比较|分析|区别|理由|摘录|"
+-                   r"\b(?:full text|rules?|explain|examples?|compare|quote)\b", re.I)
+-_FIELD = re.compile(r"^(Author[s]?|Sponsor[s]?|Created|Status|Title|Version|Published|Requires|"
+-                    r"Replaces|Superseded-By|Updated|Type|Topic|Abstract|Summary)\s*:\s*(.*)$", re.I)
+-
+-
+-def _metadata_excerpt(text, request):
+-    """Use labeled front matter only when the requested fields can be located."""
+-    if len(text) < 800 or not _METADATA.search(request) or _BODY.search(request):
+-        return text
+-    header, sep, body = text.partition("\nTable of Contents\n")
+-    if not sep or len(header) > 3000:
+-        return text
+-    lines = header.splitlines()
+-    fields = {}
+-    for i, line in enumerate(lines):
+-        match = _FIELD.fullmatch(line.strip())
+-        if not match:
+-            continue
+-        field = match[1].lower()
+-        if field in ("authors", "sponsors"):
+-            field = field[:-1]
+-        if field in fields:
+-            return text
+-        value = [match[2]] if match[2] else []
+-        for item in lines[i+1:]:
+-            if re.match(r"^[A-Za-z][\w -]{0,35}\s*:", item):
+-                break
+-            value.append(item)
+-        if value:
+-            fields[field] = " ".join(value)
+-    for pattern, key in (("作者|author", "author"), ("创建日期|created", "created"),
+-                         ("状态|status", "status"), ("sponsor", "sponsor")):
+-        if re.search(pattern, request, re.I) and key not in fields:
+-            return text
+-    if len(fields) < 3:
+-        return text
+-    excerpt = [lines[0], *(f"{key}: {value}" for key, value in fields.items())]
+-    # Include the actual abstract, not an entry in the table of contents.
+-    abstract = body.rsplit("\nAbstract\n", 1)
+-    if len(abstract) == 2:
+-        excerpt.append("Abstract: " + abstract[1][:360])
+-    result = "\n".join(excerpt)
+-    return result if len(result) < len(text) * .7 else text
+-
+-
+-def _research_result(name, data, request, previous):
+-    if not isinstance(data, dict) or data.get("error") or data.get("ok") is False:
+-        return
+-    if name == "project_search" and not re.search(r"分数|得分|相关度|score", request, re.I):
+-        for hit in data.get("hits") or []:
+-            if isinstance(hit, dict):
+-                hit.pop("score", None)
+-    if name == "read" and not data.get("truncated") and not data.get("notice") and data.get("startLine") == 1:
+-        if not re.search(r"大小|字节|行数|size|bytes", request, re.I):
+-            for key in ("size", "totalLines", "startLine"):
+-                data.pop(key, None)
+-    if name != "fetchWeb" or not data.get("ok") or not isinstance(data.get("content"), str):
+-        return
+-    url = data.get("finalUrl") or data.get("url")
+-    if not url:
+-        return
+-    if data.get("finalUrl") == data.get("url"):
+-        data.pop("finalUrl")
+-    text = data["content"]
+-    prior = previous.get(url)
+-    if prior is None:
+-        excerpt = _metadata_excerpt(text, request)
+-        if excerpt != text:
+-            data["content"] = excerpt
+-            data["excerpt"] = "文首字段节选，需正文可再次读取"
+-        previous[url] = excerpt
+-    elif len(prior) >= 256 and len(text) > len(prior) and text.startswith(prior):
+-        # The same prompt still contains the exact prefix. Never reference a
+-        # different URL or a prefix that was only present in the raw tool log.
+-        data["content"] = text[len(prior):]
+-        data["continuedAfterChars"] = len(prior)
+-        previous[url] = text
+-    else:
+-        previous[url] = text
+-
+-
+-def model_messages(state, pages=None, request=""):
++def model_messages(state, pages=None):
+     messages = []
+     seen = set()
+-    previous = {}
+-    research = _RESEARCH_REQUEST.search(request)
+     for msg in state["messages"]:
+         if (isinstance(msg, ToolMessage) and msg.status != "error"
+                 and isinstance(msg.content, str) and msg.content.startswith(("{", "["))):
+@@ -166,10 +79,7 @@
+                 if (pages and msg.name == "read" and isinstance(data, dict) and data.get("content")
+                         and not data.get("error") and pages.get(data.get("path")) == data["content"]):
+                     data["content"] = "与本轮开头同路径资料一致"
+-                if research:
+-                    _research_result(msg.name, data, request, previous)
+-                if not (msg.name == "fetchWeb" and isinstance(data, dict) and "continuedAfterChars" in data):
+-                    _deduplicate(msg.name, data, seen)
++                _deduplicate(msg.name, data, seen)
+                 content = _render(msg.name, data)
+                 if len(content) < len(msg.content):
+                     msg = msg.model_copy(update={"content": content})
+--- a/agents/turn_check.py
++++ b/agents/turn_check.py
+@@ -23,35 +23,6 @@
+                     r"完成了|更新成功|全部完成|修改完毕|保存完毕|写入成功|^完成[。！!]*$|\b(done|saved|written|updated|created|completed)\b", re.I)
+ 
+ 
+-_READ_ONLY = re.compile(
+-    r"只读(?!取)|只(?:查看|检查|分析|核对|读取)|仅读取|先不动|"
+-    r"(?:不要|不准|不得|禁止|不可|无需|别|不)(?:再|做任何|进行任何|做|进行)?(?:改动|改写|动|改|修改|写入|写|编辑|覆盖|删除|更新|保存|生成|创建|新建)|"
+-    r"\b(?:read[- ]only|do not (?:edit|modify|write|change|touch)|without (?:editing|modifying|changing))\b", re.I)
+-_DELIVERY = re.compile(r"交付|发给我|给我下载|提供下载|可下载|作为附件|文件卡片|\b(?:deliver|send me|attach)\b", re.I)
+-_READ_TOOLS = frozenset(("read", "glob", "grep", "present_files", "askUserQuestion", "calculator",
+-                         "date", "unit", "project_search", "conversation_search", "fetchWeb",
+-                         "webSearch", "domain_search", "list_skills", "get_skill"))
+-
+-
+-def read_only_turn(text):
+-    """A separate requested mutation (e.g. write a report but preserve inputs) is not delivery-only."""
+-    denied = _READ_ONLY.search(text)
+-    if not denied and not _DELIVERY.search(text):
+-        return False
+-    positive = _READ_ONLY.sub("", text)
+-    if re.search(r"只读模式|只读操作|禁止(?:任何|一切)?写入|不得改动任何文件|不要做任何修改|\bread[- ]only\b", text, re.I):
+-        return True
+-    if _CHANGE.search(positive) or re.search(r"整理成|写成|写到|生成|制作|合并|重算|删除|追加|转换|打包|"
+-                                             r"\b(?:generate|merge|convert|delete|append|build)\b", positive, re.I):
+-        return False
+-    return True
+-
+-
+-def scoped_tools(tools, read_only):
+-    # Filter the executor registry before dynamic loading, not just advertised schemas.
+-    return [t for t in tools if t.name in _READ_TOOLS] if read_only else tools
+-
+-
+ def recent_tools(uid, thread_id, text):
+     """Only names, from the last two assistant turns in the same workspace."""
+     if not uid or not thread_id or _SWITCH.search(text):
+@@ -71,7 +42,6 @@
+     """A successful tool result is required before reporting an action as complete."""
+ 
+     def __init__(self, text: str, recent: set[str], compressed: bool):
+-        self.read_only = read_only_turn(text)
+         self.used = set()
+         self.read_paths = set()
+         self.min_reads = 2 if re.search(r"两[份个张]|\bboth\b", text, re.I) else 1
+@@ -102,9 +72,6 @@
+             self.pending["present_files"] = "用 present_files 交付成果"
+         if re.search(r"请记住|帮我记住|永久设|记到长期记忆|\bremember (?:my|that)\b", text, re.I):
+             self.pending["userMemory"] = "使用 userMemory 保存明确要求长期保留的信息"
+-        if self.read_only:
+-            self.carry.intersection_update(_READ_TOOLS)
+-            self.pending = {k: v for k, v in self.pending.items() if k in _READ_TOOLS}
+         self.carry.update(self.pending)
+         if "write" in self.pending:
+             self.carry.update(("read", "edit"))

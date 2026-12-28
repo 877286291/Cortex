@@ -1,0 +1,31 @@
+export const taskLabels = {
+  queued: "排队中", running: "执行中", waiting: "待确认", completed: "已完成",
+  failed: "失败", interrupted: "已中断", cancelled: "已停止",
+};
+
+export type Task = {
+  threadId: string;
+  runId: string;
+  title: string;
+  step: string;
+  status: keyof typeof taskLabels;
+  startedAt: number;
+  endedAt: number | null;
+  timeline: {at: number; label: string}[];
+};
+
+export async function loadTasks(signal: AbortSignal, unread = false): Promise<Task[]> {
+  const response = await fetch(unread ? "/agent/tasks?unread=1" : "/agent/tasks", {cache: "no-store", signal});
+  if (!response.ok) throw new Error("任务加载失败");
+  return (await response.json()).tasks;
+}
+
+export async function markRead({threadId, runId}: Task) {
+  const response = await fetch("/agent/tasks/read", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({threadId, runId}),
+    keepalive: true,
+  });
+  if (!response.ok) throw new Error("无法更新已读状态");
+}

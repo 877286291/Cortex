@@ -1,12 +1,14 @@
 "use client";
 
-import {Check, Cpu, File} from "@gravity-ui/icons";
+import {CircleExclamation, Eye, EyeSlash} from "@gravity-ui/icons";
 import {Button, Form, Input, Label} from "@heroui/react";
 import Link from "next/link";
 import {useRouter} from "next/navigation";
 import {useCallback, useEffect, useState} from "react";
 import type {FormEvent} from "react";
 
+import {CortexMark} from "../components/cortex-mark";
+import {ThemeSwitch} from "../components/theme-switch";
 import {useCortex} from "../lib/cortex-context";
 
 function firstLine(err: unknown): string {
@@ -15,7 +17,7 @@ function firstLine(err: unknown): string {
 
 const COPY = {
   login: {
-    description: "登录以同步你的会话与隔离工作区。",
+    description: "登录后即可继续对话，访问你的工作区。",
     switchAction: "立即注册",
     switchTo: "register",
     switchText: "还没有账号？",
@@ -23,7 +25,7 @@ const COPY = {
     title: "欢迎回来",
   },
   register: {
-    description: "注册后，会话与隔离工作区将跨设备同步。",
+    description: "注册后即可跨设备同步会话和工作区。",
     switchAction: "直接登录",
     switchTo: "login",
     switchText: "已有账号？",
@@ -32,48 +34,8 @@ const COPY = {
   },
 } as const;
 
-function BrandMark() {
-  return (
-    <div className="flex items-center gap-2.5">
-      <div className="bg-accent/15 text-accent flex size-9 items-center justify-center rounded-xl ring-1 ring-accent/20">
-        <Cpu className="size-5" />
-      </div>
-      <span className="text-foreground text-lg font-semibold tracking-tight">Cortex</span>
-    </div>
-  );
-}
-
-/** A small mock of a real Cortex conversation, used on the brand panel. */
-function ProductPreview() {
-  return (
-    <div className="w-full rounded-2xl border border-border/60 bg-surface p-4 shadow-xl shadow-black/5 dark:shadow-black/30">
-      <div className="flex flex-col gap-3">
-        <div className="ml-auto w-fit max-w-[85%] rounded-2xl rounded-br-md bg-foreground px-3.5 py-2 text-sm text-background">
-          帮我总结 report.pdf 的要点
-        </div>
-        <div className="flex flex-col items-start gap-2">
-          <span className="text-muted inline-flex items-center gap-1.5 rounded-lg border border-border/70 bg-surface-secondary px-2.5 py-1 text-xs">
-            <File className="size-3.5" />
-            读取 report.pdf
-            <Check className="text-success size-3.5" />
-          </span>
-          <p className="text-foreground text-sm leading-relaxed">
-            已解析 24 页，核心结论 3 条，摘要写入 uploads/summary.md
-          </p>
-        </div>
-        <div aria-hidden="true" className="flex items-center gap-1 pl-1 pt-0.5">
-          {[0, 1, 2].map((i) => (
-            <span
-              key={i}
-              className="bg-muted size-1.5 animate-pulse rounded-full"
-              style={{animationDelay: `${i * 150}ms`}}
-            />
-          ))}
-        </div>
-      </div>
-    </div>
-  );
-}
+const fieldClass =
+  "h-13 w-full rounded-2xl border border-foreground/20 bg-transparent px-4 text-base shadow-none hover:border-foreground/40 focus:border-foreground";
 
 export function LoginPage() {
   const router = useRouter();
@@ -81,6 +43,7 @@ export function LoginPage() {
   const [mode, setMode] = useState<"login" | "register">("login");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [passwordVisible, setPasswordVisible] = useState(false);
   const [name, setName] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -105,6 +68,7 @@ export function LoginPage() {
 
   const switchMode = useCallback((next: "login" | "register") => {
     setMode(next);
+    setPasswordVisible(false);
     setError(null);
   }, []);
 
@@ -142,129 +106,105 @@ export function LoginPage() {
   }
 
   return (
-    <div className="flex min-h-svh">
-      {/* ── Brand panel (desktop) ─────────────────────────────────────── */}
-      <div className="bg-surface-secondary relative hidden w-[44%] flex-col justify-between overflow-hidden border-r border-border/60 p-10 lg:flex">
-        <div className="animate-rise-in relative">
-          <BrandMark />
+    <main className="bg-background flex min-h-svh flex-col px-5 sm:px-8">
+      <header className="flex items-center gap-3 py-4 sm:py-6">
+        <div className="flex items-center gap-2 text-xl font-semibold tracking-tight">
+          <CortexMark className="size-7 sm:size-8" />
+          Cortex
         </div>
-
-        <div className="animate-rise-in relative flex flex-col items-start" style={{animationDelay: "80ms"}}>
-          <h2 className="text-foreground text-3xl leading-snug font-semibold tracking-tight">
-            在隔离工作区里，
-            <br />
-            与你的 AI 搭档共事
-          </h2>
-          <p className="text-muted mt-4 max-w-[36ch] text-sm leading-relaxed">
-            执行命令、读写文件、联网搜索——每一步操作都清晰可见、可追溯。
-          </p>
-          <div className="mt-6 w-full">
-            <ProductPreview />
-          </div>
-        </div>
-
-        <p className="text-muted relative text-xs">© 2026 Cortex · 会话与数据仅属于你</p>
-      </div>
-
-      {/* ── Auth panel ────────────────────────────────────────────────── */}
-      <div className="relative flex min-h-svh flex-1 flex-col items-center justify-center px-4 py-10">
         <Link
-          aria-label="返回应用"
-          className="text-muted hover:text-foreground absolute top-5 right-5 inline-flex items-center gap-1.5 text-sm transition-colors"
+          className="text-muted hover:text-foreground ml-auto rounded-md px-1 py-2 text-sm transition-colors"
           href="/"
         >
           返回应用
         </Link>
+        <ThemeSwitch />
+      </header>
 
-        <div className="relative flex w-full max-w-sm flex-col">
-          <div className="animate-rise-in mb-10 flex justify-center lg:hidden">
-            <BrandMark />
-          </div>
+      <section className="mx-auto my-auto w-full max-w-sm pt-8 pb-20 sm:pb-28">
+        <h1 className="text-center text-3xl font-semibold tracking-tight">{COPY[mode].title}</h1>
+        <p className="text-muted mt-3 text-center text-sm leading-6">{COPY[mode].description}</p>
 
-          <div className="animate-rise-in mb-8" style={{animationDelay: "60ms"}}>
-            <h1 className="text-foreground text-2xl font-semibold tracking-tight">
-              {COPY[mode].title}
-            </h1>
-            <p className="text-muted mt-2 text-sm">{COPY[mode].description}</p>
-          </div>
-
-          {/* The label column auto-sizes to the longest label of the current
-              mode (用户名 in login, 昵称（可选） in register), so inputs always
-              share one left edge without dead space. */}
-          <Form
-            className="animate-rise-in grid grid-cols-[auto_1fr] items-center gap-x-3 gap-y-4"
-            style={{animationDelay: "120ms"}}
-            onSubmit={(e) => void handleSubmit(e)}
-          >
+        <Form
+          className="mt-8 flex flex-col gap-5"
+          onSubmit={(e) => void handleSubmit(e)}
+        >
+          <div className="flex flex-col gap-2">
             <Label htmlFor="login-username">用户名</Label>
             <Input
               id="login-username"
+              className={fieldClass}
               autoComplete="username"
-              placeholder="例如 dev_001"
+              placeholder={mode === "login" ? "输入用户名" : "例如 dev_001"}
               value={username}
               onChange={(e) => setUsername(e.target.value)}
             />
-
-            {mode === "register" ? (
-              <>
-                <Label htmlFor="login-name">昵称（可选）</Label>
-                <Input
-                  id="login-name"
-                  autoComplete="name"
-                  placeholder="例如 小明"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                />
-              </>
-            ) : null}
-
-            <Label htmlFor="login-password">密码</Label>
-            <Input
-              id="login-password"
-              autoComplete={mode === "login" ? "current-password" : "new-password"}
-              placeholder="至少 6 位"
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-            />
-
-            {error ? (
-              <p
-                className="text-danger animate-shake-x col-start-2 text-sm"
-                key={error}
-                role="alert"
-              >
-                {error}
-              </p>
-            ) : null}
-
-            <Button className="col-span-2 w-full" isPending={busy} type="submit">
-              {COPY[mode].submit}
-            </Button>
-          </Form>
-
-          <div
-            className="animate-rise-in mt-6 flex items-center justify-center gap-1 text-sm"
-            style={{animationDelay: "180ms"}}
-          >
-            <span className="text-muted">{COPY[mode].switchText}</span>
-            <button
-              type="button"
-              className="text-foreground hover:text-accent cursor-pointer font-medium transition-colors"
-              onClick={() => switchMode(COPY[mode].switchTo)}
-            >
-              {COPY[mode].switchAction}
-            </button>
           </div>
 
-          <p
-            className="text-muted animate-rise-in mt-8 text-center text-xs leading-relaxed"
-            style={{animationDelay: "240ms"}}
+          {mode === "register" && (
+            <div className="flex flex-col gap-2">
+              <Label htmlFor="login-name">昵称（可选）</Label>
+              <Input
+                id="login-name"
+                className={fieldClass}
+                autoComplete="name"
+                placeholder="例如 小明"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+              />
+            </div>
+          )}
+
+          <div className="flex flex-col gap-2">
+            <Label htmlFor="login-password">密码</Label>
+            <div className="relative">
+              <Input
+                id="login-password"
+                className={`${fieldClass} pr-12`}
+                autoComplete={mode === "login" ? "current-password" : "new-password"}
+                placeholder={mode === "login" ? "输入密码" : "至少 6 位"}
+                type={passwordVisible ? "text" : "password"}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+              />
+              <button
+                type="button"
+                aria-label={passwordVisible ? "隐藏密码" : "显示密码"}
+                className="text-muted hover:text-foreground absolute top-1/2 right-1 grid size-11 -translate-y-1/2 cursor-pointer place-items-center rounded-full"
+                onClick={() => setPasswordVisible((visible) => !visible)}
+              >
+                {passwordVisible ? <EyeSlash className="size-4" /> : <Eye className="size-4" />}
+              </button>
+            </div>
+          </div>
+
+          {error && (
+            <p className="flex items-start gap-2 text-sm wrap-anywhere" role="alert">
+              <CircleExclamation aria-hidden className="mt-0.5 size-4 shrink-0" />
+              {error}
+            </p>
+          )}
+
+          <Button
+            className="mt-2 h-13 w-full rounded-full bg-foreground text-base font-semibold text-background hover:bg-foreground/90"
+            isPending={busy}
+            type="submit"
           >
-            登录是必须的——登录后可跨设备同步会话与隔离工作区。
-          </p>
+            {COPY[mode].submit}
+          </Button>
+        </Form>
+
+        <div className="mt-6 flex items-center justify-center gap-1 text-sm">
+          <span className="text-muted">{COPY[mode].switchText}</span>
+          <button
+            type="button"
+            className="cursor-pointer rounded-md py-1 font-medium underline underline-offset-4 hover:opacity-70"
+            onClick={() => switchMode(COPY[mode].switchTo)}
+          >
+            {COPY[mode].switchAction}
+          </button>
         </div>
-      </div>
-    </div>
+      </section>
+    </main>
   );
 }

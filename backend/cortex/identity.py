@@ -25,7 +25,24 @@ _current: contextvars.ContextVar[Identity] = contextvars.ContextVar(
 )
 
 
+_project: contextvars.ContextVar[dict | None] = contextvars.ContextVar("cortex_project", default=None)
+
+
+def set_project(value: dict | None) -> None:
+    _project.set(value)
+
+
+def project() -> dict | None:
+    return _project.get()
+
+
+def workspace_id() -> str:
+    scope = project()
+    return scope["id"] if scope else user_id()
+
+
 def set_identity(user_id: str, name: str, authenticated: bool = False) -> None:
+    set_project(None)
     _current.set(Identity(user_id, name, authenticated))
 
 
@@ -63,3 +80,14 @@ def user_id() -> str:
 
 def user_name() -> str:
     return _current.get().name
+
+
+_run_id: contextvars.ContextVar[str] = contextvars.ContextVar("cortex_run_id", default="")
+
+
+def set_run_id(value: str) -> None:
+    _run_id.set(value)
+
+
+def run_id() -> str:
+    return _run_id.get()

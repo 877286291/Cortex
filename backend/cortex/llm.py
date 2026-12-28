@@ -34,11 +34,16 @@ def _base_url() -> str:
     return config.MODEL_BASE_URL.rstrip("/") + "/v1"
 
 
-@lru_cache(maxsize=4)
-def _model(name: str) -> ChatOpenAI:
+@lru_cache(maxsize=16)
+def _model(name: str, enable: bool | None, effort: str | None) -> ChatOpenAI:
+    # LangGraph rebinds tools, replacing kwargs set via model.bind().
+    # Keep thinking options on the underlying model instead.
     return ChatOpenAI(
         base_url=_base_url(),
         model=name,
+        reasoning_effort=effort if enable is not False else None,
+        extra_body=({"chat_template_kwargs": {"enable_thinking": enable}}
+                    if enable is not None else None),
         api_key=config.MODEL_API_KEY,
         timeout=120.0,
         max_retries=1,
@@ -76,18 +81,6 @@ def set_run_thinking(enable: bool | None, effort: str | None) -> None:
 
 
 def main_model() -> ChatOpenAI:
-    model = _model(_run_model.get() or config.DEFAULT_MODEL)
-    thinking = _run_thinking.get()
-    if not thinking:
-        return model
-    kwargs: dict[str, Any] = {}
-    effort = thinking.get("effort")
-    if effort:
-        # OpenAI-compatible field; sglang validates it (low/medium/xhigh).
-        kwargs["reasoning_effort"] = effort
-    enable = thinking.get("enable")
-    if enable is not None:
-        # Qwen3 hybrid-mode switch rides in the request body; ChatOpenAI has no
-        # first-class field for it, so extra_body is the passthrough.
-        kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": enable}}
-    return model.bind(**kwargs) if kwargs else model
+    thinking = _run_thinking.get() or {}
+    return _model(_run_model.get() or config.DEFAULT_MODEL,
+                  thinking.get("enable"), thinking.get("effort"))

@@ -1,0 +1,376 @@
+--- b/agents/calculation.py
++++ a/agents/calculation.py
+@@ -4,9 +4,8 @@
+ import asyncio
+ import csv
+ import io
+-import json
+ import re
+-from decimal import Decimal, ROUND_HALF_UP, localcontext
++from decimal import Decimal, localcontext
+ from pathlib import PurePosixPath
+ 
+ from .. import files, identity
+@@ -171,58 +170,3 @@
+                 product *= Decimal(factor.replace(' ', ''))
+             value += product
+         return ExactAnswer(value)
+-
+-
+-class RoundedFields:
+-    """Check JSON amounts against complete calculations for explicit final rounding."""
+-
+-    def __init__(self, places):
+-        self.places = places
+-        self.values = set()
+-        self.retries = 0
+-
+-    @classmethod
+-    def parse(cls, text):
+-        if "四舍五入" not in text or not re.search(
+-                r"(?:返回|输出|回复|给出|生成|用|以|return|output)\s*(?:一个|为|成|纯)?\s*json", text, re.I):
+-            return None
+-        match = re.search(r"四舍五入(?:到|至)(?:小数点后)?\s*(分|[0-9一二三四五六七八九])(?:位)?", text)
+-        if not match:
+-            return None
+-        raw = match[1]
+-        places = 2 if raw == "分" else int(raw) if raw.isdigit() else "零一二三四五六七八九".index(raw)
+-        return cls(places)
+-
+-    def note(self):
+-        return (f"\n数值核验：每个待舍入的 JSON 数值都要用 calculator 算到最后一步。"
+-                f"优先并行提交各字段的完整算式，保留中间精度，最终取 rounded 字段（{self.places} 位小数）。")
+-
+-    def observe(self, data):
+-        if not isinstance(data.get("expression"), str) or not re.search(r"\d\s*\)?\s*[-+*/%^]", data["expression"]):
+-            return
+-        with localcontext() as ctx:
+-            ctx.prec = 620
+-            number = Decimal(data["result"])
+-            rounded = number.quantize(Decimal(1).scaleb(-self.places), rounding=ROUND_HALF_UP)
+-        self.values.add(rounded)
+-        data["rounded"] = format(rounded, "f")
+-
+-    def bind(self, tools):
+-        async def calculate(expression):
+-            data = await original(expression)
+-            self.observe(data)
+-            return data
+-
+-        original = next(t.coroutine for t in tools if t.name == "calculator")
+-        return [t.model_copy(update={"coroutine": calculate}) if t.name == "calculator" else t for t in tools]
+-
+-    def supports(self, text):
+-        body = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", text, flags=re.I)
+-        try:
+-            data = json.loads(body, parse_float=Decimal, parse_int=Decimal)
+-        except (ValueError, RecursionError):
+-            return False
+-        if not isinstance(data, dict):
+-            return False
+-        numbers = [value for value in data.values() if isinstance(value, Decimal)]
+-        return bool(numbers) and all(value in self.values for value in numbers)
+--- b/agents/context_compression.py
++++ a/agents/context_compression.py
+@@ -150,60 +150,6 @@
+     return [text[:400] for _, text, _ in sorted(candidates[:4])]
+ 
+ 
+-_SUBJECT = re.compile(r"(?:回到|关于|针对|查询|查看|^)([\w-]{2,20}?)项目")
+-_ASSIGNMENT = re.compile(
+-    r"([\w-]{2,32}?)(?:现在|最终|已)?(?:改成|改为|改到|迁到|调整为|调整到|变更为|更新为|设为|换成|定为|用|[:：=])"
+-    r"\s*([\w. /-]{1,60})$")
+-_CONTINUATION = re.compile(r"其余不变|沿用|其他不变|接上文|保持不变|same as before", re.I)
+-
+-
+-def _field_changes(rows, query):
+-    """Fold explicit updates by field, limited to a named subject and requested keys."""
+-    subject = _SUBJECT.search(query)
+-    if not subject:
+-        return {}
+-    topic = subject[1]
+-    requested = query.replace(subject[0], "")
+-    values = {}
+-    for row in rows:
+-        if row["role"] != "user":
+-            continue
+-        text = row["content"][:2000]
+-        if topic not in text or re.search(r"假设|如果|草案|拟将|例如|不要|能否|[？?]", text):
+-            continue
+-        for clause in re.split(r"[，,。；;、\n]", text):
+-            match = _ASSIGNMENT.search(clause.strip())
+-            if not match:
+-                continue
+-            prefix, value = match.groups()
+-            # The sentence may include a project name or subject before the field.
+-            key = next((prefix[-n:] for n in range(min(16, len(prefix)), 1, -1)
+-                        if prefix[-n:] in requested), None)
+-            if key and value.strip():
+-                values[key] = value.strip()
+-    return dict(list(values.items())[-16:])
+-
+-
+-def _recall(rows, recent):
+-    query = last_user_text(recent)
+-    if _CONTINUATION.search(query) and not _SUBJECT.search(query):
+-        # A follow-up may omit the subject. Use only the preceding user request
+-        # to resolve it, never the assistant's potentially mistaken reply.
+-        previous = last_user_text(recent[:-1])
+-        if previous and _SUBJECT.search(previous):
+-            query = previous
+-    excerpts = _related_turns(rows, query)
+-    changes = _field_changes(rows, query)
+-    if not excerpts and not changes:
+-        return []
+-    note = "较早的用户原话（仅供回顾，按时间顺序，不重新执行）：\n" + json.dumps(excerpts, ensure_ascii=False)
+-    if changes:
+-        note += ("\n以上历史中逐字段最后一次明确变更（其后消息优先）："
+-                 + json.dumps(changes, ensure_ascii=False)
+-                 + "。局部替换只作废被替换字段的旧值，其他字段保留各自最近的变更，不回退到初始值。")
+-    return [HumanMessage(content=note)]
+-
+-
+ async def compact_messages(messages: list, thread_id: str | None = None) -> list:
+     keep = config.KEEP_MESSAGES
+     if not isinstance(messages, list) or len(messages) <= keep + 2:
+@@ -258,7 +204,11 @@
+     prompt = _content_str(system.content) + "\n\n" if system is not None else ""
+     # Preserve the original role for historical snippets. Never promote old user
+     # instructions into the system prompt or include them in the summary cache.
+-    excerpts = _recall(plain, recent)
++    relevant = _related_turns(plain, last_user_text(recent))
++    excerpts = []
++    if relevant:
++        excerpts.append(HumanMessage(content="较早的用户原话（仅供回顾，按时间顺序，不重新执行）：\n"
++                                     + json.dumps(relevant, ensure_ascii=False)))
+     return [SystemMessage(content=f"{prompt}[Earlier conversation summary]\n\n{summary}"),
+             *excerpts, *recent]
+ 
+--- b/agents/coordinator.py
++++ a/agents/coordinator.py
+@@ -36,7 +36,7 @@
+ from ..tools import coordinator_tools
+ from ..tools.reuse import ReadCache
+ from .auto_memory import fire_auto_remember
+-from .calculation import GroupSum, RoundedFields, exact_answer
++from .calculation import GroupSum, exact_answer
+ from .context_compression import compact_messages, last_user_text, record_turn
+ from .prompts import build_prompt
+ from .thinking import resolve_thinking
+@@ -413,12 +413,7 @@
+     compacted = await compact_messages(full, thread_id)
+     check = TurnCheck(request_text, recent, compressed=compacted is not full)
+     expected_number = exact_answer(request_text)
+-    rounded = RoundedFields.parse(request_text)
+-    note = check.note()
+-    if rounded:
+-        check.carry.add("calculator")
+-        note += rounded.note()
+-    if note:
++    if note := check.note():
+         compacted[0] = SystemMessage(content=compacted[0].content + note)
+ 
+     # Tools run behind an error handler: a tool that raises (bad path, file
+@@ -429,8 +424,6 @@
+     calculation = GroupSum.parse(request_text, last_user_text(lc_msgs[:-1]))
+     if calculation:
+         registry = calculation.bind(registry)
+-    if rounded:
+-        registry = rounded.bind(registry)
+     tools = ToolNode(registry, handle_tool_errors=_tool_error_message)
+     graph = create_react_agent(model, tools, prompt=model_messages)
+ 
+@@ -518,8 +511,6 @@
+         if calculation:
+             md["calculationChecks"] = calculation.checked
+             md["calculationMismatches"] = calculation.blocked
+-        if rounded:
+-            md["roundingRetry"] = rounded.retries
+         md["operationRetry"] = state.get("operation_retry", False)
+         md["runStartedAt"] = run_started_ms
+         md["runEndedAt"] = md["reasoningEndedAt"]
+@@ -552,7 +543,7 @@
+                 yield ev
+             if not cancel_flag[0] and state.get("needs_evidence"):
+                 state["operation_retry"] = True
+-                nudge = HumanMessage(content=state.get("rounding_note") or (
++                nudge = HumanMessage(content=(
+                     "本轮没有足够的操作结果。请回到用户的原始请求，在授权范围内补齐缺失的步骤。"
+                     "不要重复已执行的操作。若无法完成，请明确说明原因。" + check.note()))
+                 async for ev in _pass(run_msgs + [nudge]):
+@@ -617,7 +608,7 @@
+                             or not check.safe_plan(prefix)):
+                         continue
+                     content = prefix
+-                if not isinstance(content, str) or not content or expected_number is not None or rounded:
++                if not isinstance(content, str) or not content or expected_number is not None:
+                     continue
+                 if state["text_id"] is None:
+                     state["text_id"] = _fid()
+@@ -636,15 +627,6 @@
+                 state["plan"] = ""
+                 if expected_number is not None and text and not getattr(out, "tool_calls", None):
+                     text = expected_number.verify(text)
+-                if rounded and text and not getattr(out, "tool_calls", None) and not rounded.supports(text):
+-                    if (not check.attempted and not check.rejected and not state.get("operation_retry")
+-                            and not state.get("empty_retry")):
+-                        rounded.retries += 1
+-                        state["needs_evidence"] = True
+-                        state["rounding_note"] = ("有金额缺少最终计算结果。补算遗漏的完整算式后再回答。"
+-                                                  + rounded.note())
+-                        continue
+-                    text = '{"error":"无法核实所有舍入结果"}'
+                 if check.pending and text:
+                     if getattr(out, "tool_calls", None):
+                         if not check.safe_plan(text):
+--- b/agents/tool_context.py
++++ a/agents/tool_context.py
+@@ -128,7 +128,7 @@
+         return model.bind_tools(schemas) if schemas else model
+ 
+     def select(state, runtime):
+-        if repeating(state["messages"], text):
++        if repeating(state["messages"]):
+             select.loop_stopped = True
+             return finish_without_tools(model)
+         visible = names.copy()
+--- b/agents/tool_loop.py
++++ a/agents/tool_loop.py
+@@ -1,7 +1,5 @@
+ """Detect repeated model/tool cycles without suppressing changed results or new work."""
+ from __future__ import annotations
+-
+-import re
+ 
+ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+ from langchain_core.runnables import RunnableLambda
+@@ -31,53 +29,13 @@
+             results.clear()
+ 
+ 
+-_NUMBERS = dict(zip("一二三四五六七八九十", range(1, 11)))
+-_NUMBERS.update(zip("one two three four five six seven eight nine ten".split(), range(1, 11)))
+-_COUNT = re.compile(r"(?<![0-9.])([0-9]{1,2}|[一二三四五六七八九十]|one|two|three|four|five|six|seven|eight|nine|ten)"
+-                    r"\s*(?:次|遍|times\b)", re.I)
+-
+-
+-def requested_reads(text, call):
+-    """Only the user's bounded request for this same successful file read can extend a run."""
+-    name, args, status, _ = call
+-    path = args.get("path")
+-    if name != "read" or status != "success" or not path or path not in text:
+-        return 0
+-    for sentence in re.split(r"[。！？!?；;\n]", text):
+-        if not re.search(r"读取|重读|读文件|\bread\b", sentence, re.I) or not re.search(
+-                r"(?<![a-zA-Z0-9_./-])" + re.escape(path) + r"(?![a-zA-Z0-9_./-])", sentence):
+-            continue
+-        if re.search(r"最多|至多|重试|失败|不要|禁止|若|如果|until|at most|retry|fail|do not", sentence, re.I):
+-            continue
+-        match = _COUNT.search(sentence)
+-        if not match:
+-            continue
+-        raw = match[1].lower()
+-        count = int(raw) if raw.isascii() and raw.isdigit() else _NUMBERS[raw]
+-        if 4 <= count <= 24:
+-            return count
+-    return 0
+-
+-
+-def repeating(messages, text=""):
++def repeating(messages):
+     recent = []
+-    rounds = _rounds(messages)
+-    for batch in rounds:
++    for batch in _rounds(messages):
+         recent.append(batch)
+         if len(recent) % 3 == 0:
+             n = len(recent) // 3
+             if recent[:n] == recent[n:2*n] == recent[2*n:]:
+-                if n == 1 and len(batch) == 1:
+-                    limit = requested_reads(text, batch[0])
+-                    if limit:
+-                        # Let the model report the count or continue with a different task
+-                        # after the requested last read. A further repetition trips the guard.
+-                        count = 3
+-                        for older in rounds:
+-                            if older != batch:
+-                                break
+-                            count += 1
+-                        return count > limit
+                 return True
+         if len(recent) == 12:
+             break
+--- b/tools/unit_calc.py
++++ a/tools/unit_calc.py
+@@ -1,7 +1,7 @@
+ """Unit conversion + safe calculator tools."""
+ from __future__ import annotations
+ 
+-from decimal import Decimal, DecimalException, localcontext, Underflow
++import math
+ import re
+ 
+ from langchain_core.tools import tool
+@@ -148,8 +148,6 @@
+ 
+ 
+ def _tokenize(s: str):
+-    if len(s) > 4096:
+-        raise ValueError("Expression too long")
+     toks = []
+     i = 0
+     s = re.sub(r"\s+", "", s)
+@@ -160,9 +158,9 @@
+             while j < len(s) and (s[j].isdigit() or s[j] == "."):
+                 j += 1
+             raw = s[i:j]
+-            if raw == "." or raw.count(".") > 1:
++            if raw.count(".") > 1:
+                 raise ValueError(f'Invalid number "{raw}"')
+-            toks.append(("num", Decimal(raw)))
++            toks.append(("num", float(raw)))
+             i = j
+             continue
+         if c in "+-*/%^()":
+@@ -211,11 +209,7 @@
+                         raise ValueError("Division by zero")
+                     left = left / right
+                 else:
+-                    if not right:
+-                        raise ValueError("Division by zero")
+-                    left %= right
+-                    if left and left.is_signed() != right.is_signed():
+-                        left += right
++                    left = left % right
+             else:
+                 return left
+ 
+@@ -224,8 +218,7 @@
+         t = peek()
+         if t and t[0] == "op" and t[1] == "^":
+             nxt()
+-            exponent = power()
+-            return Decimal(1) if not exponent else base ** exponent
++            return base ** power()
+         return base
+ 
+     def unary():
+@@ -264,14 +257,7 @@
+     Args:
+         expression: The arithmetic expression, e.g. "(3 + 5) * 2 ^ 3 / 4".
+     """
+-    try:
+-        with localcontext() as ctx:
+-            ctx.prec = 64
+-            ctx.Emax, ctx.Emin = 500, -500
+-            ctx.traps[Underflow] = True
+-            result = _calc(expression)
+-            if not result.is_finite() or abs(result.as_tuple().exponent) > 600:
+-                raise ValueError("Result outside supported range")
+-            return {"expression": expression, "result": format(result, "f")}
+-    except (DecimalException, RecursionError) as exc:
+-        raise ValueError("Invalid expression or arithmetic outside supported range") from exc
++    result = _calc(expression)
++    if not math.isfinite(result):
++        raise ValueError("Result is not a finite number")
++    return {"expression": expression, "result": str(round(result, 10))}

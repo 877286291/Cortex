@@ -1,0 +1,243 @@
+"""Explicitly selected project sources. Never serve chunks from changed files."""
+import hashlib
+import io
+import json
+import math
+import os
+import re
+import stat
+import zipfile
+from pathlib import Path
+from urllib.parse import urlencode
+
+import httpx
+
+from . import artifacts, config, files, projects
+
+FORMATS = {".md", ".txt", ".csv", ".json", ".pdf", ".docx"}
+MAX_CHUNKS = 200
+
+
+class KnowledgeError(ValueError):
+    pass
+
+
+def _validate(path):
+    if Path(path).suffix.lower() not in FORMATS or artifacts._path(path) != path:
+        raise KnowledgeError("请选择支持的项目文件")
+
+
+def _stamp(info):
+    return f"{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+
+
+def _current(key, path):
+    try:
+        with artifacts._parent(key, path) as (fd, name):
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            return _stamp(info) if stat.S_ISREG(info.st_mode) else None
+    except (OSError, artifacts.ArchiveError):
+        return None
+
+
+def _matches_source(db, key, path, saved, current):
+    # Older indexes contain just the stat fields. Newly indexed sources also
+    # carry a digest so a permissions/ownership change needn't invalidate them.
+    stamp, _, digest = saved.partition("|")
+    if current == stamp:
+        return True
+    if not current or not digest or stamp.rsplit(":", 1)[0] != current.rsplit(":", 1)[0]:
+        return False
+    try:
+        with artifacts._parent(key, path) as (fd, name):
+            data, info = artifacts._read(fd, name)
+    except (OSError, artifacts.ArchiveError):
+        return False
+    if _stamp(info) != current or hashlib.sha256(data).hexdigest() != digest or _current(key, path) != current:
+        return False
+    db.execute("UPDATE project_docs SET stamp=? WHERE project=? AND path=? AND stamp=?",
+               (current + "|" + digest, key, path, saved))
+    return True
+
+
+def _pages(data, ext):
+    if ext == ".pdf":
+        from pypdf import PdfReader
+        reader = PdfReader(io.BytesIO(data))
+        if len(reader.pages) > 300:
+            raise KnowledgeError("PDF 超过 300 页，请拆分后添加")
+        for i, page in enumerate(reader.pages, 1):
+            yield i, page.extract_text()
+    elif ext == ".docx":
+        from docx import Document
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            if sum(e.file_size for e in z.infolist()) > 32 * 1024**2:
+                raise KnowledgeError("文档过大，请拆分后添加")
+        doc = Document(io.BytesIO(data))
+        lines = [p.text for p in doc.paragraphs]
+        for table in doc.tables:
+            lines.extend(" ".join(cell.text for cell in row.cells) for row in table.rows)
+        yield None, "\n".join(lines)
+    else:
+        yield None, data.decode("utf-8-sig")
+
+
+def _chunks(data, ext):
+    chunks = []
+    try:
+        for page, text in _pages(data, ext):
+            text = text.strip()
+            for start in range(0, len(text), 620):
+                part = text[start:start+720].strip()
+                if part:
+                    chunks.append({"page": page, "text": part, "section": len(chunks)+1})
+                if len(chunks) > MAX_CHUNKS:
+                    raise KnowledgeError("文档超过 200 个片段，请拆分后添加")
+                if start + 720 >= len(text):
+                    break
+    except KnowledgeError:
+        raise
+    except Exception as exc:
+        raise KnowledgeError("解析失败，请检查文件格式、加密状态或 UTF-8 编码") from exc
+    if not chunks:
+        raise KnowledgeError("未提取到文字，扫描件请先进行 OCR")
+    return chunks
+
+
+def _model():
+    return config.EMBED_MODEL if config.EMBED_URL else ""
+
+
+def _vectors(texts):
+    headers = {"Authorization": "Bearer " + config.EMBED_KEY} if config.EMBED_KEY else {}
+    try:
+        with httpx.Client(timeout=20, headers=headers) as client:
+            for offset in range(0, len(texts), 16):
+                batch = texts[offset:offset+16]
+                res = client.post(config.EMBED_URL, json={"model": _model(), "input": batch})
+                rows = sorted(res.raise_for_status().json()["data"], key=lambda r: r["index"])
+                if len(rows) != len(batch):
+                    raise ValueError()
+                for row in rows:
+                    vec = row["embedding"]
+                    norm = math.hypot(*vec)
+                    if not norm or not math.isfinite(norm):
+                        raise ValueError()
+                    yield [x/norm for x in vec]
+    except (httpx.HTTPError, ValueError, TypeError, KeyError, OverflowError) as exc:
+        raise KnowledgeError("向量服务暂不可用，请检查配置后重试") from exc
+
+
+def index(key, path):
+    try:
+        _validate(path)
+        with artifacts._parent(key, path) as (fd, name):
+            data, info = artifacts._read(fd, name)
+    except (OSError, artifacts.ArchiveError) as exc:
+        raise KnowledgeError("文件不可用，请检查路径、类型和大小") from exc
+    chunks = _chunks(data, Path(path).suffix.lower())
+    if _model():
+        for chunk, vector in zip(chunks, _vectors([c["text"] for c in chunks])):
+            chunk["vector"] = vector
+    with projects._db() as db:
+        if _stamp(info) != _current(key, path):
+            raise KnowledgeError("文件已更新，请重新添加")
+        db.execute("INSERT OR REPLACE INTO project_docs VALUES(?,?,?,?,?,?)",
+                   (key, path, _stamp(info) + "|" + hashlib.sha256(data).hexdigest(),
+                    _model(), json.dumps(chunks, ensure_ascii=False), len(chunks)))
+    return {"count": len(chunks)}
+
+
+def remove(key, path):
+    with projects._db() as db:
+        db.execute("DELETE FROM project_docs WHERE project=? AND path=?", (key, path))
+    return {"ok": True}
+
+
+def listing(key):
+    with projects._db() as db:
+        rows = db.execute("SELECT path,stamp,model,count FROM project_docs WHERE project=? ORDER BY path",
+                          (key,)).fetchall()
+        docs = []
+        for row in rows:
+            current = _current(key, row["path"])
+            matches = _matches_source(db, key, row["path"], row["stamp"], current)
+            docs.append(dict(path=row["path"], count=row["count"], missing=not current,
+                             stale=not matches or row["model"] != _model()))
+    known = {doc["path"] for doc in docs}
+    candidates = []
+    for path in files.list_workspace_rel_paths(key):
+        try:
+            _validate(path)
+            if path not in known and _current(key, path):
+                candidates.append(path)
+        except (KnowledgeError, artifacts.ArchiveError):
+            continue
+    return dict(documents=docs, candidates=candidates, semantic=bool(_model()))
+
+
+def _terms(text):
+    for word in re.findall(r"[一-鿿]+|[a-z0-9]+", text.casefold()):
+        if word[0] >= "一" and len(word) > 1:
+            yield from (word[i:i+2] for i in range(len(word)-1))
+        else:
+            yield word
+
+
+def search(key, query, limit=5):
+    query = query.strip()[:500]
+    if not query:
+        raise KnowledgeError("请输入检索内容")
+    terms = set(_terms(query))
+    degraded = False
+    vector = None
+    if _model():
+        try:
+            vector = next(_vectors([query]))
+        except KnowledgeError:
+            degraded = True
+    hits = []
+    with projects._db() as db:
+        for row in db.execute("SELECT * FROM project_docs WHERE project=?", (key,)):
+            path = row["path"]
+            if not _matches_source(db, key, path, row["stamp"], _current(key, path)):
+                continue
+            for chunk in json.loads(row["chunks"]):
+                text = chunk["text"]
+                score = len(terms.intersection(_terms(text))) / max(len(terms), 1)
+                if query.casefold() in text.casefold():
+                    score += 1
+                vec = chunk.get("vector", [])
+                if vector and row["model"] == _model() and len(vec) == len(vector):
+                    cosine = sum(a*b for a, b in zip(vector, vec))
+                    if cosine > 0.35:
+                        score += cosine
+                if score:
+                    loc = f"第 {chunk['page']} 页 · " if chunk["page"] else ""
+                    loc += f"片段 {chunk['section']}"
+                    url = f"/workspace/{key}/file?" + urlencode({"path": path, "download": 1})
+                    hits.append(dict(path=path, location=loc, text=text, url=url, score=score))
+    hits.sort(key=lambda h: h["score"], reverse=True)
+    return dict(hits=hits[:max(1, min(10, limit))], degraded=degraded)
+
+
+def cited_context(key, answer):
+    """Resolve prior project citations only while their indexed sources are current."""
+    if not key or "/file?path=" not in answer:
+        return {}
+    pages = {}
+    with projects._db() as db:
+        for row in db.execute("SELECT path,stamp,chunks FROM project_docs WHERE project=?", (key,)):
+            path = row["path"]
+            url = f"/workspace/{key}/file?" + urlencode({"path": path, "download": 1})
+            if url not in answer:
+                continue
+            if not _matches_source(db, key, path, row["stamp"], _current(key, path)):
+                return {}
+            chunks = json.loads(row["chunks"])
+            if len(chunks) != 1 or len(chunks[0]["text"]) > 1200:
+                return {}
+            pages[url] = chunks[0]["text"]
+            if len(pages) > 4:
+                return {}
+    return pages

@@ -6,7 +6,7 @@ they are visible, human-editable, and survive container rebuilds.
 """
 from __future__ import annotations
 
-import hashlib
+from collections import OrderedDict
 import json
 import os
 import re
@@ -94,17 +94,42 @@ def _assert_item_len(t: str) -> str:
     s = (t or "").strip()
     if not s:
         raise ValueError("步骤不能为空")
+    if "\n" in s or "\r" in s:
+        raise ValueError("每个步骤仅限一行")
     if len(s) > TODO_MAX_ITEM_LEN:
         raise ValueError(f"步骤过长（>{TODO_MAX_ITEM_LEN} 字），请拆分")
     return s
 
 
-def create_todos(user_id: str, items: list[str]) -> list[dict]:
+def _apply_updates(todos: list[dict], updates: list[dict]) -> None:
+    """Validate the entire batch in memory before committing TODO.md once."""
+    seen = set()
+    for change in updates:
+        index = change["index"]
+        if not 1 <= index <= len(todos):
+            raise ValueError(f"没有第 {index} 步（当前共 {len(todos)} 步，index 从 1 开始）")
+        if index in seen:
+            raise ValueError(f"第 {index} 步重复，请合并修改")
+        seen.add(index)
+        text, status = change.get("text"), change.get("status")
+        if text is None and status is None:
+            raise ValueError("update needs status or text")
+        if text is not None:
+            todos[index - 1]["text"] = _assert_item_len(text)
+        if status is not None:
+            if status not in _STATUS_MARK:
+                raise ValueError(f"无效状态 {status}")
+            todos[index - 1]["status"] = status
+
+
+def create_todos(user_id: str, items: list[str], *, updates: list[dict] | None = None) -> list[dict]:
     if not items:
         raise ValueError("create 至少需要 1 个步骤")
     if len(items) > TODO_MAX_ITEMS:
         raise ValueError(f"最多 {TODO_MAX_ITEMS} 个步骤")
     todos = [{"text": _assert_item_len(t), "status": "pending"} for t in items]
+    todos[0]["status"] = "in_progress"
+    _apply_updates(todos, updates or [])
     write_todos(user_id, todos)
     return todos
 
@@ -118,15 +143,11 @@ def add_todo(user_id: str, text: str) -> list[dict]:
     return todos
 
 
-def update_todo(user_id: str, index: int, text: str | None = None, status: str | None = None) -> list[dict]:
+def update_todos(user_id: str, updates: list[dict]) -> list[dict]:
+    if not updates:
+        raise ValueError("至少需要一项修改")
     todos = read_todos(user_id)
-    i = index - 1
-    if i < 0 or i >= len(todos):
-        raise ValueError(f"没有第 {index} 步（当前共 {len(todos)} 步，index 从 1 开始）")
-    if text is not None:
-        todos[i]["text"] = _assert_item_len(text)
-    if status is not None:
-        todos[i]["status"] = status
+    _apply_updates(todos, updates)
     write_todos(user_id, todos)
     return todos
 
@@ -272,7 +293,9 @@ def read_facts_sync(user_id: str) -> list[dict]:
 _CONV_FILE = "conversations.jsonl"
 CONV_MAX_RESULT_BYTES = 1024 * 1024
 
-_dedupe: dict[str, float] = {}
+# A repeated delivery of the same message is one turn. Distinct questions
+# often have exactly the same text (e.g. "继续").
+_dedupe: OrderedDict[tuple[Path, str, str], None] = OrderedDict()
 
 
 def _conv_path(user_id: str) -> Path:
@@ -294,17 +317,10 @@ def _conv_lock(user_id: str) -> threading.Lock:
     return _conv_locks.setdefault(key, threading.Lock())
 
 
-def _should_record(user_id: str, text: str) -> bool:
-    key = f"{user_id}:{hashlib.sha1(text.encode()).hexdigest()[:16]}"
-    now = time.time()
-    last = _dedupe.get(key)
-    if last and now - last < 10:
-        return False
-    _dedupe[key] = now
-    if len(_dedupe) > 2000:
-        for k in [k for k, v in _dedupe.items() if now - v > 60]:
-            _dedupe.pop(k, None)
-    return True
+def _forget_deliveries(path: Path, thread_id: str | None = None) -> None:
+    for key in list(_dedupe):
+        if key[0] == path and (thread_id is None or key[1] == thread_id):
+            _dedupe.pop(key, None)
 
 
 def _clamp(s: str) -> str:
@@ -314,24 +330,45 @@ def _clamp(s: str) -> str:
     return (s or "").strip()
 
 
+def same_question(old_text, old_id, text, message_id, number, earlier_questions) -> bool:
+    if not text or old_text != text:
+        return False
+    if old_id and message_id:
+        return old_id == message_id
+    # With no ID, a repeated prompt following an earlier answer is ambiguous.
+    # If the caller has more questions than we do, this one is still missing.
+    if number <= 1:
+        return True
+    return any(i >= number - 1 for i, _ in enumerate(earlier_questions, 1))
+
+
+def _thread_rows(rows, thread_id):
+    for i in range(len(rows) - 1, -1, -1):
+        try:
+            old = json.loads(rows[i])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(old, dict) and old.get("threadId") == thread_id:
+            yield i, old
+
+
 def record_conversation(user_id: str, thread_id=None, user_text=None, assistant_text=None,
                         reasoning=None, reasoning_started_at=None, reasoning_ended_at=None,
-                        reasoning_segments=None) -> None:
+                        reasoning_segments=None, *, replace=False, deliveries=None,
+                        message_id=None, question_number=1, used_tools=None) -> None:
     user_text = _clamp(user_text or "")
     assistant_text = _clamp(assistant_text or "")
     reasoning = (reasoning or "").strip()
-    if not user_text and not assistant_text and not reasoning:
+    if not user_text and not assistant_text and not reasoning and not deliveries:
         return
-    try:
-        p = _conv_path(user_id)
-    except Exception:
-        return
+    p = _conv_path(user_id)
     p.parent.mkdir(parents=True, exist_ok=True)
     t = int(time.time() * 1000)
     lines = []
-    if user_text and _should_record(user_id, user_text):
-        lines.append(json.dumps({"t": t, "threadId": thread_id, "role": "user", "text": user_text}, ensure_ascii=False))
-    if assistant_text or reasoning:
+    question = {"t": t, "threadId": thread_id, "role": "user", "text": user_text}
+    if message_id:
+        question["messageId"] = message_id
+    if assistant_text or reasoning or deliveries:
         rec = {"t": t + 1, "threadId": thread_id, "role": "assistant", "text": assistant_text}
         # Persisted reasoning + wall-clock bounds (epoch ms) let agent/connect
         # replay restore the thinking block with its real duration after a
@@ -347,17 +384,46 @@ def record_conversation(user_id: str, thread_id=None, user_text=None, assistant_
         # one thinking card per round instead of one crammed blob.
         if reasoning_segments:
             rec["reasoningSegments"] = reasoning_segments
+        if used_tools:
+            rec["usedTools"] = sorted(used_tools)
+        if deliveries:
+            rec["deliveries"] = deliveries
         lines.append(json.dumps(rec, ensure_ascii=False))
-    if not lines:
-        return
-    try:
-        # No size-based eviction: the file grows with usage and old turns are
-        # kept verbatim (replay must not lose early history).
-        with _conv_lock(user_id):
-            with p.open("a", encoding="utf8") as f:
-                f.write("\n".join(lines) + "\n")
-    except Exception:
-        pass
+    key = (p, thread_id, message_id) if thread_id and user_text and message_id else None
+    with _conv_lock(user_id):
+        if key and not replace and key in _dedupe:
+            return
+        if replace:
+            if not lines:
+                return
+            # A failed first attempt has no durable turn. Never replace
+            # an unrelated earlier answer when retrying that question.
+            rows = p.read_text(encoding="utf8").split("\n") if p.exists() else []
+            answer = None
+            history = _thread_rows(rows, thread_id)
+            for i, old in history:
+                if old.get("role") == "assistant" and answer is None:
+                    answer = i
+                if old.get("role") == "user":
+                    earlier = (row for _, row in history if row.get("role") == "user")
+                    if same_question(old.get("text"), old.get("messageId"), user_text,
+                                     message_id, question_number, earlier):
+                        if answer is not None:
+                            if message_id and not old.get("messageId"):
+                                rows[i] = json.dumps({**old, "messageId": message_id}, ensure_ascii=False)
+                            rows[answer] = lines[-1]
+                            _atomic_write_text(p, "\n".join(rows).rstrip("\n") + "\n")
+                            return
+                        user_text = ""  # Question already recorded, just append its answer.
+                    break
+        if user_text:
+            lines.insert(0, json.dumps(question, ensure_ascii=False))
+        with p.open("a", encoding="utf8") as f:
+            f.write("\n".join(lines) + "\n")
+        if key:
+            _dedupe[key] = None
+            if len(_dedupe) > 2000:
+                _dedupe.popitem(last=False)
 
 
 def thread_turns(user_id: str, thread_id: str, limit: int = 400) -> list[dict]:
@@ -399,6 +465,8 @@ def thread_turns(user_id: str, thread_id: str, limit: int = 400) -> list[dict]:
                     head = parts[0]
                     lines = reversed(parts[1:])
                 for raw in lines:
+                    if len(turns) >= limit:
+                        break
                     line = raw.decode("utf8", "replace").strip()
                     if not line:
                         continue
@@ -415,9 +483,12 @@ def thread_turns(user_id: str, thread_id: str, limit: int = 400) -> list[dict]:
                     reasoning = e.get("reasoning") or ""
                     if role not in ("user", "assistant"):
                         continue
-                    if not text and not (role == "assistant" and reasoning):
+                    if not text and not (role == "assistant" and (reasoning or e.get("deliveries"))):
                         continue
                     turns.append({"role": role, "text": text, "t": e.get("t") or 0,
+                                  **({"messageId": e["messageId"]} if e.get("messageId") else {}),
+                                  **({"usedTools": e["usedTools"]} if e.get("usedTools") else {}),
+                                  **({"deliveries": e["deliveries"]} if e.get("deliveries") else {}),
                                   "reasoning": reasoning,
                                   "reasoningStartedAt": e.get("reasoningStartedAt") or 0,
                                   "reasoningEndedAt": e.get("reasoningEndedAt") or 0,
@@ -500,6 +571,7 @@ def delete_thread(user_id: str, thread_id: str) -> int:
                 # crash mid-rewrite would leave the user's WHOLE conversation
                 # history truncated to a partial file.
                 _atomic_write_text(p, "\n".join(kept) + ("\n" if kept else ""))
+            _forget_deliveries(p, tid)
         return removed
     except Exception:
         return 0
@@ -514,6 +586,7 @@ def clear_threads(user_id: str) -> int:
         with _conv_lock(user_id):  # a turn recorded during the unlink window
             n = sum(1 for line in p.read_text(encoding="utf8").split("\n") if line)
             p.unlink()
+            _forget_deliveries(p)
         return n
     except Exception:
         return 0
@@ -539,6 +612,10 @@ def search_conversation(user_id: str, query: str, limit: int = 20, threads=None)
     except OSError:
         return {"query": query, "count": 0, "truncated": False, "hits": []}
     scored = []
+    # Try the literal query first. For a multi-keyword query retain candidates
+    # matching multiple terms, without another scan or a model round trip.
+    terms = list(dict.fromkeys(t for t in q.split() if len(t) >= 2))[:8]
+    relaxed = []
     truncated = False
     for line in raw.split("\n"):
         if not line:
@@ -554,17 +631,27 @@ def search_conversation(user_id: str, query: str, limit: int = 20, threads=None)
         if not isinstance(e, dict):
             continue
         tid = e.get("threadId")
-        if thread_set and tid and tid not in thread_set:
+        if thread_set and tid not in thread_set:
             continue
         text = e.get("text") if isinstance(e.get("text"), str) else ""
-        occ = text.lower().count(q)
-        if occ <= 0:
-            continue
-        if len(scored) >= 200:
+        body = text.lower()
+        occ = body.count(q)
+        candidates = scored
+        if not occ:
+            if scored or len(terms) < 2:
+                continue
+            occ = sum(word in body for word in terms)
+            if occ < 2:
+                continue
+            candidates = relaxed
+        if len(candidates) >= 200:
             truncated = True
             continue
-        scored.append({"score": occ, "hit": {"threadId": tid, "time": e.get("t") or 0,
+        candidates.append({"score": occ, "hit": {"threadId": tid, "time": e.get("t") or 0,
                                              "role": e.get("role"), "text": text}})
+    partial = not scored and bool(relaxed)
+    scored = scored or relaxed
     scored.sort(key=lambda s: (-s["score"], -s["hit"]["time"]))
     hits = [s["hit"] for s in scored[:limit]]
-    return {"query": query, "count": len(hits), "truncated": truncated, "hits": hits}
+    return {"query": query, "count": len(hits), "truncated": truncated, "hits": hits,
+            **({"matchMode": "keywords"} if partial else {})}

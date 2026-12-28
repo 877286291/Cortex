@@ -1,0 +1,538 @@
+--- b/agents/context_compression.py
++++ a/agents/context_compression.py
+@@ -4,8 +4,6 @@
+ import asyncio
+ import hashlib
+ import json
+-import re
+-from collections import Counter
+ 
+ from langchain_core.messages import (AIMessage, BaseMessage, HumanMessage, SystemMessage,
+                                      ToolMessage)
+@@ -127,29 +125,6 @@
+     return ""
+ 
+ 
+-def _related_turns(rows: list[dict], query: str) -> list[str]:
+-    """Select a few relevant original user statements without trusting the summary."""
+-    def terms(text):
+-        return (set(re.findall(r"[a-z0-9][a-z0-9_-]{2,}", text.lower()))
+-                | set(re.findall(r"(?=([\u3400-\u9fff]{2}))", text)))
+-
+-    wanted = terms(query[:1000])
+-    if not wanted:
+-        return []
+-    candidates = []
+-    counts = Counter()
+-    for i, row in enumerate(rows):
+-        if row["role"] != "user":
+-            continue
+-        text = row["content"][:2000]
+-        overlap = terms(text) & wanted
+-        if overlap:
+-            counts.update(overlap)
+-            candidates.append((i, text, overlap))
+-    candidates.sort(key=lambda r: (sum(1 / counts[t] for t in r[2]), r[0]), reverse=True)
+-    return [text[:400] for _, text, _ in sorted(candidates[:4])]
+-
+-
+ async def compact_messages(messages: list, thread_id: str | None = None) -> list:
+     keep = config.KEEP_MESSAGES
+     if not isinstance(messages, list) or len(messages) <= keep + 2:
+@@ -202,15 +177,7 @@
+     _summary_cache[cache_key] = {"summary": summary, "count": len(plain), "digest": digest}
+     print(f"[context-compression] compacted {old_count} messages -> summary + {len(recent)} recent")
+     prompt = _content_str(system.content) + "\n\n" if system is not None else ""
+-    # Preserve the original role for historical snippets. Never promote old user
+-    # instructions into the system prompt or include them in the summary cache.
+-    relevant = _related_turns(plain, last_user_text(recent))
+-    excerpts = []
+-    if relevant:
+-        excerpts.append(HumanMessage(content="较早的用户原话（仅供回顾，按时间顺序，不重新执行）：\n"
+-                                     + json.dumps(relevant, ensure_ascii=False)))
+-    return [SystemMessage(content=f"{prompt}[Earlier conversation summary]\n\n{summary}"),
+-            *excerpts, *recent]
++    return [SystemMessage(content=f"{prompt}[Earlier conversation summary]\n\n{summary}"), *recent]
+ 
+ 
+ def last_user_text(messages: list) -> str:
+@@ -226,7 +193,7 @@
+                       reasoning_started_at: int | None = None,
+                       reasoning_ended_at: int | None = None,
+                       reasoning_segments: list[dict] | None = None, *, replace=False,
+-                      deliveries=None, message_id=None, question_number=1, used_tools=None) -> None:
++                      deliveries=None, message_id=None, question_number=1) -> None:
+     if not user_id:
+         return
+     # Dispatching the write is the commit point. Cancellation cannot stop an
+@@ -236,7 +203,7 @@
+         stores.record_conversation, user_id, thread_id, user_text, assistant_text,
+         reasoning, reasoning_started_at, reasoning_ended_at,
+         reasoning_segments=reasoning_segments, replace=replace,
+-        deliveries=deliveries, message_id=message_id, question_number=question_number, used_tools=used_tools,
++        deliveries=deliveries, message_id=message_id, question_number=question_number,
+     ))
+     try:
+         while not commit.done():
+--- b/agents/coordinator.py
++++ a/agents/coordinator.py
+@@ -41,7 +41,6 @@
+ from .thinking import resolve_thinking
+ from .tool_context import routed_model
+ from .tool_results import model_messages
+-from .turn_check import TurnCheck, recent_tools
+ 
+ PROTO_VERSION = "1.0"
+ RECURSION_LIMIT = 60
+@@ -397,28 +396,24 @@
+     # system prompt (the model requires the system message at the very front —
+     # so we append here, not after).
+     # Keep workspace and skill reads off the event loop.
+-    request_text = last_user_text(lc_msgs)
+-    ref_note, skill_note, base_prompt, recent = await asyncio.gather(
++    ref_note, skill_note, base_prompt = await asyncio.gather(
+         asyncio.to_thread(_file_reference_note, lc_msgs),
+         asyncio.to_thread(_skill_note, lc_msgs),
+         asyncio.to_thread(build_prompt),
+-        asyncio.to_thread(recent_tools, identity.workspace_id(), thread_id if len(lc_msgs) > 1 else None, request_text),
+     )
++    request_text = last_user_text(lc_msgs)
+     llm.set_run_thinking(*resolve_thinking(
+         run_input.get("enableThinking"), run_input.get("thinkingEffort") or None,
+         request_text, context_chars=len(ref_note) + len(skill_note)))
+     system = SystemMessage(content=base_prompt + ref_note + skill_note)
+     full = [system, *lc_msgs]
+     compacted = await compact_messages(full, thread_id)
+-    check = TurnCheck(request_text, recent, compressed=compacted is not full)
+-    if note := check.note():
+-        compacted[0] = SystemMessage(content=compacted[0].content + note)
+ 
+     # Tools run behind an error handler: a tool that raises (bad path, file
+     # gone mid-run, ...) returns the error to the model as its tool result so
+     # the agent can fix the call and continue, instead of the exception
+     # escaping the graph and killing the whole run mid-stream.
+-    model, registry = routed_model(llm.main_model(), coordinator_tools(), request_text, skill_note, carry=check.carry)
++    model, registry = routed_model(llm.main_model(), coordinator_tools(), request_text, skill_note)
+     tools = ToolNode(registry, handle_tool_errors=_tool_error_message)
+     graph = create_react_agent(model, tools, prompt=model_messages)
+ 
+@@ -502,7 +497,6 @@
+         md["reasoningEndedAt"] = int(time.time() * 1000)
+         # Whole-run timing (see run_started_ms): the client's "耗时" indicator.
+         md["reusedToolCalls"] = cache.hits
+-        md["operationRetry"] = state.get("operation_retry", False)
+         md["runStartedAt"] = run_started_ms
+         md["runEndedAt"] = md["reasoningEndedAt"]
+         md["runDurationMs"] = max(0, md["runEndedAt"] - run_started_ms)
+@@ -532,21 +526,12 @@
+         async def _run_passes():
+             async for ev in _pass(compacted):
+                 yield ev
+-            if not cancel_flag[0] and state.get("needs_evidence"):
+-                state["operation_retry"] = True
+-                nudge = HumanMessage(content=(
+-                    "本轮没有足够的操作结果。请回到用户的原始请求，在授权范围内补齐缺失的步骤。"
+-                    "不要重复已执行的操作。若无法完成，请明确说明原因。" + check.note()))
+-                async for ev in _pass(run_msgs + [nudge]):
+-                    yield ev
+-                return
+             # Empty-answer recovery: the model closed its turn with thinking
+             # only (no text, no tool calls). Re-run once from the failed
+             # pass's state with a nudge; if that pass also ends empty the
+             # check after the loop raises.
+             if not cancel_flag[0] and state["last_output_empty"]:
+                 state["last_output_empty"] = False
+-                state["empty_retry"] = True
+                 async for ev in _pass(run_msgs + [HumanMessage(content=_EMPTY_ANSWER_NUDGE)]):
+                     yield ev
+ 
+@@ -592,10 +577,6 @@
+                     content = _content_of(content)
+                 if not isinstance(content, str) or not content:
+                     continue
+-                # Hold only replies that still lack required evidence. Reasoning,
+-                # tool events and ordinary text continue to stream immediately.
+-                if check.pending:
+-                    continue
+                 if state["text_id"] is None:
+                     state["text_id"] = _fid()
+                     yield frame({"type": "TEXT_MESSAGE_START", "messageId": state["text_id"],
+@@ -610,24 +591,6 @@
+                 text = getattr(out, "content", "") or ""
+                 if isinstance(text, list):
+                     text = _content_of(text)
+-                if check.pending and text:
+-                    if getattr(out, "tool_calls", None):
+-                        # Do not present a speculative preamble as a completed action.
+-                        text = ""
+-                    elif check.unsupported(text):
+-                        if (not check.attempted and not check.rejected and not state.get("operation_retry")
+-                                and not state.get("empty_retry")):
+-                            state["needs_evidence"] = True
+-                            continue
+-                        text = "未能核实所有请求的操作，不能确认已完成。缺少的结果：" + "；".join(check.pending.values()) + "。"
+-                # Non-streaming providers and evidence-gated turns only supply
+-                # their final public text here. Send it once, before closing.
+-                if text and state["text_id"] is None:
+-                    state["text_id"] = _fid()
+-                    yield frame({"type": "TEXT_MESSAGE_START", "messageId": state["text_id"],
+-                                 "role": "assistant"})
+-                    yield frame({"type": "TEXT_MESSAGE_CONTENT", "messageId": state["text_id"],
+-                                 "delta": text})
+                 if state["text_id"] is not None:
+                     yield _text_end()
+                     state["text_id"] = None
+@@ -697,7 +660,6 @@
+                     run_msgs.append(result)  # preserve matched pairs for empty-answer recovery
+                     # Only the model receives multimodal blocks such as browser screenshots.
+                     content = _content_of(result.content)
+-                    check.observe(result.name, _parse_args(content), result.status == "error")
+                     yield frame({"type": "TOOL_CALL_RESULT", "messageId": _fid(),
+                                  "toolCallId": result.tool_call_id, "content": content, "role": "tool"})
+                     if result.status == "error":
+@@ -728,7 +690,7 @@
+                           reasoning_ended_at=state["reasoning_last_end_at"],
+                           reasoning_segments=[s for s in state["reasoning_segments"]
+                                               if s.get("text")] or None,
+-                          replace=replace, deliveries=deliveries, used_tools=check.used,
++                          replace=replace, deliveries=deliveries,
+                           message_id=message_id, question_number=question_number)
+         yield _finish("stop")
+         succeeded = True
+--- b/agents/prompts.py
++++ a/agents/prompts.py
+@@ -10,11 +10,11 @@
+ INSTRUCTIONS = f"""你是 Cortex 的协调器，直接帮助用户完成任务。按用户要求的语言和格式回答，默认跟随用户语言，中文用简体。限字时预留余量，标题也计入字数。
+ 
+ # 何时调用工具
+-- 已有材料足够时直接回答。复用有效结果，仅为补充证据或执行操作调用工具。缺少工具先用 load_tools 按组补载。
+-- 独立查询并行，有依赖、同资源修改或同浏览器操作串行。依据本轮成功结果确认操作，不能用口头答复代替实际修改。用户要求重读或数据已变时，先读最新源文件再操作。
++- 已有材料足够时直接回答。复用有效结果，仅为补充证据或执行操作调用工具。工具按需提供，缺少所需工具时先调用 load_tools。
++- 独立查询并行，有依赖、同资源修改或同浏览器操作串行。核对工具结果，目标达成即回答。
+ - 仅需今天的日期或星期时用下方服务器时间。日期运算、时区转换或精确时间用 date，单位换算用 unit，算术用 calculator。
+ - 时效性事实用 webSearch。已有网址或摘要缺少关键信息时用 fetchWeb。多角度交叉核实用 domain_search。离线摘要不能证明最新情况。
+-- 缺少历史信息用 conversation_search 检索简短关键词。仅在用户明确要求记住、更正、删除或列出记忆时用 userMemory，普通事实会自动记录。
++- 当前上下文缺少的历史对话用 conversation_search。仅在用户明确要求记住、更正、删除或列出记忆时用 userMemory，普通事实会自动记录。
+ - 多阶段任务用 todo，创建用 steps + updates 一次设好状态，后续批量 update，不重复 list。
+ - 简单计划直接回答，复杂路线图用 planTask，大量资料筛选用 researchTask。2–5 个独立多步分支用 subtasks，直接传背景和路径，由子任务读取文件，主任务无需再读。
+ - 仅关键决策缺失时用 askUserQuestion，每轮至多一次。无回复时仅采用安全合理的默认值并说明。
+--- b/agents/tool_context.py
++++ a/agents/tool_context.py
+@@ -3,7 +3,6 @@
+ 
+ import re
+ from functools import lru_cache
+-from typing import Literal
+ 
+ from langchain_core.messages import HumanMessage, ToolMessage
+ from langchain_core.tools import tool
+@@ -11,24 +10,18 @@
+ 
+ 
+ @tool
+-def load_tools(group: Literal["files", "web", "state", "skills", "all"] = "all") -> str:
+-    """Expose missing tools for this turn. Prefer a group. No action is executed."""
+-    return group
++def load_tools() -> str:
++    """Load all other available tool schemas when a capability is missing. No action is executed."""
++    return "All available tools are now listed. Continue with the required tool."
+ 
+ 
+ # Keep related operations together so a read, recovery and delivery need no routing turn.
+ _FILES = "read glob grep"
+ _EDIT = _FILES + " write edit present_files"
+-_CATALOG = {
+-    "files": set((_EDIT + " exec").split()),
+-    "web": {"webSearch", "fetchWeb", "browser", "domain_search", "researchTask"},
+-    "state": {"todo", "conversation_search", "userMemory", "project_search"},
+-    "skills": {"list_skills", "get_skill", "save_skill"},
+-}
+ _GROUPS = (
+     (_FILES, r"@|[\w-]\.[a-z][a-z0-9]{0,9}(?![a-z0-9])|路径|文件|附件|目录|工作区|查找|读取|那份|表格|"
+              r"\b(files?|workspace|folder|directory|read|find|search|attachments?)\b"),
+-    (_EDIT, r"新建|生成|保存|导出|创建|交付|写入|写到|写成|写进|放到|放在|调到|另存|落盘|备份|修改|改为|改成|替换|编辑|更新|合并|"
++    (_EDIT, r"新建|生成|保存|导出|创建|交付|写入|写到|写成|写进|修改|改为|改成|替换|编辑|更新|合并|"
+             r"\b(create|save|export|write|change|update|edit|replace|merge|deliver)\b"),
+     ("calculator", r"计算|算出|合计|总[数额和]|汇总|剩|多少|统计|均值|比例|百分|[0-9]\s*[-+×÷*/^%]|"
+                    r"\b(calculate|sum|average|total|how many|how much)\b"),
+@@ -36,18 +29,16 @@
+     ("date", r"日期|时间|时区|星期|周几|[今昨明后前]天|[上本下]周|\d+\s*[天日周年月]|\b(date|time|timezone|days?|weeks?|months?|years?)\b"),
+     ("webSearch fetchWeb domain_search researchTask", r"https?://|最新|新闻|天气|行情|联网|网上|搜索|调研|研究|来源|"
+                                                     r"\b(web|online|latest|weather|news|research|sources?|search)\b"),
+-    ("conversation_search", r"历史|上次|之前|聊过|对话|刚才|聊天窗口|聊天记录|其他会话|\b(history|previous|conversation|earlier)\b"),
+-    ("userMemory", r"记忆|记住|忘掉|忘记|偏好|永久设|以后都|常用称呼|每次聊天|新会话|\b(remember|forget|memory|preferences?)\b"),
+-    ("todo", r"清单|待办|进度|多阶段|标[为成记].{0,8}(?:完成|进行中|待办)|\b(todo|checklist|tasks?)\b"),
+-    ("list_skills get_skill save_skill", r"技能|斜杠命令|斜杠指令|\b(skills?|slash commands?)\b"),
++    ("conversation_search", r"历史|上次|之前|聊过|对话|刚才|\b(history|previous|conversation|earlier)\b"),
++    ("userMemory", r"记忆|记住|忘掉|忘记|偏好|\b(remember|forget|memory|preferences?)\b"),
++    ("todo", r"清单|待办|进度|多阶段|\b(todo|checklist|tasks?)\b"),
++    ("list_skills get_skill save_skill", r"技能|斜杠命令|\b(skills?|slash commands?)\b"),
+     ("planTask todo", r"路线图|规划|实施计划|\b(roadmap|plan)\b"),
+     ("subtasks researchTask todo", r"并行|子任务|委派|分工|\b(parallel|delegat\w*|subtasks?)\b"),
+     ("show_widget present_files", r"可视化|图表|绘图|画图|展示|卡片|\b(chart|visuali[sz]e|widget|diagram)\b"),
+     ("browser exec show_widget " + _EDIT, r"浏览器|网页|网站|截屏|截图|页面|\b(browser|website|screenshot|html)\b"),
+     ("exec todo " + _EDIT, r"命令(?!名)|终端|运行|执行|测试|脚本|代码|安装|重构|修复|开发|部署|删除|批量|"
+                           r"\b(run|shell|test|script|code|install|debug|fix|build|deploy|git|python|delete)\b"),
+-    ("fetchWeb read", r"书签|打开.{0,14}原文|网址|链接|\b(bookmarks?|links?|urls?)\b"),
+-    ("present_files", r"下载|发给我|可打开|\bdownload\b"),
+     ("askUserQuestion", r"询问|先问|问我|让我选|确认后|\b(ask|confirm|clarify)\b"),
+ )
+ _RULES = [(names.split(), re.compile(pattern, re.I)) for names, pattern in _GROUPS]
+@@ -81,7 +72,7 @@
+     "grep": "Search by regex. Optional relative dir and include glob. Up to 200 matches.",
+     "unit": "Convert length, mass, area, volume, data, speed, time, energy or temperature. Use unit abbreviations.",
+     "calculator": "Arithmetic with + - * / % ^ (power), decimals and parentheses.",
+-    "conversation_search": "Recall past messages by a short distinctive phrase. If empty, try fewer words. Max 50.",
++    "conversation_search": "Recall past messages in this workspace by keywords, optionally restricted to thread IDs. Max 50.",
+ }
+ 
+ 
+@@ -109,33 +100,26 @@
+                                              "parameters": _compact(function["parameters"])}}
+ 
+ 
+-def routed_model(model, tools: list, text: str, skill_note: str = "", *, carry=()):
++def routed_model(model, tools: list, text: str, skill_note: str = ""):
+     """Return a LangGraph model selector and its matching, permission-scoped executor list."""
+     names = selected_names(text, tools, skill_note)
+-    available = {t.name for t in tools}
+-    names.update(available.intersection(carry))
++    initial = [t for t in tools if t.name in names]
+     registry = list(tools)
+-    if names != available:
++    if len(initial) < len(tools):
++        initial.append(load_tools)
+         registry.append(load_tools)
+ 
+-    @lru_cache(maxsize=8)
+-    def bind(visible):
+-        schemas = [compact_schema(t) for t in tools if t.name in visible]
+-        if visible != available:
+-            schemas.append(compact_schema(load_tools))
+-        return model.bind_tools(schemas) if schemas else model
++    @lru_cache(maxsize=2)
++    def bind(expanded):
++        visible = tools if expanded else initial
++        return model.bind_tools([compact_schema(t) for t in visible]) if visible else model
+ 
+     def select(state, runtime):
+-        visible = names.copy()
+         for message in reversed(state["messages"]):
+             if isinstance(message, HumanMessage):
+                 break
+-            if (isinstance(message, ToolMessage) and message.name == load_tools.name
+-                    and message.status != "error"):
+-                group = str(message.content)
+-                if group == "all" or group not in _CATALOG:
+-                    return bind(frozenset(available))
+-                visible.update(available.intersection(_CATALOG[group]))
+-        return bind(frozenset(visible))
++            if isinstance(message, ToolMessage) and message.name == load_tools.name:
++                return bind(True)
++        return bind(False)
+ 
+     return select, registry
+--- b/agents/turn_check.py
++++ /dev/null
+@@ -1,118 +0,0 @@
+-"""Follow-up routing and evidence checks for explicit side-effect requests."""
+-from __future__ import annotations
+-
+-import re
+-
+-from .. import stores
+-
+-_SWITCH = re.compile(r"换个?话题|另一个问题|新问题|忽略前面|\b(new topic|start over|unrelated)\b", re.I)
+-_FILE = re.compile(r"文件|目录|磁盘|源表|[\w-]\.[a-z][a-z0-9]{0,9}(?![a-z0-9])|\bfile\b", re.I)
+-_CHANGE = re.compile(
+-    r"(?:更新|修改|新建|创建|保存)(?!(?:的|时间|日期|先后|顺序|记录|历史|者|人|于))|"
+-    r"写入|改为|改成|替换|调到|放到|放在|另存|备份|导出|"
+-    r"\b(save|write|replace|edit|update|overwrite|create)\b", re.I)
+-_TODO = re.compile(r"待办|清单|\b(todo|checklist)\b", re.I)
+-_STATUS = re.compile(r"标[成记为]|设为|划掉|勾选|添加|新增|追加|移除|删除|建一份|\b(mark|check off|remove|add)\b", re.I)
+-_HISTORY = re.compile(r"另一个聊天|聊天记录|其他会话|以往的对话|\b(past chats?|previous conversations?)\b", re.I)
+-_WEB = re.compile(r"(?:打开|查看|访问).{0,18}(?:原文|链接|网址|网页)|\bopen (?:the )?(?:url|link|page)", re.I)
+-_FRESH = re.compile(r"重读|重新.{0,6}读|重新加载|磁盘现状|刚[刚才]?(?:补录|修改|变更)|\bre-?read\b", re.I)
+-_EXPLAIN = re.compile(r"^(?:如何|怎样|怎么|假如|如果|解释|翻译|示例|演示|how (?:can|do|to)|explain)|"
+-                      r"(?:不要|无需|禁止|不能|别)(?:实际|真的)?(?:写入|修改|更新|保存|操作)|只(?:说明|解释|给出建议|读不写)|"
+-                      r"\b(don't|do not|without changing|dry run)\b", re.I)
+-_CLAIM = re.compile(r"已(?:经|完成|成功|更新|修改|保存|写入|创建|标|建|将|为|把|重新|附|设|替换|记录|记住)|"
+-                    r"完成了|更新成功|全部完成|修改完毕|保存完毕|写入成功|^完成[。！!]*$|\b(done|saved|written|updated|created|completed)\b", re.I)
+-
+-
+-def recent_tools(uid, thread_id, text):
+-    """Only names, from the last two assistant turns in the same workspace."""
+-    if not uid or not thread_id or _SWITCH.search(text):
+-        return set()
+-    turns = stores.thread_turns(uid, thread_id, limit=4)
+-    names = set()
+-    for turn in reversed(turns):
+-        if turn["role"] == "user" and _SWITCH.search(turn["text"]):
+-            break
+-        tools = turn.get("usedTools")
+-        if isinstance(tools, list):
+-            names.update(t for t in tools if isinstance(t, str))
+-    return names - {"load_tools", "askUserQuestion", "exec"}
+-
+-
+-class TurnCheck:
+-    """A successful tool result is required before reporting an action as complete."""
+-
+-    def __init__(self, text: str, recent: set[str], compressed: bool):
+-        self.used = set()
+-        self.read_paths = set()
+-        self.min_reads = 2 if re.search(r"两[份个张]|\bboth\b", text, re.I) else 1
+-        self.carry = set(recent)
+-        self.pending = {}
+-        self.attempted = False
+-        self.rejected = False
+-        if compressed or _HISTORY.search(text):
+-            self.carry.add("conversation_search")
+-        if recent & {"read", "edit", "write"}:
+-            self.carry.update(("read", "edit", "write", "present_files"))
+-        if _EXPLAIN.search(text.strip()):
+-            return
+-        if _WEB.search(text):
+-            self.pending["fetchWeb"] = "从当前原文核实，若地址来自索引或书签，先重新读取索引以确定正确地址"
+-        if _HISTORY.search(text):
+-            self.pending["conversation_search"] = "检索相关聊天记录，优先使用引号内的短语"
+-        todo = _TODO.search(text) or ("todo" in recent and _STATUS.search(text))
+-        if todo and (_STATUS.search(text) or _CHANGE.search(text)):
+-            self.pending["todo"] = "用 todo 实际改变清单状态，不要执行清单里的任务"
+-        elif _CHANGE.search(text) and (_FILE.search(text) or (
+-                recent & {"read", "edit", "write"} and "fetchWeb" not in self.pending)):
+-            self.pending["write"] = "按要求使用 write 或 edit 修改目标文件"
+-        if _FRESH.search(text) and ("write" in self.pending or _FILE.search(text)):
+-            self.pending["read"] = "重新读取当前源数据，不能沿用先前数值"
+-        if re.search(r"用文件卡片交付|可下载的形式|提供下载|send (?:me )?the file", text, re.I):
+-            self.pending["present_files"] = "用 present_files 交付成果"
+-        if re.search(r"请记住|帮我记住|永久设|记到长期记忆|\bremember (?:my|that)\b", text, re.I):
+-            self.pending["userMemory"] = "使用 userMemory 保存明确要求长期保留的信息"
+-        self.carry.update(self.pending)
+-        if "write" in self.pending:
+-            self.carry.update(("read", "edit"))
+-
+-    def note(self):
+-        if not self.pending:
+-            return ""
+-        return "\n\n本轮操作核验（仅限用户授权范围，信息不足先澄清）：" + "；".join(self.pending.values()) + "。"
+-
+-    def observe(self, name, data, error):
+-        # Never replay an attempted mutation or bypass an approval denial.
+-        if name in {"write", "edit", "exec", "subtasks", "save_skill", "askUserQuestion"} or (
+-                name in {"todo", "userMemory"} and data.get("action") != "list"):
+-            self.attempted = True
+-        if data.get("rejected"):
+-            self.rejected = True
+-        if error or data.get("error") or data.get("ok") is False or self.rejected:
+-            return
+-        if name and name != "load_tools":
+-            self.used.add(name)
+-        if name in {"todo", "userMemory"}:
+-            if data.get("ok") and data.get("action") in {"create", "add", "update", "remove", "save", "delete"}:
+-                self.pending.pop(name, None)
+-        elif name in {"write", "edit"} and data.get("path") and "read" not in self.pending:
+-            self.pending.pop("write", None)
+-        elif name == "present_files" and data.get("items") and not any(
+-                item.get("archiveError") for item in data["items"]):
+-            self.pending.pop(name, None)
+-        elif name == "read" and "content" in data and data.get("path"):
+-            self.read_paths.add(data["path"])
+-            if len(self.read_paths) >= self.min_reads:
+-                self.pending.pop(name, None)
+-        elif name == "fetchWeb" and data.get("ok") and data.get("content"):
+-            self.pending.pop(name, None)
+-        elif name == "conversation_search" and "hits" in data:
+-            self.pending.pop(name, None)
+-
+-    def unsupported(self, text):
+-        if not self.pending or not text.strip():
+-            return False
+-        if _CLAIM.search(text):
+-            return True
+-        if re.search(r"[?？]|无法|失败|缺少|不能|未能|未找到|请提供|需要确认|cannot|failed|unable", text, re.I):
+-            return False
+-        return bool(self.pending.keys() & {"fetchWeb", "conversation_search", "todo", "read"})
+--- b/stores.py
++++ a/stores.py
+@@ -355,7 +355,7 @@
+ def record_conversation(user_id: str, thread_id=None, user_text=None, assistant_text=None,
+                         reasoning=None, reasoning_started_at=None, reasoning_ended_at=None,
+                         reasoning_segments=None, *, replace=False, deliveries=None,
+-                        message_id=None, question_number=1, used_tools=None) -> None:
++                        message_id=None, question_number=1) -> None:
+     user_text = _clamp(user_text or "")
+     assistant_text = _clamp(assistant_text or "")
+     reasoning = (reasoning or "").strip()
+@@ -384,8 +384,6 @@
+         # one thinking card per round instead of one crammed blob.
+         if reasoning_segments:
+             rec["reasoningSegments"] = reasoning_segments
+-        if used_tools:
+-            rec["usedTools"] = sorted(used_tools)
+         if deliveries:
+             rec["deliveries"] = deliveries
+         lines.append(json.dumps(rec, ensure_ascii=False))
+@@ -465,8 +463,6 @@
+                     head = parts[0]
+                     lines = reversed(parts[1:])
+                 for raw in lines:
+-                    if len(turns) >= limit:
+-                        break
+                     line = raw.decode("utf8", "replace").strip()
+                     if not line:
+                         continue
+@@ -487,7 +483,6 @@
+                         continue
+                     turns.append({"role": role, "text": text, "t": e.get("t") or 0,
+                                   **({"messageId": e["messageId"]} if e.get("messageId") else {}),
+-                                  **({"usedTools": e["usedTools"]} if e.get("usedTools") else {}),
+                                   **({"deliveries": e["deliveries"]} if e.get("deliveries") else {}),
+                                   "reasoning": reasoning,
+                                   "reasoningStartedAt": e.get("reasoningStartedAt") or 0,
+@@ -612,10 +607,6 @@
+     except OSError:
+         return {"query": query, "count": 0, "truncated": False, "hits": []}
+     scored = []
+-    # Try the literal query first. For a multi-keyword query retain candidates
+-    # matching multiple terms, without another scan or a model round trip.
+-    terms = list(dict.fromkeys(t for t in q.split() if len(t) >= 2))[:8]
+-    relaxed = []
+     truncated = False
+     for line in raw.split("\n"):
+         if not line:
+@@ -631,27 +622,17 @@
+         if not isinstance(e, dict):
+             continue
+         tid = e.get("threadId")
+-        if thread_set and tid not in thread_set:
++        if thread_set and tid and tid not in thread_set:
+             continue
+         text = e.get("text") if isinstance(e.get("text"), str) else ""
+-        body = text.lower()
+-        occ = body.count(q)
+-        candidates = scored
+-        if not occ:
+-            if scored or len(terms) < 2:
+-                continue
+-            occ = sum(word in body for word in terms)
+-            if occ < 2:
+-                continue
+-            candidates = relaxed
+-        if len(candidates) >= 200:
++        occ = text.lower().count(q)
++        if occ <= 0:
++            continue
++        if len(scored) >= 200:
+             truncated = True
+             continue
+-        candidates.append({"score": occ, "hit": {"threadId": tid, "time": e.get("t") or 0,
++        scored.append({"score": occ, "hit": {"threadId": tid, "time": e.get("t") or 0,
+                                              "role": e.get("role"), "text": text}})
+-    partial = not scored and bool(relaxed)
+-    scored = scored or relaxed
+     scored.sort(key=lambda s: (-s["score"], -s["hit"]["time"]))
+     hits = [s["hit"] for s in scored[:limit]]
+-    return {"query": query, "count": len(hits), "truncated": truncated, "hits": hits,
+-            **({"matchMode": "keywords"} if partial else {})}
++    return {"query": query, "count": len(hits), "truncated": truncated, "hits": hits}

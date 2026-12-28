@@ -2,6 +2,7 @@
 
 import {FileText, Xmark} from "@gravity-ui/icons";
 import {Button} from "@heroui/react";
+import Image from "next/image";
 
 export type ChatAttachmentListItem = {
   id?: string;
@@ -40,8 +41,8 @@ export function ChatAttachmentList({
           key={attachment.id ?? `${attachment.name}-${index}`}
           className="border-border bg-default/60 text-foreground flex h-10 min-w-0 max-w-64 items-center gap-2 rounded-lg border px-1.5 pr-2"
         >
-          {isImageAttachment(attachment) ? (
-            <img alt="" className="size-7 shrink-0 rounded-md object-cover" src={attachment.src} />
+          {attachment.src && isImageAttachment(attachment) ? (
+            <Image unoptimized width={28} height={28} alt="" className="size-7 shrink-0 rounded-md object-cover" src={attachment.src} />
           ) : (
             <span className="bg-background text-muted flex size-7 shrink-0 items-center justify-center rounded-md">
               <FileText className="size-4" />

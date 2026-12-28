@@ -11,6 +11,7 @@ import {
   type SkillCategory,
 } from "../data/skills";
 import {skillsApi, type SkillInfo} from "../lib/api";
+import {normalizeSkillMd} from "../lib/skill-upload";
 
 // ── SKILL.md parsing (frontend mirror of backend/cortex/skills.py) ────────
 
@@ -65,44 +66,6 @@ function parseFrontmatter(text: string): Frontmatter {
     body: lines.slice(end + 1).join("\n").trim(),
     hasFrontmatter: true,
   };
-}
-
-/** Set (or insert) one frontmatter key, keeping the block closed by `end`. */
-function setMetaLine(lines: string[], end: number, key: string, value: string): void {
-  const re = new RegExp(`^${key}\\s*:`, "i");
-  for (let i = 1; i < end; i++) {
-    if (re.test(lines[i])) {
-      lines[i] = `${key}: ${value}`;
-      return;
-    }
-  }
-  lines.splice(1, 0, `${key}: ${value}`);
-}
-
-/**
- * Ensure the frontmatter carries the (possibly user-edited) name, description
- * and category so the uploaded skill matches what the user saw in the dialog.
- * Inserts a minimal frontmatter block when the file has none.
- */
-function normalizeSkillMd(text: string, name: string, description: string, category: string): string {
-  const t = (text || "").trim();
-  const lines = t.split("\n");
-  if (t.startsWith("---")) {
-    let end = -1;
-    for (let i = 1; i < lines.length; i++) {
-      if (lines[i].trim() === "---") {
-        end = i;
-        break;
-      }
-    }
-    if (end > 0) {
-      setMetaLine(lines, end, "name", name);
-      setMetaLine(lines, end, "description", description);
-      setMetaLine(lines, end, "category", category);
-      return lines.join("\n");
-    }
-  }
-  return `---\nname: ${name}\ndescription: ${description}\ncategory: ${category}\n---\n\n${t}`;
 }
 
 function slugify(s: string): string {
@@ -326,8 +289,8 @@ export function SkillUploadDialog({existing, onClosed, onUploaded}: SkillUploadD
       >
         <Modal.Container>
           <Modal.Dialog className="sm:max-w-[440px]">
-            <Modal.Header>
-              <span className="bg-foreground/10 text-foreground flex size-9 shrink-0 items-center justify-center rounded-full">
+            <Modal.Header className="mb-4 flex-row items-center">
+              <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-[var(--cortex-tint)] text-[var(--cortex-ink)]">
                 <ArrowUpFromLine className="size-4" />
               </span>
               <Modal.Heading>上传技能</Modal.Heading>
@@ -335,6 +298,7 @@ export function SkillUploadDialog({existing, onClosed, onUploaded}: SkillUploadD
               <Modal.CloseTrigger isDisabled={busy} />
             </Modal.Header>
             <form
+              className="flex min-h-0 flex-col"
               onSubmit={(e) => {
                 e.preventDefault();
                 void doUpload();
@@ -343,12 +307,12 @@ export function SkillUploadDialog({existing, onClosed, onUploaded}: SkillUploadD
               <Modal.Body>
                 {/* Step 1: pick the skill (folder or single SKILL.md) */}
                 {selection ? (
-                  <div className="border-border flex items-center gap-3 rounded-xl border px-4 py-3">
-                    <span className="bg-foreground/10 text-foreground flex size-9 shrink-0 items-center justify-center rounded-full">
+                  <div className="border-border flex items-center gap-2 rounded-xl border px-3 py-3 sm:gap-3 sm:px-4">
+                    <span className="hidden size-9 sm:flex shrink-0 items-center justify-center rounded-xl bg-[var(--cortex-tint)] text-[var(--cortex-ink)]">
                       <FileText className="size-4" />
                     </span>
                     <div className="min-w-0 flex-1">
-                      <p className="truncate text-sm font-medium">{selection.label}</p>
+                      <p className="truncate text-sm font-medium" title={selection.label}>{selection.label}</p>
                       <p className="text-muted line-clamp-2 text-xs">
                         {selection.entries.length > 1
                           ? `${selection.entries.length} 个文件（含 SKILL.md，结构保留）`
@@ -483,12 +447,11 @@ export function SkillUploadDialog({existing, onClosed, onUploaded}: SkillUploadD
                   </p>
                 ) : null}
               </Modal.Body>
-              <Modal.Footer>
+              <Modal.Footer className="shrink-0">
                 <Button isDisabled={busy} variant="tertiary" onPress={onClosed}>
                   取消
                 </Button>
-                {/* Monochrome (see globals.css) — the dialog avoids the accent blue. */}
-                <Button data-monochrome="true" isDisabled={!canUpload} isPending={busy} type="submit">
+                <Button isDisabled={!canUpload} isPending={busy} type="submit">
                   上传
                 </Button>
               </Modal.Footer>
