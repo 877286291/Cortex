@@ -14,20 +14,22 @@
   --text-sm: 15px;
   /* HeroUI sets color-scheme on the root. Leave its semantic status tokens
      intact so approvals, errors and running tasks remain distinguishable. */
-  --background: light-dark(#fff, #212121);
-  --foreground: light-dark(#171717, #f5f5f5);
-  --surface: light-dark(#fff, #2f2f2f);
-  --surface-secondary: light-dark(#f7f7f7, #343434);
-  --surface-tertiary: light-dark(#f1f1f1, #3c3c3c);
-  --overlay: light-dark(#fff, #303030);
-  --muted: light-dark(#686868, #b4b4b4);
-  --default: light-dark(#efefef, #3a3a3a);
-  --border: light-dark(#e4e4e4, #454545);
-  --separator: light-dark(#ededed, #393939);
+  --background: light-dark(#fff, #1d2025);
+  --foreground: light-dark(#1c2531, #f1f4f8);
+  --surface: light-dark(#fff, #292e35);
+  --surface-secondary: light-dark(#f6f8fb, #30353d);
+  --surface-tertiary: light-dark(#edf1f6, #363c46);
+  --overlay: light-dark(#fff, #292f37);
+  --muted: light-dark(#616c7a, #b6bfcb);
+  --default: light-dark(#edf1f6, #343b45);
+  --border: light-dark(#e1e6ed, #414954);
+  --separator: light-dark(#e9edf2, #343b44);
   --field-background: var(--surface);
   --field-foreground: var(--foreground);
-  --accent: var(--foreground);
-  --accent-foreground: var(--background);
+  --accent: light-dark(#155ed1, #8dbdff);
+  --accent-foreground: light-dark(#fff, #10263c);
+  --cortex-action-hover: light-dark(#114dac, #add5ff);
+  --cortex-success: light-dark(#14803e, #72d696);
   --cortex-ink: var(--accent);
   --cortex-tint: color-mix(in oklab, var(--surface), var(--accent) 6%);
   --accent-soft: var(--cortex-tint);
@@ -63,7 +65,7 @@ body {
 }
 
 .sidebar {
-  background: light-dark(#f9f9f9, #181818);
+  background: light-dark(#eff4fa, #171d26);
   border-inline-end: 1px solid var(--separator);
 }
 
@@ -74,25 +76,42 @@ body {
 }
 
 .cortex-row.cortex-current .sidebar__menu-item-content {
-  color: var(--foreground);
-  background: light-dark(#eaeaea, #303030);
+  color: var(--accent);
+  background: light-dark(#d6e7ff, #253d5d);
+}
+
+.cortex-create {
+  margin-bottom: 12px;
+}
+
+.cortex-create .sidebar__menu-item-content {
+  background: var(--surface);
+  border: 1px solid light-dark(#c6d1df, #475362);
+  justify-content: center;
+  min-height: 42px;
+  box-shadow: 0 1px 2px #15304c08;
+  font-weight: 500;
+}
+
+.cortex-create .sidebar__menu-label {
+  flex: none;
 }
 
 .cortex-row .sidebar__menu-icon {
-  color: var(--foreground);
+  color: inherit;
 }
 
 .cortex-composer {
-  border-radius: 26px;
-  border: 1px solid light-dark(#dedede, #404040);
+  border-radius: 19px;
+  border: 1px solid light-dark(#dce2ea, #414954);
   background: var(--surface);
-  box-shadow: 0 1px 3px #00000008, 0 4px 16px #0000000a;
+  box-shadow: 0 1px 3px #15304c08, 0 5px 20px #15304c0d;
   transition: border-color 180ms, box-shadow 180ms;
 }
 
 .cortex-composer:focus-within {
-  border-color: light-dark(#bdbdbd, #646464);
-  box-shadow: 0 2px 6px #00000008, 0 5px 20px #0000000d;
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  box-shadow: 0 0 0 3px var(--cortex-tint), 0 5px 20px #15304c0d;
 }
 
 .cortex-composer [contenteditable] {
@@ -113,18 +132,18 @@ body {
 }
 
 .cortex-composer .cortex-send {
-  background: var(--foreground);
-  color: var(--background);
+  background: var(--accent);
+  color: var(--accent-foreground);
 }
 
 .cortex-composer .cortex-send[data-disabled] {
   opacity: 1;
-  background: light-dark(#c6c6c6, #5c5c5c);
+  background: light-dark(#bacada, #506075);
   color: white;
 }
 
 .cortex-composer .cortex-send:enabled:hover {
-  background: color-mix(in oklab, var(--foreground) 85%, var(--background));
+  background: var(--cortex-action-hover);
 }
 
 .cortex-shortcut {
@@ -301,8 +320,8 @@ button[data-slot="chat-tool-reject"] {
   }
 
   .cortex-primary {
-    background: var(--foreground);
-    color: var(--background);
+    background: var(--accent);
+    color: var(--accent-foreground);
   }
 
   .cortex-secondary {
@@ -334,7 +353,7 @@ button[data-slot="chat-tool-reject"] {
 
   @media (hover: hover) {
     .cortex-primary:hover:not(:disabled) {
-      background: color-mix(in oklab, var(--foreground) 83%, var(--background));
+      background: var(--cortex-action-hover);
     }
 
     :is(.cortex-secondary, .cortex-filter[aria-pressed="false"]):hover:not(:disabled) {
@@ -356,9 +375,9 @@ button[data-slot="chat-tool-reject"] {
 
 /* Conversation surfaces share the navigation accent in both themes. */
 .cortex-question {
-  background: light-dark(#f3f3f3, #303030);
+  background: light-dark(#dfecff, #273d59);
   color: var(--foreground);
-  border-radius: 22px;
+  border-radius: 14px 14px 4px 14px;
   padding: 12px 18px;
   overflow-wrap: anywhere;
 }
@@ -450,9 +469,73 @@ button[data-slot="chat-tool-reject"] {
   background: var(--surface);
 }
 
+.cortex-workspace [role="tablist"] {
+  padding: 0 6px;
+  background: transparent;
+  border-radius: 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.cortex-workspace [role="tab"] {
+  min-height: 42px;
+  border-radius: 0;
+  background: transparent;
+}
+
 .cortex-workspace [role="tab"][aria-selected="true"] {
-  color: var(--cortex-ink);
-  background: color-mix(in oklab, var(--cortex-ink) 9%, transparent);
-  border-radius: 8px;
+  color: var(--accent);
+  box-shadow: inset 0 -2px var(--accent);
   font-weight: 600;
+}
+
+.cortex-deliveries {
+  background: light-dark(#eef8f1, #1c332b);
+}
+
+.cortex-preview-canvas {
+  background: light-dark(#e8eef5, #14191f);
+}
+
+.cortex-paper {
+  margin-inline: auto;
+  max-width: 56rem;
+  overflow-x: auto;
+  min-height: 100%;
+  padding: clamp(12px, 6cqw, 48px);
+  background: var(--surface);
+  box-shadow: 0 2px 12px #12294a1a;
+  overflow-wrap: anywhere;
+}
+
+.cortex-paper .markdown {
+  line-height: 1.8;
+}
+
+.cortex-paper .markdown h1 {
+  margin-block: 0 1em;
+  font-size: clamp(20px, 5cqw, 32px);
+  line-height: 1.35;
+}
+
+.cortex-paper .markdown th {
+  background: var(--surface-secondary);
+}
+
+/* Keep figures and short labels together, even in the mobile sheet. */
+.cortex-paper .markdown table {
+  font-size: 14px;
+  overflow-wrap: normal;
+  font-variant-numeric: tabular-nums;
+}
+
+.cortex-paper .markdown :is(td, th) {
+  padding: 8px 9px;
+  word-break: keep-all;
+}
+
+@container workspace (width < 26rem) {
+  .cortex-paper .markdown :is(td, th) {
+    padding: 6px 3px;
+    font-size: 12px;
+  }
 }

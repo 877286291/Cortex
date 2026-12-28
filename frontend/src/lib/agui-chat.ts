@@ -12,6 +12,7 @@ import type {
   ChatMessageSourceGroup,
   ToolUiState,
 } from "../data/chat";
+import {executionSteps} from "./execution-steps";
 import {DEFAULT_AVATAR} from "../data/chat";
 import {chatStrings} from "../i18n/strings";
 
@@ -128,6 +129,7 @@ function hasThinking(m: LiveMessage): boolean {
  * that is actually visible instead of on one that renders nothing.
  */
 function paintsRow(m: LiveMessage, isTail: boolean): boolean {
+  if (m.tools.length) return true;
   if (m.role !== "assistant") return false;
   if (m.status === "streaming") {
     return isTail || Boolean(m.text?.trim()) || hasThinking(m);
@@ -1033,7 +1035,7 @@ function avatarMessageIds(msgs: readonly LiveMessage[]): Set<string> {
       pending = true;
       continue;
     }
-    if (pending && (m.text.trim() || hasThinking(m))) {
+    if (pending && (m.tools.length || m.text.trim() || hasThinking(m))) {
       ids.add(m.id);
       pending = false;
     }
@@ -1099,13 +1101,11 @@ export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
   // card keeps one more step landing per ReAct turn while its segment
   // streams, so its content box can follow the tail.
   const segStreaming = new Map<number, boolean>();
-  // The run timer (RUN_STARTED → RUN_FINISHED wall clock) lives on the ACTIVITY
-  // block — the reply's FIRST assistant row — but reads best at the END of the
-  // reply, under the answer next to 复制/重新生成. Resolve "the last assistant
-  // row of this segment that actually paints something" once per call.
+  // Show the run clock exactly once. Prefer the execution timeline for
+  // tool runs, otherwise attach it to the last visible reply row.
   const segRunStart = new Map<number, number>();
   const segRunEnd = new Map<number, number>();
-  const segTailId = new Map<number, string>();
+  const segTimingRow = new Map<number, LiveMessage>();
   for (let i = 0; i < msgs.length; i++) {
     const m = msgs[i];
     if (m.role === "user") { seg += 1; continue; }
@@ -1118,11 +1118,13 @@ export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
     }
     if (m.runStartedAt != null && !segRunStart.has(seg)) segRunStart.set(seg, m.runStartedAt);
     if (m.runEndedAt != null && !segRunEnd.has(seg)) segRunEnd.set(seg, m.runEndedAt);
-    if (paintsRow(m, i === msgs.length - 1)) segTailId.set(seg, m.id);
+    if (!segTimingRow.get(seg)?.tools.length && paintsRow(m, i === msgs.length - 1)) {
+      segTimingRow.set(seg, m);
+    }
   }
-  // messageId -> the segment's run bounds (only set on the tail row).
+  // messageId -> the segment's run bounds.
   const segRunTiming = new Map<string, {startedAt: number; endedAt?: number}>();
-  for (const [s, id] of segTailId) {
+  for (const [s, {id}] of segTimingRow) {
     const startedAt = segRunStart.get(s);
     if (startedAt != null) segRunTiming.set(id, {startedAt, endedAt: segRunEnd.get(s)});
   }
@@ -1168,8 +1170,8 @@ export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
     // nothing. Its text is complete by the time it is marked (the backend
     // closes the message before the turn's first TOOL_CALL_START), so the
     // card renders complete — no shimmer/spinner.
-    // The segment's run timer, parked on this row when it is the reply's tail.
     const timing = segRunTiming.get(m.id);
+    const execution = executionSteps(m.tools, m.status === "streaming");
     if (m.preamble && m.text.trim()) {
       if (!preambleFirst.has(m.id)) continue;
       const pseg = preambleSeg.get(m.id)!;
@@ -1178,6 +1180,7 @@ export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
         id: m.id,
         role: "assistant",
         sourceGroup: sourceGroups.get(m.id),
+        execution,
         fileGroup: fileGroups.get(m.id),
         reasoning: toMergedPreambleReasoningCached(
           segPreambles.get(pseg) ?? [],
@@ -1199,8 +1202,10 @@ export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
         // Before the first token: the "思考中..." shimmer + dots, like the
         // template demo. While the thinking card is shown, skip the shimmer
         // so it doesn't duplicate content.
-        text: m.text || (hasThinking(m) ? undefined : chatStrings.loading.thinking),
+        showAvatar: avatarIds.has(m.id),
+        text: m.text || (hasThinking(m) || execution ? undefined : chatStrings.loading.thinking),
         sourceGroup: sourceGroups.get(m.id),
+        execution,
         fileGroup: fileGroups.get(m.id),
         reasoning: toUiReasoning(m),
         runStartedAt: timing?.startedAt,
@@ -1220,6 +1225,7 @@ export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
       role: "assistant",
       markdown: m.text || undefined,
       sourceGroup: sourceGroups.get(m.id),
+      execution,
       fileGroup: fileGroups.get(m.id),
       reasoning: toUiReasoning(m),
       showAvatar: avatarIds.has(m.id),

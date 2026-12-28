@@ -109,7 +109,7 @@ export function LoginPage() {
     <main className="bg-background flex min-h-svh flex-col px-5 sm:px-8">
       <header className="flex items-center gap-3 py-4 sm:py-6">
         <div className="flex items-center gap-2 text-xl font-semibold tracking-tight">
-          <CortexMark className="size-7 sm:size-8" />
+          <CortexMark className="text-accent size-7 sm:size-8" />
           Cortex
         </div>
         <Link
@@ -186,7 +186,7 @@ export function LoginPage() {
           )}
 
           <Button
-            className="mt-2 h-13 w-full rounded-full bg-foreground text-base font-semibold text-background hover:bg-foreground/90"
+            className="mt-2 h-13 w-full rounded-full bg-accent text-base font-semibold text-accent-foreground hover:bg-[var(--cortex-action-hover)]"
             isPending={busy}
             type="submit"
           >

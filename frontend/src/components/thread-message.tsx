@@ -1,6 +1,6 @@
 "use client";
 
-import {Clock, File as FileIcon, Folder as FolderIcon, MagicWand} from "@gravity-ui/icons";
+import {ChevronRight, Clock, File as FileIcon, Folder as FolderIcon, MagicWand} from "@gravity-ui/icons";
 
 import {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from "react";
 
@@ -16,6 +16,8 @@ import {
   TextShimmer,
   useAppLayout,
 } from "@heroui-pro/react";
+import {ExecutionTimeline} from "./execution-timeline";
+import {FileIcon as WorkspaceFileIcon} from "./workspace-tree/file-icon";
 import {Markdown} from "./chat-markdown";
 
 import {chatStrings, formatDuration} from "../i18n/strings";
@@ -236,7 +238,7 @@ function ReasoningContent({
  * last tool result (backend wall clock, so it is right on replay too).
  *
  * Ticks once a second while `endedAt` is unset (the run is still going) and
- * freezes on the backend's end stamp afterwards. Only the reply's tail row
+ * freezes on the backend's end stamp afterwards. Only one row per reply
  * carries it, so at most one interval runs per conversation.
  */
 function RunTiming({startedAt, endedAt}: {startedAt: number; endedAt?: number}) {
@@ -259,10 +261,10 @@ function RunTiming({startedAt, endedAt}: {startedAt: number; endedAt?: number}) 
 
   const label = formatDuration(Math.max(0, (endedAt ?? now) - startedAt));
   return (
-    <div className="text-muted mt-2 flex items-center gap-1.5 text-xs tabular-nums">
+    <span className="text-muted inline-flex items-center gap-1.5 text-xs tabular-nums">
       <Clock className="size-3.5 shrink-0" />
-      <span>{endedAt == null ? chatStrings.run.running(label) : chatStrings.run.elapsed(label)}</span>
-    </div>
+      {endedAt == null ? chatStrings.run.running(label) : chatStrings.run.elapsed(label)}
+    </span>
   );
 }
 
@@ -316,11 +318,13 @@ function DeliveryCard({file}: {file: ChatMessageFile}) {
         openPreview?.(file.path, version ? {version, artifactId} : undefined);
         layout?.setAsideOpen(true);
       }}
-      className="border-border bg-surface hover:border-[var(--cortex-ink)] inline-flex max-w-full cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 text-left transition-colors"
+      className="border-border bg-surface hover:border-accent flex w-full min-w-0 cursor-pointer items-center gap-3 rounded-xl border p-3 text-left transition-colors"
     >
-      <FileIcon className="size-4 shrink-0 text-[var(--cortex-ink)]" />
-      <span className="min-w-0">
-        <span className="block truncate font-mono text-sm">{file.name}</span>
+      <span className="bg-surface-secondary grid size-9 shrink-0 place-items-center rounded-lg [&_svg]:size-5">
+        <WorkspaceFileIcon name={file.path} />
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-sm font-medium">{file.name}</span>
         <span className="text-muted block text-xs">
           {version ? `归档版本 v${version}` : temporaryDays
             ? `临时文件 · 修改满 ${temporaryDays} 天后可能清理`
@@ -330,6 +334,7 @@ function DeliveryCard({file}: {file: ChatMessageFile}) {
           <span className="text-warning block text-xs">未归档 · {file.archiveError}</span>
         )}
       </span>
+      <ChevronRight className="text-muted size-4 shrink-0" aria-hidden />
     </button>
   );
 }
@@ -388,18 +393,15 @@ function ThreadMessageInner({message, onRegenerate, onEdit, tight}: ThreadMessag
   // it can't stack a duplicate dots row or an extra gap between real blocks.
   if (
     message.status === "streaming" && !message.live &&
-    !message.text?.trim() && !message.reasoning && !message.fileGroup && !message.sourceGroup
+    !message.text?.trim() && !message.execution && !message.reasoning && !message.fileGroup && !message.sourceGroup
   ) {
     return null;
   }
-  // A finalized assistant block whose only content was tool calls (hidden from
-  // the UI) would otherwise paint an empty avatar row — drop it. A row that
-  // still carries the run's 耗时 is the exception: that number is the only
-  // thing it has to show.
+  // Skip empty assistant rows, but keep standalone execution and timing rows.
   if (
     message.role === "assistant" && message.status === "complete" && message.runStartedAt == null &&
     !message.text?.trim() && !message.markdown?.trim() &&
-    !message.reasoning && !message.sourceGroup && !message.fileGroup
+    !message.execution && !message.reasoning && !message.sourceGroup && !message.fileGroup
   ) {
     return null;
   }
@@ -502,6 +504,8 @@ function ThreadMessageInner({message, onRegenerate, onEdit, tight}: ThreadMessag
           </Reasoning>
         ) : null}
 
+        {message.execution && <ExecutionTimeline steps={message.execution} timing={runTiming} />}
+
         {message.status === "streaming" ? (
           <>
             {/* Whitespace-only turns (model preambles before tool calls)
@@ -520,7 +524,7 @@ function ThreadMessageInner({message, onRegenerate, onEdit, tight}: ThreadMessag
             {/* One "working" indicator per reply: only the tail streaming
                 message shows the dots (see toUiMessages `live`). */}
             {message.live ? <ChatLoader.Dots /> : null}
-            {runTiming}
+            {!message.execution && runTiming}
           </>
         ) : null}
 
@@ -544,9 +548,12 @@ function ThreadMessageInner({message, onRegenerate, onEdit, tight}: ThreadMessag
           </ChatSources>
         ) : null}
         {message.fileGroup && message.fileGroup.files.length > 0 ? (
-          <div className="mt-3">
-            <div className="text-muted mb-1.5 text-xs">{message.fileGroup.label}</div>
-            <div className="flex flex-wrap gap-1.5">
+          <div className="cortex-deliveries mt-2 min-w-0 rounded-2xl p-3">
+            <div className="mb-2 flex items-center gap-2 text-sm font-medium">
+              <span className="bg-[var(--cortex-success)] size-2 rounded-full" />
+              {message.fileGroup.label}
+            </div>
+            <div className="grid min-w-0 grid-cols-1 gap-2">
               {message.fileGroup.files.map((file) => (
                 <DeliveryCard key={file.path} file={file} />
               ))}
@@ -555,7 +562,7 @@ function ThreadMessageInner({message, onRegenerate, onEdit, tight}: ThreadMessag
         ) : null}
         {message.status !== "streaming" ? (
           <>
-            {runTiming}
+            {!message.execution && runTiming}
 
             {message.actions ? (
               <MessageActions

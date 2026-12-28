@@ -1,7 +1,8 @@
+import type {ExecutionStep} from "../lib/execution-steps";
 import type {ToolPartState} from "@heroui-pro/react/chat-tool";
 import type {ComponentType} from "react";
 
-import {Archive, Compass, CopyPicture, Folders, ListCheck, PencilToSquare} from "@gravity-ui/icons";
+import {Archive, Compass, CopyPicture, Folders, ListCheck, Plus} from "@gravity-ui/icons";
 
 /** Local assistant mark, also used when a thread has no photo. */
 export const DEFAULT_AVATAR = "/icon.svg";
@@ -127,6 +128,7 @@ export type ChatMessage = {
    */
   live?: boolean;
   reasoning?: ChatMessageReasoning;
+  execution?: readonly ExecutionStep[];
   showAvatar?: boolean;
   sourceGroup?: ChatMessageSourceGroup;
   fileGroup?: ChatMessageFileGroup;
@@ -171,7 +173,7 @@ export type LibraryItem = {
 };
 
 export const CHAT_NAV_ITEMS: readonly ChatNavItem[] = [
-  {href: "/new", icon: PencilToSquare, id: "new", label: "新建对话"},
+  {href: "/new", icon: Plus, id: "new", label: "新建对话"},
   {href: "/projects", icon: Folders, id: "projects", label: "项目空间"},
   {href: "/tasks", icon: ListCheck, id: "tasks", label: "任务中心"},
   {href: "/artifacts", icon: Archive, id: "artifacts", label: "成果库"},

@@ -5,6 +5,7 @@ import type {ChatNavItem, ChatNavItemId, ChatThread} from "../data/chat";
 import {
   ChevronUp,
   EllipsisVertical,
+  Comment,
   Pencil,
   Person,
   Pin,
@@ -209,9 +210,9 @@ function SidebarContents({
 
   return (
     <>
-      <Sidebar.Header className="px-4 py-3">
-        <div className="flex min-h-10 items-center gap-2 text-lg font-semibold tracking-tight">
-          <CortexMark className="size-6" />
+      <Sidebar.Header className="px-4 py-4">
+        <div className="flex min-h-10 items-center gap-2.5 text-xl font-semibold tracking-tight">
+          <CortexMark className="text-accent size-7" />
           Cortex
           {!idPrefix && <Sidebar.Trigger className="ml-auto" aria-label="收起侧边栏" />}
         </div>
@@ -415,7 +416,7 @@ function ChatSidebarActionItem({
 
   return (
     <Sidebar.MenuItem
-      className={isCurrent ? "cortex-row cortex-current" : "cortex-row"}
+      className={item.id === "new" ? "cortex-row cortex-create" : isCurrent ? "cortex-row cortex-current" : "cortex-row"}
       href={item.href && !disableNavigation ? fullHref : undefined}
       id={`${idPrefix}${item.id}`}
       isCurrent={Boolean(isCurrent)}
@@ -468,6 +469,7 @@ function ChatSidebarThreadItem({
       isCurrent={isCurrent}
       textValue={thread.title}
     >
+      {!thread.pinned && <Sidebar.MenuIcon><Comment className="size-4" /></Sidebar.MenuIcon>}
       <Sidebar.MenuLabel>
         {thread.pinned ? (
           <span className="flex min-w-0 items-center gap-1">

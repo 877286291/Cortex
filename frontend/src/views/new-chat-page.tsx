@@ -75,7 +75,7 @@ function NewChatInner() {
   const starters = (
     <Popover isOpen={isOpen} onOpenChange={setIsOpen}>
       <Button variant="ghost" className="cortex-shortcut">
-        <Bulb aria-hidden className="size-4" />推荐任务
+        <Bulb aria-hidden className="size-4 text-amber-600 dark:text-amber-400" />推荐任务
       </Button>
       <Popover.Content placement="bottom" offset={8}>
         <Popover.Dialog aria-label="推荐任务" className="max-h-[min(42svh,360px)] w-96 max-w-[90vw] overflow-y-auto p-2">

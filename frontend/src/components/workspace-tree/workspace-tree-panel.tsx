@@ -638,11 +638,11 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
         onSelectionChange={(key) => ws.setTab(String(key))}
         selectedKey={ws.tab}
       >
-        <Tabs.List className="mx-2 mt-2 w-auto min-w-0 shrink-0 self-stretch">
-          <Tabs.Tab id="dirs" className="gap-1.5 px-2"><Folder aria-hidden className="hidden size-3.5 @[18rem]/workspace:block" />目录</Tabs.Tab>
-          <Tabs.Tab id="term" className="gap-1.5 px-2"><Terminal aria-hidden className="hidden size-3.5 @[18rem]/workspace:block" />终端</Tabs.Tab>
+        <Tabs.List className="w-auto min-w-0 shrink-0 self-stretch">
           {/* The preview tab only exists while a file is open. */}
           {ws.previewPath != null && <Tabs.Tab id="preview" className="gap-1.5 px-2"><FileText aria-hidden className="hidden size-3.5 @[18rem]/workspace:block" />预览</Tabs.Tab>}
+          <Tabs.Tab id="dirs" className="gap-1.5 px-2"><Folder aria-hidden className="hidden size-3.5 @[18rem]/workspace:block" />目录</Tabs.Tab>
+          <Tabs.Tab id="term" className="gap-1.5 px-2"><Terminal aria-hidden className="hidden size-3.5 @[18rem]/workspace:block" />终端</Tabs.Tab>
         </Tabs.List>
 
         {/* Flex column so the inner wrapper can GROW with a long tree:

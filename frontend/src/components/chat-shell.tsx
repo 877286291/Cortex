@@ -27,7 +27,7 @@ import {useWorkspace, WorkspaceTreePanel} from "./workspace-tree";
 
 /** localStorage key for the user-adjusted workspace panel width. */
 const ASIDE_WIDTH_KEY = "cortex:aside-width";
-const ASIDE_WIDTH_DEFAULT = "440px";
+const ASIDE_WIDTH_DEFAULT = "44%";
 const ASIDE_WIDTH_MIN = 220;
 /**
  * The width observer auto-saves the panel width on every load, so sessions
@@ -160,6 +160,9 @@ function ChatShellInner({
     () => initialAsideWidth,
     () => ASIDE_WIDTH_DEFAULT,
   );
+  // A panel first mounted collapsed expands to its minimum. Seed that
+  // first expansion with the preferred size, then allow normal dragging.
+  const [hasExpanded, setHasExpanded] = useState(defaultAsideOpen);
   const handleSearch = useCallback(() => setIsSearchOpen(true), []);
   const onSearch = disableNavigation ? undefined : handleSearch;
 
@@ -172,6 +175,7 @@ function ChatShellInner({
     const observer = new ResizeObserver((entries) => {
       const width = Math.round(entries[0]?.contentRect.width ?? 0);
       if (width < ASIDE_WIDTH_MIN) return; // collapsed or mid-transition
+      setHasExpanded(true);
       window.clearTimeout(timer);
       timer = window.setTimeout(() => {
         try {
@@ -259,7 +263,7 @@ function ChatShellInner({
       asideMobile="sheet"
       asideResizable
       asideDefaultSize={asideDefaultSize}
-      asideMinSize={`${ASIDE_WIDTH_MIN}px`}
+      asideMinSize={hasExpanded ? `${ASIDE_WIDTH_MIN}px` : asideDefaultSize}
       asideMaxSize={ASIDE_MAX_PCT}
       asideToggleShortcut="mod+shift+b"
       defaultAsideOpen={defaultAsideOpen}

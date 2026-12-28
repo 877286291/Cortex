@@ -611,7 +611,7 @@ export function PreviewPanel({nonce, path, result}: PreviewPanelProps) {
           </div>
           {/* A restore can change the bytes without changing the path. Reset all
               preview state, including pending renders, for each file generation. */}
-          <div key={path + ":" + nonce} className="min-h-0 flex-1 overflow-y-auto p-3">
+          <div key={path + ":" + nonce} className="cortex-preview-canvas min-h-0 flex-1 overflow-y-auto p-2 @[22rem]/workspace:p-5">
             {loading ? (
               <div className="text-muted flex h-32 items-center justify-center text-sm">加载中…</div>
             ) : error ? (
@@ -643,7 +643,7 @@ export function PreviewPanel({nonce, path, result}: PreviewPanelProps) {
                 {current.notice}
               </div>
             ) : current?.content != null && isMarkdown(fileName) ? (
-              <div className="prose-sm">
+              <div className="cortex-paper prose-sm">
                 <Markdown>{current.content}</Markdown>
               </div>
             ) : current?.content != null ? (

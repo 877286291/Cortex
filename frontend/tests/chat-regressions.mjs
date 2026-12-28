@@ -8,7 +8,7 @@ registerHooks({
   resolve(specifier, context, next) {
     // Navigation icons are unrelated to message conversion.
     if (specifier === "@gravity-ui/icons") {
-      return next("data:text/javascript,export const Archive=null, Folders=null, Compass=null, ListCheck=null, CopyPicture=null, PencilToSquare=null", context);
+      return next("data:text/javascript,export const Archive=null, Folders=null, Compass=null, ListCheck=null, CopyPicture=null, Plus=null", context);
     }
     if (context.parentURL?.endsWith(".ts") && /^\.\.?\//.test(specifier)) {
       return next(specifier + ".ts", context);
@@ -188,4 +188,50 @@ test("session probe distinguishes an expired session from an unavailable backend
   const user = {id: "test", name: "Test", createdAt: "2026-01-01"};
   probe.mock.mockImplementation(async () => Response.json({user}));
   assert.deepEqual(await authApi.me(), {user});
+});
+
+test("tool-only activity survives replay without exposing tool payloads or duplicating the avatar", () => {
+  resetRunState();
+  const activity = reply("act", null);
+  activity.tools = [
+    {id: "a", name: "read", input: {path: "uploads/sales.csv"}, state: "output-available", output: "private contents"},
+    {id: "b", name: "exec", argsText: "private command", state: "output-available", output: '{"exitCode":1}'},
+    {id: "c", name: "write", state: "input-available"},
+  ];
+  const answer = reply("answer", null, "Done");
+  const [row, final] = toUiMessages([activity, answer]);
+  assert.equal(row.showAvatar, true);
+  assert.equal(final.showAvatar, false);
+  assert.deepEqual(row.execution.map(step => step.state), ["returned", "failed", "incomplete"]);
+  assert.equal(row.execution[0].detail, "sales.csv");
+  assert.doesNotMatch(JSON.stringify(row.execution), /private|uploads/);
+  assert.equal(toUiMessages([activity, {...answer, text: "Edited"}])[0], row);
+});
+
+test("timeline follows approvals and does not leave a live spinner after stop", () => {
+  resetRunState();
+  const activity = reply("act", null);
+  activity.tools = [
+    {id: "a", name: "exec", state: "requires-action"},
+    {id: "b", name: "read", state: "input-available"},
+  ];
+  const [live] = toUiMessages([{...activity, status: "streaming"}]);
+  assert.deepEqual(live.execution.map(step => step.state), ["waiting", "running"]);
+  const [stopped] = toUiMessages([activity]);
+  assert.deepEqual(stopped.execution.map(step => step.state), ["incomplete", "incomplete"]);
+});
+
+test("rejected and timed-out commands are not successful steps", () => {
+  resetRunState();
+  const activity = reply("act", null);
+  activity.tools = [{rejected: true, exitCode: null}, {timedOut: true}, {exitCode: 0}]
+    .map((result, i) => ({id: String(i), name: "exec", state: "output-available", output: JSON.stringify(result)}));
+  const [row, answer] = toUiMessages([
+    {...activity, runStartedAt: 50, runEndedAt: 450},
+    reply("answer", null, "Done"),
+  ]);
+  assert.deepEqual(row.execution.map(step => step.state), ["rejected", "timeout", "returned"]);
+  assert.equal(row.runStartedAt, 50);
+  assert.equal(row.runEndedAt, 450);
+  assert.equal(answer.runStartedAt, undefined);
 });

@@ -809,10 +809,10 @@ export function ChatComposer({
         <div className="mt-5 flex flex-wrap justify-center gap-2 @lg:gap-3">
           {starters}
           <button type="button" className="cortex-shortcut" onClick={() => openPicker("/")}>
-            <MagicWand className="size-4" aria-hidden />调用技能
+            <MagicWand className="text-accent size-4" aria-hidden />调用技能
           </button>
           <button type="button" className="cortex-shortcut" onClick={() => openPicker("@")}>
-            <FolderIcon className="size-4" aria-hidden />引用文件
+            <FolderIcon className="size-4 text-emerald-700 dark:text-emerald-400" aria-hidden />引用文件
           </button>
         </div>
       )}

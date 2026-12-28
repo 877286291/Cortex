@@ -2,7 +2,7 @@
 
 import type {ChatActivePage} from "../data/chat";
 
-import {Magnifier} from "@gravity-ui/icons";
+import {Comment, Magnifier} from "@gravity-ui/icons";
 import {Button, Kbd, Tooltip} from "@heroui/react";
 import {AppLayout, AppLayoutAsideTrigger, Navbar, Sidebar, useSidebar} from "@heroui-pro/react";
 import Link from "next/link";
@@ -48,14 +48,15 @@ export function ChatNavbar({activePage, onSearch}: ChatNavbarProps) {
 
   return (
     <Navbar maxWidth="full">
-      <Navbar.Header>
+      <Navbar.Header className="border-border border-b">
         <AppLayout.MenuToggle aria-label="打开导航" />
         {!isOpen && <Sidebar.Trigger aria-label="展开侧边栏" />}
         {project && <ProjectLink key={project} id={project} />}
         {isThread ? (
-          <div className="flex min-w-0 flex-col">
+          <div className="flex min-w-0 items-center gap-2.5" title={threadSubtitle}>
+            <Comment className="hidden size-5 shrink-0 md:block" />
             <h1 className="text-foreground truncate text-sm font-semibold sm:text-base">{thread?.title ?? "对话"}</h1>
-            <span className="text-muted truncate text-xs">{threadSubtitle}</span>
+            <span className="sr-only">{threadSubtitle}</span>
           </div>
         ) : (!isOpen || isMobile) && (
           <div className="flex min-w-0 items-center gap-2">

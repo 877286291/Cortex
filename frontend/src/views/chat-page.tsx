@@ -21,13 +21,13 @@ export interface ChatPageProps {
 // (Kept in sync with thread-message.tsx — a "hidden" row must not count as the
 // previous visible sibling, or a tight row would be pulled up across a hole.)
 function rendersVisible(message: ChatMessage): boolean {
-  if (message.status === "streaming" && !message.live && !message.text?.trim() && !message.reasoning && !message.fileGroup && !message.sourceGroup) {
+  if (message.status === "streaming" && !message.live && !message.text?.trim() && !message.execution && !message.reasoning && !message.fileGroup && !message.sourceGroup) {
     return false;
   }
   if (
     message.role === "assistant" && message.status === "complete" && message.runStartedAt == null &&
     !message.text?.trim() && !message.markdown?.trim() &&
-    !message.reasoning && !message.sourceGroup && !message.fileGroup
+    !message.execution && !message.reasoning && !message.sourceGroup && !message.fileGroup
   ) {
     return false;
   }
