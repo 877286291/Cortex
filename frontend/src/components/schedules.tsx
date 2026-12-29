@@ -5,6 +5,7 @@ import {LIBRARY_ITEMS} from "../data/chat";
 import {connectorsApi, type Connector} from "../lib/connectors";
 import {projectsApi, type Project} from "../lib/projects";
 import {taskLabels, type Task} from "../lib/tasks";
+import {ScheduleRuns} from "./schedule-runs";
 
 const frequencies = {daily: "每天", weekdays: "周一至周五", weekly: "每周", once: "仅一次"};
 const days = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
@@ -118,7 +119,7 @@ function Editor({plan, projects, connections, weekly, close}: {
     <label>时区<input required list="schedule-zones" className={field} value={spec.timezone}
       onChange={e => set({...spec, timezone: e.target.value})} /></label>
     <datalist id="schedule-zones">{zones.map(zone => <option key={zone} value={zone} />)}</datalist>
-    <p className="text-muted col-span-full">每次执行会新建对话。请为成果指定新文件名，避免覆盖。需要授权时，请在执行记录中确认。{plan && !plan.enabled && "保存后仍保持暂停。"}</p>
+    <p className="text-muted col-span-full">每次执行会新建对话。请为成果指定新文件名，避免覆盖。需要授权时，点击「查看记录」后选择「去确认」。{plan && !plan.enabled && "保存后仍保持暂停。"}</p>
     {error && <p role="alert" className="text-danger col-span-full">{error}</p>}
     <div className="col-span-full flex justify-end gap-2">
       <button type="button" className="cortex-secondary" disabled={saving} onClick={() => close(false)}>取消</button>
@@ -135,7 +136,8 @@ function format(at: number, timeZone: string) {
   }
 }
 
-export function Schedules({history, weekly}: {weekly?: Connector; history: (id: string, name: string) => void}) {
+export function Schedules({weekly, openSources}: {weekly?: Connector; openSources: () => void}) {
+  const [expandedId, setExpandedId] = useState<string>();
   const [plans, setPlans] = useState<Plan[] | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
   const [preset, setPreset] = useState(weekly);
@@ -189,8 +191,11 @@ export function Schedules({history, weekly}: {weekly?: Connector; history: (id: 
       if (saved) refresh(n => n + 1);
     }} /> : <>
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <p className="text-muted text-sm">暂停只影响后续定时触发。立即运行会额外执行一次。</p>
-        <button className="cortex-primary" onClick={() => edit(null)}><Plus />新建定时任务</button>
+        <p className="text-muted text-sm">暂停计划不影响当前任务，也可以手动运行。</p>
+        <div className="flex flex-wrap gap-2">
+          <button className="cortex-secondary" onClick={openSources}>数据源</button>
+          <button className="cortex-primary" onClick={() => edit(null)}><Plus />新建定时任务</button>
+        </div>
       </div>
       {!plans && !loadError && <p className="text-muted">正在加载…</p>}
       {plans?.length === 0 && <div className="cortex-panel flex flex-col items-center gap-3 px-4 py-16 text-center">
@@ -207,6 +212,8 @@ export function Schedules({history, weekly}: {weekly?: Connector; history: (id: 
               <h2 className="text-base font-medium wrap-anywhere">{s.name}</h2>
               <span className="bg-default rounded-full px-2 py-1 text-xs">{plan.pending ? "提交中" : !plan.enabled ? "已暂停" : plan.nextAt ? "已启用" : "已触发"}</span>
               <span className="text-muted">{s.projectId ? project?.name ?? "项目空间" : "个人工作区"}</span>
+              <button className="text-muted hover:text-danger ml-auto px-2 py-1.5" disabled={busy}
+                onClick={() => act(plan, "delete")}>删除</button>
             </div>
             {plan.repository && <p className="text-muted wrap-anywhere">GitHub · {plan.repository}</p>}
             {revoked && <p className="text-danger">数据源已撤销，请编辑计划重新绑定。</p>}
@@ -216,16 +223,19 @@ export function Schedules({history, weekly}: {weekly?: Connector; history: (id: 
               {plan.nextAt && <span>下次执行 {format(plan.nextAt, s.timezone)}</span>}
               {plan.lastAt && plan.lastStatus && <span>最近执行 {format(plan.lastAt, s.timezone)} · {taskLabels[plan.lastStatus]}</span>}
             </div>
-            <div className="flex flex-wrap items-center gap-2 pt-2">
+            <div className="flex flex-wrap items-center gap-2 pt-2 @max-lg:[&>button]:px-2">
               <button className="cortex-secondary" disabled={busy || plan.pending || plan.busy || revoked} onClick={() => act(plan, "run")}>立即运行</button>
               {(plan.nextAt || !plan.enabled) && <button className="cortex-secondary" disabled={busy || revoked}
-                onClick={() => act(plan, plan.enabled ? "pause" : "resume")}>{plan.enabled ? "暂停" : "恢复"}</button>}
+                onClick={() => act(plan, plan.enabled ? "pause" : "resume")}>{plan.enabled ? "暂停计划" : "恢复计划"}</button>}
               <button className="cortex-secondary" disabled={busy || plan.pending} onClick={() => {
                 edit(plan); top.current?.scrollIntoView({block: "start"});
               }}>编辑</button>
-              <button className="cortex-secondary" onClick={() => history(plan.id, s.name)}>查看记录</button>
-              <button className="text-danger px-2 py-1.5" disabled={busy} onClick={() => act(plan, "delete")}>删除</button>
+              <button className="cortex-secondary" aria-expanded={expandedId === plan.id}
+                onClick={() => setExpandedId(expandedId === plan.id ? undefined : plan.id)}>
+                {expandedId === plan.id ? "收起记录" : "查看记录"}
+              </button>
             </div>
+            {expandedId === plan.id && <ScheduleRuns scheduleId={plan.id} />}
           </li>;
         })}
       </ul>

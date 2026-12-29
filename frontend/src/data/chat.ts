@@ -2,12 +2,12 @@ import type {ExecutionStep} from "../lib/execution-steps";
 import type {ToolPartState} from "@heroui-pro/react/chat-tool";
 import type {ComponentType} from "react";
 
-import {Archive, Compass, CopyPicture, Folders, ListCheck, Plus} from "@gravity-ui/icons";
+import {Archive, Clock, Compass, CopyPicture, Folders, Plus} from "@gravity-ui/icons";
 
 /** Local assistant mark, also used when a thread has no photo. */
 export const DEFAULT_AVATAR = "/icon.svg";
 
-export type ChatNavItemId = "new" | "projects" | "tasks" | "artifacts" | "library" | "explore";
+export type ChatNavItemId = "new" | "projects" | "schedules" | "artifacts" | "library" | "explore";
 
 export type ChatNavItem = {
   id: ChatNavItemId;
@@ -175,7 +175,7 @@ export type LibraryItem = {
 export const CHAT_NAV_ITEMS: readonly ChatNavItem[] = [
   {href: "/new", icon: Plus, id: "new", label: "新建对话"},
   {href: "/projects", icon: Folders, id: "projects", label: "项目空间"},
-  {href: "/tasks", icon: ListCheck, id: "tasks", label: "任务中心"},
+  {href: "/schedules", icon: Clock, id: "schedules", label: "定时任务"},
   {href: "/artifacts", icon: Archive, id: "artifacts", label: "成果库"},
   {href: "/library", icon: CopyPicture, id: "library", label: "提示词模板"},
   {href: "/explore", icon: Compass, id: "explore", label: "技能中心"},
@@ -274,7 +274,7 @@ export type ChatActivePage =
   | {kind: "thread"; threadId: string}
   | {kind: "new"}
   | {kind: "projects"}
-  | {kind: "tasks"}
+  | {kind: "schedules"}
   | {kind: "artifacts"}
   | {kind: "library"}
   | {kind: "explore"};
@@ -287,7 +287,7 @@ export function resolveChatActivePage(pathname: string, basePath: string): ChatA
 
   if (firstSegment === "new") return {kind: "new"};
   if (firstSegment === "projects") return {kind: "projects"};
-  if (firstSegment === "tasks") return {kind: "tasks"};
+  if (firstSegment === "schedules") return {kind: "schedules"};
   if (firstSegment === "artifacts") return {kind: "artifacts"};
   if (firstSegment === "library") return {kind: "library"};
   if (firstSegment === "explore") return {kind: "explore"};

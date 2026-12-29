@@ -62,17 +62,18 @@ function Inbox() {
         <Popover.Dialog aria-label="任务通知" className="max-h-[65svh] w-80 max-w-[85vw] overflow-y-auto p-2">
           {items.map((task) => (
             <div key={task.runId} className="hover:bg-default flex items-center gap-2 rounded-xl px-3 py-2">
-              <Link
-                href={task.status === "interrupted" ? "/tasks" : "/" + encodeURIComponent(task.threadId)}
-                onClick={() => {
-                  setOpen(false);
-                  dismiss(task);
-                }}
-                className="min-w-0 flex-1 text-sm"
-              >
-                <strong>任务{taskLabels[task.status]}</strong>
-                <p className="text-muted truncate">{task.title}</p>
-              </Link>
+              <div className="min-w-0 flex-1 text-sm">
+                <Link className="block" href={"/" + encodeURIComponent(task.threadId)}
+                  onClick={() => { setOpen(false); dismiss(task); }}>
+                  <strong>任务{taskLabels[task.status]}</strong>
+                  <p className="text-muted truncate">{task.title}</p>
+                </Link>
+                {task.canRetry && <Link className="text-accent mt-1 inline-block hover:underline"
+                  href={"/" + encodeURIComponent(task.threadId) + "?retry=" + encodeURIComponent(task.runId)}
+                  onClick={() => { setOpen(false); dismiss(task); }}>
+                  编辑后重试
+                </Link>}
+              </div>
               <button onClick={() => dismiss(task)} aria-label="标记为已读" className="hover:bg-surface rounded-full p-2"><Xmark /></button>
             </div>
           ))}

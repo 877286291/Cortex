@@ -8,7 +8,7 @@ registerHooks({
   resolve(specifier, context, next) {
     // Navigation icons are unrelated to message conversion.
     if (specifier === "@gravity-ui/icons") {
-      return next("data:text/javascript,export const Archive=null, Folders=null, Compass=null, ListCheck=null, CopyPicture=null, Plus=null", context);
+      return next("data:text/javascript,export const Archive=null, Folders=null, Compass=null, Clock=null, CopyPicture=null, Plus=null", context);
     }
     if (context.parentURL?.endsWith(".ts") && /^\.\.?\//.test(specifier)) {
       return next(specifier + ".ts", context);
@@ -98,6 +98,14 @@ test("artifact library keeps revisions newest first and separates same-named fil
   assert.equal(versionUrl(1), "/agent/artifacts/1");
 });
 
+test("scheduled tasks have a standalone sidebar destination", async () => {
+  const {CHAT_NAV_ITEMS, resolveChatActivePage} = await import("../src/data/chat.ts");
+  const schedules = CHAT_NAV_ITEMS.find(item => item.label === "定时任务");
+  assert.equal(schedules.href, "/schedules");
+  assert.deepEqual(resolveChatActivePage(schedules.href, ""), {kind: schedules.id});
+  assert.equal(CHAT_NAV_ITEMS.some(item => item.href === "/tasks"), false);
+});
+
 test("project conversations and their artifacts use the same workspace", async () => {
   const {projectAt, artifactPage, threadProject} = await import("../src/lib/projects.ts");
   const project = "proj-" + "a".repeat(32);
@@ -105,7 +113,7 @@ test("project conversations and their artifacts use the same workspace", async (
   assert.equal(threadProject(thread), project);
   assert.equal(projectAt("/" + thread), project);
   assert.equal(projectAt(artifactPage(project)), project);
-  for (const path of ["/projects", "/artifacts", "/tasks", "/proj-invalid"]) {
+  for (const path of ["/projects", "/artifacts", "/schedules", "/proj-invalid"]) {
     assert.equal(projectAt(path), undefined);
   }
 });
