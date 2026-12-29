@@ -979,16 +979,13 @@ function toUiReasoning(m: LiveMessage): ChatMessageReasoning | undefined {
  * card: every ReAct turn's intent is a numbered step, so a multi-step run
  * shows a single card instead of one per turn.
  *
- * Auto-expanded (`defaultExpanded: true`): the intents are short one-liners
- * and the user wants to watch the plan form. `growing` marks that the run is
- * still in flight — more steps will land (one per ReAct turn) — so the
- * content box follows the tail while expanded (see `ReasoningContent`).
- * The user can still collapse it; the trigger click wins afterwards.
+ * Show the plan while it grows, then fold it into a summary. Manual
+ * disclosure choices take precedence in ThreadMessage.
  */
 function toMergedPreambleReasoning(texts: string[], growing: boolean): ChatMessageReasoning | undefined {
   if (!texts.length) return undefined;
   return {
-    defaultExpanded: true,
+    defaultExpanded: growing,
     growing,
     steps: texts.map((t, i) => ({label: chatStrings.preamble.step(i + 1), content: t})),
     trigger: chatStrings.preamble.trigger,

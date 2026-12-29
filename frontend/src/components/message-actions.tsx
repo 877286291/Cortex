@@ -25,10 +25,24 @@ interface MessageActionsProps {
 export function MessageActions({variant, text, onRegenerate, onEdit}: MessageActionsProps) {
   // The preset buttons are presentation-only: the copy is done here (the
   // component only animates its own check mark on press).
-  const handleCopy = useCallback(() => {
-    void navigator.clipboard
-      .writeText(text)
-      .catch(() => undefined); // clipboard unavailable (insecure context) — ignore
+  const handleCopy = useCallback(async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      // Browsers can omit navigator.clipboard on a local HTTP deployment.
+      const previous = document.activeElement;
+      const field = document.createElement("textarea");
+      field.value = text;
+      field.style.cssText = "position:fixed;inset:0;opacity:0";
+      document.body.appendChild(field);
+      try {
+        field.select();
+        document.execCommand("copy");
+      } finally {
+        field.remove();
+        if (previous instanceof HTMLElement) previous.focus({preventScroll: true});
+      }
+    }
   }, [text]);
 
   return (
@@ -47,29 +61,13 @@ export function MessageActions({variant, text, onRegenerate, onEdit}: MessageAct
         onPress={handleCopy}
         tooltip={chatStrings.actions.copy}
       />
-      {variant === "full" ? (
-        <>
-          <ChatMessageActions.ThumbsUp
-            aria-label={chatStrings.actions.thumbsUp}
-            tooltip={chatStrings.actions.thumbsUp}
-          />
-          <ChatMessageActions.ThumbsDown
-            aria-label={chatStrings.actions.thumbsDown}
-            tooltip={chatStrings.actions.thumbsDown}
-          />
-          {onRegenerate ? (
-            <ChatMessageActions.Regenerate
-              aria-label={chatStrings.actions.regenerate}
-              onPress={onRegenerate}
-              tooltip={chatStrings.actions.regenerate}
-            />
-          ) : null}
-          <ChatMessageActions.Menu
-            aria-label={chatStrings.actions.menu}
-            tooltip={chatStrings.actions.menuTooltip}
-          />
-        </>
-      ) : null}
+      {variant === "full" && onRegenerate && (
+        <ChatMessageActions.Regenerate
+          aria-label={chatStrings.actions.regenerate}
+          onPress={onRegenerate}
+          tooltip={chatStrings.actions.regenerate}
+        />
+      )}
     </ChatMessageActions>
   );
 }

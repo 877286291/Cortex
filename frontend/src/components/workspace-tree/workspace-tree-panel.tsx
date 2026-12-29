@@ -13,6 +13,7 @@ import {
   FileText,
   House,
   TrashBin,
+  Xmark,
 } from "@gravity-ui/icons";
 import {AlertDialog, Button, Tabs, Tooltip} from "@heroui/react";
 import {FileTree, useAppLayout} from "@heroui-pro/react";
@@ -48,7 +49,8 @@ import {WorkspaceTerminal} from "./workspace-terminal";
  */
 export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
   const pathname = usePathname();
-  const isAsideOpen = useAppLayout()?.isAsideOpen ?? true;
+  const layout = useAppLayout();
+  const isAsideOpen = layout?.isAsideOpen ?? true;
   // Destructure stable (useCallback) refs so effect deps don't track the
   // whole ws object (recreated every render).
   const {
@@ -631,6 +633,17 @@ export function WorkspaceTreePanel({ws}: {ws: WorkspaceState}) {
             <span className="text-xs">刷新</span>
           </Tooltip.Content>
         </Tooltip>
+        {layout && (
+          <Button
+            aria-label="关闭工作区"
+            className="lg:hidden"
+            isIconOnly
+            variant="ghost"
+            onPress={() => layout.setAsideOpen(false)}
+          >
+            <Xmark className="size-4" />
+          </Button>
+        )}
       </div>
 
       <Tabs

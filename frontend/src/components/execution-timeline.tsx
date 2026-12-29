@@ -1,5 +1,5 @@
-import {ArrowRotateRight, ChevronDown, CircleCheckFill, CircleExclamation, Clock, FileArrowDown, FileText, Globe, Pencil, Terminal} from "@gravity-ui/icons";
-import {memo, useState, type ReactNode} from "react";
+import {ArrowRotateRight, ChevronDown, CircleCheckFill, CircleExclamation, Clock, ListCheck, FileArrowDown, FileText, Globe, Pencil, Terminal} from "@gravity-ui/icons";
+import {memo, useState} from "react";
 import type {ExecutionStep} from "../lib/execution-steps";
 
 const states = {
@@ -17,25 +17,27 @@ const icons = new Map(Object.entries({
   webSearch: Globe, fetchWeb: Globe, browser: Globe,
 }));
 
-export const ExecutionTimeline = memo(function ExecutionTimeline({steps, timing}: {
+export const ExecutionTimeline = memo(function ExecutionTimeline({steps}: {
   steps: readonly ExecutionStep[];
-  timing: ReactNode;
 }) {
-  const [expanded, setExpanded] = useState(true);
+  const [open, setOpen] = useState<boolean>();
   const active = steps.find((step) => step.state === "waiting" || step.state === "running");
-  const title = active ? states[active.state].text : "执行记录";
+  const problem = steps.find(step => step.state !== "returned");
+  const status = active ?? problem;
+  const expanded = open ?? Boolean(status);
+  const title = status ? states[status.state].text : "执行记录";
 
   return (
-    <section aria-label="执行记录" className="border-border bg-surface my-1 min-w-0 overflow-hidden rounded-2xl border">
-      <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}
-        className="hover:bg-surface-secondary flex w-full cursor-pointer flex-wrap items-center gap-2 px-4 py-3 text-left text-sm">
-        <span className="font-semibold">{title}</span>
+    <section aria-label="执行记录" className="cortex-execution min-w-0">
+      <button type="button" aria-expanded={expanded} onClick={() => setOpen(!expanded)}
+        className="text-muted hover:text-foreground flex cursor-pointer items-center gap-2 text-left text-sm">
+        <ListCheck aria-hidden className="size-4" />
+        <span>{title}</span>
         <span className="text-muted text-xs tabular-nums">{steps.length} 步</span>
-        {timing}
-        <ChevronDown className={`text-muted ml-auto size-4 transition-transform ${expanded ? "" : "-rotate-90"}`} />
+        <ChevronDown className={`text-muted size-3.5 motion-safe:transition-transform ${expanded ? "rotate-180" : ""}`} />
       </button>
       {expanded && (
-        <ol className="border-separator max-h-64 overflow-y-auto border-t px-4 py-1">
+        <ol className="border-border bg-surface mt-2 max-h-60 overflow-y-auto overscroll-contain rounded-xl border px-4 py-1">
           {steps.map((step) => {
             const {icon: Icon, color, text} = states[step.state];
             const ToolIcon = icons.get(step.tool) ?? FileText;

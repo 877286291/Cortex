@@ -53,32 +53,34 @@ const TaskRow = memo(function TaskRow({last, todo}: {last: boolean; todo: TodoIt
  * Shows the thread's NEWEST list (latestTodosInfo): TODO_UPDATE frames update
  * the run's activity message in place, so the panel tracks progress live and
  * keeps the finished list after the run ends. Collapsible via the header;
- * a fresh list (new activity message) starts expanded.
+ * completed lists close unless the user has chosen a state.
  */
 export function TaskPanel({info}: {info: ThreadTodos}) {
-  const [expanded, setExpanded] = useState(true);
+  const [open, setOpen] = useState<boolean>();
 
   const {key, todos} = info;
   const done = todos.filter((t) => t.status === "done").length;
   const allDone = done === todos.length;
+  const expanded = open ?? !allDone;
 
   return (
-    <div className="border-border bg-surface w-full overflow-hidden rounded-xl border">
+    <div className="bg-surface-secondary w-full overflow-hidden rounded-xl">
       <button
         type="button"
         aria-expanded={expanded}
-        onClick={() => setExpanded((v) => !v)}
-        className="hover:bg-foreground/5 flex w-full items-center gap-2 px-3.5 py-2.5 text-left"
+        onClick={() => setOpen(!expanded)}
+        className="hover:bg-foreground/5 flex w-full cursor-pointer items-center gap-2 px-4 py-2.5 text-left"
       >
+        {allDone && <CircleCheck aria-hidden className="size-4 text-[var(--cortex-success)]" />}
         <span className="text-foreground text-sm font-medium">
-          {chatStrings.taskPanel.title}
+          {allDone ? chatStrings.taskPanel.allDone : chatStrings.taskPanel.title}
         </span>
         <span className="text-muted text-xs tabular-nums">
           {done}/{todos.length}
         </span>
-        <span aria-hidden className="bg-default ml-auto h-1.5 w-24 overflow-hidden rounded-full">
+        <span aria-hidden className="bg-border ml-auto h-1 w-20 overflow-hidden rounded-full">
           <span
-            className={`block h-full rounded-full motion-safe:transition-[width] ${allDone ? "bg-success" : "bg-[var(--cortex-ink)]"}`}
+            className={`block h-full rounded-full motion-safe:transition-[width] ${allDone ? "bg-[var(--cortex-success)]" : "bg-[var(--cortex-ink)]"}`}
             style={{width: `${(done / Math.max(1, todos.length)) * 100}%`}}
           />
         </span>
@@ -88,11 +90,7 @@ export function TaskPanel({info}: {info: ThreadTodos}) {
       </button>
       {expanded ? (
         <div className="max-h-[min(12rem,20svh)] overflow-y-auto px-3.5 pb-3">
-          <p className="text-muted mb-1 text-xs">
-            {allDone
-              ? chatStrings.taskPanel.allDone
-              : chatStrings.taskPanel.progress(done, todos.length)}
-          </p>
+          {!allDone && <p className="text-muted mb-1 text-xs">{chatStrings.taskPanel.progress(done, todos.length)}</p>}
           <ul>
             {todos.map((t, i) => (
               <TaskRow

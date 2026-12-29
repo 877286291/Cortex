@@ -5,7 +5,6 @@ import type {ChatNavItem, ChatNavItemId, ChatThread} from "../data/chat";
 import {
   ChevronUp,
   EllipsisVertical,
-  Comment,
   Pencil,
   Person,
   Pin,
@@ -136,7 +135,7 @@ function SidebarAccount({disableNavigation = false}: {disableNavigation?: boolea
     <Dropdown>
       <Dropdown.Trigger className="hover:bg-default flex w-full items-center gap-3 rounded-lg p-2 text-left focus-visible:outline-focus">
         <Avatar className="size-9">
-          <Avatar.Fallback className="bg-accent text-accent-foreground font-semibold">{initialsOf(user.name)}</Avatar.Fallback>
+          <Avatar.Fallback className="bg-[var(--cortex-tint)] text-accent font-semibold">{initialsOf(user.name)}</Avatar.Fallback>
         </Avatar>
         <div className="flex min-w-0 flex-col" data-sidebar="label">
           <span className="text-foreground truncate text-sm font-medium leading-tight">{user.name}</span>
@@ -210,14 +209,14 @@ function SidebarContents({
 
   return (
     <>
-      <Sidebar.Header className="px-4 py-4">
-        <div className="flex min-h-10 items-center gap-2.5 text-xl font-semibold tracking-tight">
+      <Sidebar.Header className="px-5 py-4">
+        <div className="flex min-h-10 items-center gap-2 text-[22px] font-semibold tracking-tight">
           <CortexMark className="text-accent size-7" />
           Cortex
           {!idPrefix && <Sidebar.Trigger className="ml-auto" aria-label="收起侧边栏" />}
         </div>
       </Sidebar.Header>
-      <Sidebar.Content className="px-2">
+      <Sidebar.Content className="px-3">
         <Sidebar.Group>
           <Sidebar.Menu aria-label="会话操作">
             {CHAT_NAV_ITEMS.map((item) => (
@@ -256,7 +255,7 @@ function SidebarContents({
         <Sidebar.Group>
           <Sidebar.GroupLabel>
             <span className="flex flex-1 items-center justify-between">
-              最近
+              最近对话
               {!disableNavigation && threads.length > 0 ? (
                 <button
                   aria-label="清空个人会话"
@@ -286,13 +285,12 @@ function SidebarContents({
           </Sidebar.Menu>
           {!threads.length ? (
             <div className="text-muted px-3 py-2 text-xs">
-              还没有会话，点「新建对话」开始吧。
+              新对话会保存在这里
             </div>
           ) : null}
         </Sidebar.Group>
       </Sidebar.Content>
-      <Sidebar.Separator />
-      <Sidebar.Footer className="p-2">
+      <Sidebar.Footer className="p-3">
         <SidebarAccount disableNavigation={disableNavigation} />
       </Sidebar.Footer>
 
@@ -463,13 +461,12 @@ function ChatSidebarThreadItem({
 
   return (
     <Sidebar.MenuItem
-      className={isCurrent ? "cortex-row cortex-current" : "cortex-row"}
+      className={isCurrent ? "cortex-row cortex-thread cortex-current" : "cortex-row cortex-thread"}
       href={disableNavigation ? undefined : fullHref}
       id={`${idPrefix}${thread.id}`}
       isCurrent={isCurrent}
       textValue={thread.title}
     >
-      {!thread.pinned && <Sidebar.MenuIcon><Comment className="size-4" /></Sidebar.MenuIcon>}
       <Sidebar.MenuLabel>
         {thread.pinned ? (
           <span className="flex min-w-0 items-center gap-1">

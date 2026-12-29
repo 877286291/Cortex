@@ -1,11 +1,12 @@
 "use client";
 
-import {ArrowUpRight, Bulb, Comment, Folder, Clock} from "@gravity-ui/icons";
+import {ArrowUpRight, Compass, Comment, Folder, Clock} from "@gravity-ui/icons";
 import {Button, Popover} from "@heroui/react";
 import {useRouter, useSearchParams} from "next/navigation";
 import {Suspense, useEffect, useState} from "react";
 
 import {ChatComposer} from "../components/chat-composer";
+import {ParticleWave} from "../components/particle-wave";
 import {chatStrings} from "../i18n/strings";
 import {SUGGESTED_PROMPTS} from "../data/chat";
 import {useCortex} from "../lib/cortex-context";
@@ -75,7 +76,7 @@ function NewChatInner() {
   const starters = (
     <Popover isOpen={isOpen} onOpenChange={setIsOpen}>
       <Button variant="ghost" className="cortex-shortcut">
-        <Bulb aria-hidden className="size-4 text-amber-600 dark:text-amber-400" />推荐任务
+        <Compass aria-hidden className="size-4" />推荐任务
       </Button>
       <Popover.Content placement="bottom" offset={8}>
         <Popover.Dialog aria-label="推荐任务" className="max-h-[min(42svh,360px)] w-96 max-w-[90vw] overflow-y-auto p-2">
@@ -105,13 +106,14 @@ function NewChatInner() {
 
   return (
     <div className="@container flex h-full min-h-0 flex-col overflow-y-auto overscroll-contain px-4">
-      <div className="mx-auto flex w-full max-w-[740px] flex-1 flex-col justify-center py-8 [@media(min-height:660px)]:pb-28">
-        <h1 className="mb-7 text-center text-[25px] font-medium tracking-tight @lg:mb-8 @lg:text-[31px]">
+      <div className="mx-auto flex w-full max-w-[720px] flex-1 flex-col justify-center py-6 [@media(min-height:660px)]:pb-28">
+        <ParticleWave />
+        <h1 className="cortex-display mb-8 text-center text-[26px] @lg:mb-9 @lg:text-[32px]">
           今天想完成什么？
         </h1>
         <ChatComposer
           className="w-full"
-          placeholder="给 Cortex 发送消息"
+          placeholder="描述任务，或拖入文件"
           prefill={prefill}
           prefillSeq={suggestion?.seq}
           starters={starters}

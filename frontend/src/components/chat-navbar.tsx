@@ -2,7 +2,7 @@
 
 import type {ChatActivePage} from "../data/chat";
 
-import {Comment, Magnifier} from "@gravity-ui/icons";
+import {LayoutSideContentRight, Magnifier} from "@gravity-ui/icons";
 import {Button, Kbd, Tooltip} from "@heroui/react";
 import {AppLayout, AppLayoutAsideTrigger, Navbar, Sidebar, useSidebar} from "@heroui-pro/react";
 import Link from "next/link";
@@ -48,15 +48,14 @@ export function ChatNavbar({activePage, onSearch}: ChatNavbarProps) {
 
   return (
     <Navbar maxWidth="full">
-      <Navbar.Header className="border-border border-b">
+      <Navbar.Header className={isThread ? "border-separator border-b" : undefined}>
         <AppLayout.MenuToggle aria-label="打开导航" />
         {!isOpen && <Sidebar.Trigger aria-label="展开侧边栏" />}
         {project && <ProjectLink key={project} id={project} />}
         {isThread ? (
           <div className="flex min-w-0 items-center gap-2.5" title={threadSubtitle}>
-            <Comment className="hidden size-5 shrink-0 md:block" />
             <h1 className="text-foreground truncate text-sm font-semibold sm:text-base">{thread?.title ?? "对话"}</h1>
-            <span className="sr-only">{threadSubtitle}</span>
+            <span className="text-muted sr-only shrink-0 text-xs lg:not-sr-only">{threadSubtitle}</span>
           </div>
         ) : (!isOpen || isMobile) && (
           <div className="flex min-w-0 items-center gap-2">
@@ -65,7 +64,7 @@ export function ChatNavbar({activePage, onSearch}: ChatNavbarProps) {
           </div>
         )}
         <Navbar.Spacer />
-        <div className="flex shrink-0 items-center gap-1 sm:gap-2">
+        <div className="text-muted flex shrink-0 items-center gap-1 sm:gap-2">
           <TaskNotices />
           <Tooltip delay={0}>
             <Button aria-label="搜索会话" isIconOnly size="sm" variant="ghost" onPress={onSearch}>
@@ -79,7 +78,16 @@ export function ChatNavbar({activePage, onSearch}: ChatNavbarProps) {
             </Tooltip.Content>
           </Tooltip>
           <ThemeSwitch />
-          <AppLayoutAsideTrigger aria-label="切换工作区" closedTooltip="显示工作区（⌘⇧B）" openTooltip="隐藏工作区（⌘⇧B）" />
+          <AppLayoutAsideTrigger
+            aria-label="切换工作区"
+            className="cortex-workspace-toggle"
+            isIconOnly={false}
+            closedTooltip="显示工作区（⌘⇧B）"
+            openTooltip="隐藏工作区（⌘⇧B）"
+          >
+            <LayoutSideContentRight aria-hidden className="size-4" />
+            <span className="hidden md:inline">工作区</span>
+          </AppLayoutAsideTrigger>
         </div>
       </Navbar.Header>
     </Navbar>

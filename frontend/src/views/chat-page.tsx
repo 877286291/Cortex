@@ -34,12 +34,6 @@ function rendersVisible(message: ChatMessage): boolean {
   return true;
 }
 
-// One reply renders as several adjacent assistant rows (thinking card → merged
-// "意图说明" card → answer). The list container's gap-8 is turn spacing, which
-// would stack 48px between same-reply cards; the template keeps them 8px apart
-// inside one Body. Mark rows whose previous VISIBLE sibling is also an
-// assistant row so ThreadMessage can pull them up (tight). Turn spacing after
-// a user bubble is untouched.
 /**
  * One O(n) pass computing the id of every tight row (the previous VISIBLE
  * sibling is an assistant row). The list maps `uiMessages` on every render —
@@ -106,7 +100,7 @@ export function ChatPage({threadId}: ChatPageProps) {
   }, [regenerate]);
 
   return (
-    <div className="flex h-[calc(100svh-var(--chat-navbar-height,64px))] flex-col overflow-hidden">
+    <div className="cortex-conversation @container/thread flex h-full min-h-0 flex-col overflow-hidden">
       {/* initial/resize="instant": opening a history thread commits the whole
           conversation at once (buffered replay in useCortexChat) — the follow-
           to-bottom scroll must be an instant jump, not a smooth glide over
@@ -115,7 +109,7 @@ export function ChatPage({threadId}: ChatPageProps) {
           ever jumps by the height of the newest content. */}
       <ChatConversation className="min-h-0 flex-1" initial="instant" resize="instant">
         <ChatConversation.Content className="flex flex-col">
-          <div className="mx-auto flex w-full max-w-[calc(25%_+_535.5px)] flex-col gap-8 px-4 pb-6 pt-10">
+          <div className="cortex-transcript mx-auto flex w-full max-w-[800px] flex-col px-4 py-6 @lg/thread:px-6 @lg/thread:pt-8">
             {error ? (
               <div
                 className="border-danger/40 bg-danger/10 text-danger mx-auto max-w-full rounded-xl border px-4 py-3 text-sm"
@@ -164,12 +158,15 @@ export function ChatPage({threadId}: ChatPageProps) {
               </div>
             )}
           </div>
-          <ChatConversation.ScrollAnchor />
         </ChatConversation.Content>
+        <ChatConversation.ScrollButton
+          aria-label={chatStrings.conversation.scrollToBottom}
+          tooltip={chatStrings.conversation.scrollToBottom}
+        />
       </ChatConversation>
 
-      <div className="bg-background shrink-0 px-4 pb-4 pt-3">
-        <div className="mx-auto w-full max-w-[calc(25%_+_535.5px)]">
+      <div className="cortex-dock mx-auto w-full max-w-[800px] shrink-0 px-3 pt-2 pb-3 @lg/thread:px-6">
+        <div className="w-full">
           {pendingActions.length ? (
             <div className="mb-3 flex flex-col gap-3">
               {pendingActions.map((t) =>
@@ -207,6 +204,7 @@ export function ChatPage({threadId}: ChatPageProps) {
             </div>
           ) : null}
           <ChatComposer
+            placeholder="继续对话，/ 调用技能，@ 引用文件"
             disabled={replaying}
             prefill={editPrefill?.text ?? null}
             prefillSeq={editPrefill?.seq ?? 0}

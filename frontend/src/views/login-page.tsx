@@ -8,6 +8,7 @@ import {useCallback, useEffect, useState} from "react";
 import type {FormEvent} from "react";
 
 import {CortexMark} from "../components/cortex-mark";
+import {ParticleWave} from "../components/particle-wave";
 import {ThemeSwitch} from "../components/theme-switch";
 import {useCortex} from "../lib/cortex-context";
 
@@ -17,7 +18,7 @@ function firstLine(err: unknown): string {
 
 const COPY = {
   login: {
-    description: "登录后即可继续对话，访问你的工作区。",
+    description: "登录 Cortex，继续上次的工作。",
     switchAction: "立即注册",
     switchTo: "register",
     switchText: "还没有账号？",
@@ -35,7 +36,7 @@ const COPY = {
 } as const;
 
 const fieldClass =
-  "h-13 w-full rounded-2xl border border-foreground/20 bg-transparent px-4 text-base shadow-none hover:border-foreground/40 focus:border-foreground";
+  "h-12 w-full rounded-xl border border-foreground/15 bg-surface px-4 text-base shadow-none hover:border-foreground/30 focus:border-accent";
 
 export function LoginPage() {
   const router = useRouter();
@@ -106,24 +107,19 @@ export function LoginPage() {
   }
 
   return (
-    <main className="bg-background flex min-h-svh flex-col px-5 sm:px-8">
-      <header className="flex items-center gap-3 py-4 sm:py-6">
-        <div className="flex items-center gap-2 text-xl font-semibold tracking-tight">
-          <CortexMark className="text-accent size-7 sm:size-8" />
+    <main className="cortex-login">
+      <ParticleWave cover />
+      <header className="flex items-center justify-between px-6 py-5 sm:px-10 sm:py-8">
+        <Link href="/" aria-label="返回 Cortex 应用" className="flex items-center gap-2 rounded-md text-2xl font-semibold tracking-tight text-white">
+          <CortexMark className="size-8 text-[#8fcfff]" />
           Cortex
-        </div>
-        <Link
-          className="text-muted hover:text-foreground ml-auto rounded-md px-1 py-2 text-sm transition-colors"
-          href="/"
-        >
-          返回应用
         </Link>
         <ThemeSwitch />
       </header>
 
-      <section className="mx-auto my-auto w-full max-w-sm pt-8 pb-20 sm:pb-28">
-        <h1 className="text-center text-3xl font-semibold tracking-tight">{COPY[mode].title}</h1>
-        <p className="text-muted mt-3 text-center text-sm leading-6">{COPY[mode].description}</p>
+      <section className="mx-auto my-auto w-full max-w-[26rem] px-6 py-10">
+        <h1 className="cortex-display text-[32px]">{COPY[mode].title}</h1>
+        <p className="text-muted mt-3 text-sm leading-6">{COPY[mode].description}</p>
 
         <Form
           className="mt-8 flex flex-col gap-5"
@@ -179,14 +175,14 @@ export function LoginPage() {
           </div>
 
           {error && (
-            <p className="flex items-start gap-2 text-sm wrap-anywhere" role="alert">
+            <p className="text-danger flex items-start gap-2 text-sm wrap-anywhere" role="alert">
               <CircleExclamation aria-hidden className="mt-0.5 size-4 shrink-0" />
               {error}
             </p>
           )}
 
           <Button
-            className="mt-2 h-13 w-full rounded-full bg-accent text-base font-semibold text-accent-foreground hover:bg-[var(--cortex-action-hover)]"
+            className="mt-2 h-12 w-full rounded-xl text-base font-medium"
             isPending={busy}
             type="submit"
           >
@@ -198,7 +194,7 @@ export function LoginPage() {
           <span className="text-muted">{COPY[mode].switchText}</span>
           <button
             type="button"
-            className="cursor-pointer rounded-md py-1 font-medium underline underline-offset-4 hover:opacity-70"
+            className="text-accent cursor-pointer rounded-md py-1 font-medium underline-offset-4 hover:underline"
             onClick={() => switchMode(COPY[mode].switchTo)}
           >
             {COPY[mode].switchAction}

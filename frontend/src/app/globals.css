@@ -3,42 +3,146 @@
 
 @source "../**/*.{ts,tsx}";
 
-/*
- * Typography: the design system default --text-sm (14px) reads a touch
- * small for the main surfaces; bump it to 15px app-wide. The token only
- * feeds font-size (80 lib usages, all font-size), and
- * --text-sm--line-height is a unitless ratio, so spacing scales with it.
- * Unlayered here so it overrides the value from Tailwind's @theme layer.
- */
 :root {
-  --text-sm: 15px;
-  /* HeroUI sets color-scheme on the root. Leave its semantic status tokens
-     intact so approvals, errors and running tasks remain distinguishable. */
-  --background: light-dark(#fff, #1d2025);
-  --foreground: light-dark(#1c2531, #f1f4f8);
-  --surface: light-dark(#fff, #292e35);
-  --surface-secondary: light-dark(#f6f8fb, #30353d);
-  --surface-tertiary: light-dark(#edf1f6, #363c46);
-  --overlay: light-dark(#fff, #292f37);
-  --muted: light-dark(#616c7a, #b6bfcb);
-  --default: light-dark(#edf1f6, #343b45);
-  --border: light-dark(#e1e6ed, #414954);
-  --separator: light-dark(#e9edf2, #343b44);
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  --text-sm: 14px;
+  --background: light-dark(#fff, #10141d);
+  --foreground: light-dark(#191f2d, #f3f4f7);
+  --surface: light-dark(#fff, #1b2230);
+  --surface-secondary: light-dark(#f6f7f9, #202837);
+  --surface-tertiary: light-dark(#eff1f5, #293345);
+  --overlay: var(--surface);
+  --muted: light-dark(#666d7b, #acb1bd);
+  --default: light-dark(#eceef2, #293345);
+  --border: light-dark(#e4e6eb, #343e50);
+  --separator: light-dark(#eceef1, #252f40);
   --field-background: var(--surface);
   --field-foreground: var(--foreground);
-  --accent: light-dark(#155ed1, #8dbdff);
-  --accent-foreground: light-dark(#fff, #10263c);
-  --cortex-action-hover: light-dark(#114dac, #add5ff);
+  --accent: light-dark(#2156ce, #9bbaff);
+  --accent-foreground: light-dark(#fff, #142449);
+  --cortex-action-hover: light-dark(#1e40a4, #b9ccfc);
   --cortex-success: light-dark(#14803e, #72d696);
   --cortex-ink: var(--accent);
-  --cortex-tint: color-mix(in oklab, var(--surface), var(--accent) 6%);
+  --cortex-tint: light-dark(#eaf0ff, #283653);
   --accent-soft: var(--cortex-tint);
   --accent-soft-foreground: var(--accent);
-  --focus: var(--cortex-ink);
+  --focus: var(--accent);
 }
 
 body {
   background-color: var(--background);
+}
+
+.cortex-display {
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -.025em;
+}
+
+.cortex-login {
+  display: grid;
+  min-height: 100svh;
+  grid-template-columns: 1fr 1fr;
+  position: relative;
+}
+
+.cortex-wave-cover {
+  background: #060e21 url("../assets/wave-cover.webp") center / cover;
+}
+
+.cortex-wave-cover,
+.cortex-wave {
+  position: relative;
+  pointer-events: none;
+}
+
+:is(.cortex-wave-cover, .cortex-wave) canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: inherit;
+  opacity: 0;
+}
+
+.cortex-wave-cover:has(canvas[data-ready])::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(ellipse 90% 42% at 45% 50%, #064fff38, transparent);
+}
+
+.cortex-wave:has(canvas[data-ready]) {
+  mask-image: linear-gradient(to right, transparent, black 25% 75%, transparent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :is(.cortex-wave-cover, .cortex-wave) canvas[data-ready] {
+    opacity: 1;
+    transition: opacity 600ms;
+  }
+}
+
+.cortex-login > header {
+  position: absolute;
+  inset: 0 0 auto;
+}
+
+.cortex-wave {
+  width: min(360px, 85%);
+  aspect-ratio: 3;
+  margin: 0 auto 12px;
+  background: url("../assets/wave.webp") center / contain no-repeat;
+}
+
+.dark .cortex-wave {
+  background-image: url("../assets/wave-night.webp");
+}
+
+@media (width < 52rem) {
+  .cortex-login {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto 1fr;
+  }
+
+  .cortex-wave-cover {
+    height: clamp(160px, 29svh, 280px);
+    background-position: center 23%;
+    object-position: center 23%;
+  }
+
+  .cortex-login > header {
+    background: linear-gradient(#060e21aa, transparent);
+  }
+}
+
+@media (height < 36rem) {
+  .cortex-login {
+    padding-top: 64px;
+    grid-template-columns: 1fr;
+  }
+
+  .cortex-login > header {
+    background: #060e21;
+    padding-block: 12px;
+  }
+
+  .cortex-wave-cover,
+  .cortex-wave {
+    display: none;
+  }
+}
+
+@media (width < 52rem), (height < 36rem) {
+  .cortex-login > header button {
+    color: #d3e6ff;
+  }
+
+  .cortex-login > header button:hover {
+    background: #ffffff1a;
+  }
 }
 
 /*
@@ -65,19 +169,35 @@ body {
 }
 
 .sidebar {
-  background: light-dark(#eff4fa, #171d26);
+  background: light-dark(#f6f7f9, #0c1018);
   border-inline-end: 1px solid var(--separator);
 }
 
 .cortex-row .sidebar__menu-item-content {
-  min-height: 38px;
-  border-radius: 9px;
+  min-height: 40px;
+  padding-inline: 12px;
+  gap: 12px;
+  border-radius: 10px;
   font-size: 14px;
 }
 
+.cortex-row .sidebar__menu-icon,
+.cortex-thread .sidebar__menu-item-content {
+  color: color-mix(in srgb, var(--foreground) 60%, var(--muted));
+}
+
+.cortex-thread .sidebar__menu-item-content {
+  min-height: 36px;
+}
+
 .cortex-row.cortex-current .sidebar__menu-item-content {
+  color: var(--foreground);
+  background: var(--surface);
+  box-shadow: 0 1px 4px #1118270d, 0 0 0 1px var(--border);
+}
+
+.cortex-current .sidebar__menu-icon {
   color: var(--accent);
-  background: light-dark(#d6e7ff, #253d5d);
 }
 
 .cortex-create {
@@ -85,37 +205,66 @@ body {
 }
 
 .cortex-create .sidebar__menu-item-content {
-  background: var(--surface);
-  border: 1px solid light-dark(#c6d1df, #475362);
+  background: var(--foreground);
+  color: var(--background);
   justify-content: center;
+  gap: 8px;
   min-height: 42px;
-  box-shadow: 0 1px 2px #15304c08;
   font-weight: 500;
+}
+
+.cortex-create .sidebar__menu-item-content:hover {
+  background: color-mix(in srgb, var(--foreground) 80%, var(--muted));
+}
+
+.cortex-create .sidebar__menu-icon {
+  color: inherit;
+}
+
+.cortex-row .sidebar__menu-label,
+.cortex-row .sidebar__menu-label-text {
+  color: inherit;
 }
 
 .cortex-create .sidebar__menu-label {
   flex: none;
 }
 
-.cortex-row .sidebar__menu-icon {
-  color: inherit;
+.cortex-workspace-toggle {
+  display: flex;
+  gap: 8px;
+  min-height: 34px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  color: var(--foreground);
+  font-size: 13px;
+}
+
+.cortex-workspace-toggle[aria-expanded="true"] {
+  background: var(--default);
 }
 
 .cortex-composer {
-  border-radius: 19px;
-  border: 1px solid light-dark(#dce2ea, #414954);
+  border-radius: 22px;
+  border: 1px solid light-dark(#d9dce3, #39465a);
   background: var(--surface);
-  box-shadow: 0 1px 3px #15304c08, 0 5px 20px #15304c0d;
+  box-shadow: 0 2px 4px #141b2d06, 0 8px 32px #141b2d0d;
   transition: border-color 180ms, box-shadow 180ms;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .cortex-composer {
+    transition: none;
+  }
+}
+
 .cortex-composer:focus-within {
-  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
-  box-shadow: 0 0 0 3px var(--cortex-tint), 0 5px 20px #15304c0d;
+  border-color: color-mix(in srgb, var(--accent) 50%, var(--border));
+  box-shadow: 0 0 0 3px var(--cortex-tint), 0 8px 32px #141b2d0d;
 }
 
 .cortex-composer [contenteditable] {
-  padding: 14px 20px 6px;
+  padding: 16px 20px 8px;
   font-size: 16px;
   line-height: 1.6;
 }
@@ -123,7 +272,7 @@ body {
 .cortex-composer :is(.select__trigger, .button:not(.cortex-send)) {
   background: transparent;
   box-shadow: none;
-  border-radius: 999px;
+  border-radius: 10px;
   font-size: 14px;
 }
 
@@ -138,8 +287,8 @@ body {
 
 .cortex-composer .cortex-send[data-disabled] {
   opacity: 1;
-  background: light-dark(#bacada, #506075);
-  color: white;
+  background: var(--default);
+  color: var(--muted);
 }
 
 .cortex-composer .cortex-send:enabled:hover {
@@ -149,16 +298,32 @@ body {
 .cortex-shortcut {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  padding: 8px 14px;
+  gap: 8px;
+  border-radius: 10px;
+  min-height: 40px;
+  padding: 8px 12px;
   font-size: 14px;
+  font-weight: 400;
   line-height: 20px;
   color: var(--muted);
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color 150ms, color 150ms;
+}
+
+.cortex-key {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  background: var(--surface-secondary);
+  box-shadow: inset 0 0 0 1px var(--border);
+  font: 500 13px/1 var(--font-sans);
+}
+
+.cortex-shortcut:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
 }
 
 .cortex-shortcut:is(:hover, [aria-expanded="true"]) {
@@ -169,7 +334,7 @@ body {
 @container (width < 24rem) {
   .cortex-shortcut {
     gap: 4px;
-    padding-inline: 8px;
+    padding-inline: 4px;
     font-size: 13px;
   }
 }
@@ -334,7 +499,7 @@ button[data-slot="chat-tool-reject"] {
     min-height: 34px;
     padding: 6px 13px;
     gap: 6px;
-    border-radius: 99px;
+    border-radius: 8px;
     color: var(--muted);
   }
 
@@ -373,35 +538,175 @@ button[data-slot="chat-tool-reject"] {
   }
 }
 
-/* Conversation surfaces share the navigation accent in both themes. */
+/* Keep the reading column aligned with the composer, including split view. */
+.cortex-conversation .chat-conversation {
+  --chat-conversation-shadow-size: 12px;
+}
+
+.cortex-conversation .chat-conversation__scroll-button-container {
+  height: 0;
+  bottom: 48px;
+  flex-shrink: 0;
+}
+
+.cortex-conversation .chat-conversation__scroll-button {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: 0 3px 12px #11182714;
+}
+
+.cortex-transcript .chat-message--user {
+  position: relative;
+  margin-block: 8px 24px;
+}
+
+.cortex-transcript .chat-message--assistant {
+  padding: 0;
+  margin-bottom: 20px;
+}
+
+.cortex-transcript .cortex-continuation {
+  margin-top: -12px;
+}
+
+.cortex-transcript .chat-message--assistant:last-child {
+  margin-bottom: 0;
+}
+
+.cortex-transcript .chat-message__actions {
+  opacity: 1;
+  gap: 4px;
+}
+
+.cortex-edit {
+  padding-top: 4px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .cortex-edit {
+    position: absolute;
+    top: 100%;
+    opacity: 0;
+  }
+
+  .chat-message--user:is(:hover, :focus-within) .cortex-edit {
+    opacity: 1;
+    z-index: 1;
+  }
+}
+
 .cortex-question {
-  background: light-dark(#dfecff, #273d59);
+  max-width: 86%;
+  background: light-dark(#edf3ff, #203356);
   color: var(--foreground);
-  border-radius: 14px 14px 4px 14px;
-  padding: 12px 18px;
+  border-radius: 18px 18px 5px 18px;
+  padding: 10px 16px;
   overflow-wrap: anywhere;
+}
+
+.cortex-question .chat-message__content {
+  white-space: pre-wrap;
+  font-size: 15px;
+  line-height: 1.7;
 }
 
 .cortex-answer {
   min-width: 0;
-  --trace-tint: color-mix(in oklab, var(--surface), var(--cortex-ink) 5%);
+  gap: 12px;
+  --trace-tint: color-mix(in oklab, var(--surface), var(--cortex-ink) 6%);
 }
 
-.cortex-answer .markdown :is(p, li) {
-  line-height: 1.8;
+.cortex-author {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -.025em;
+}
+
+.cortex-author > span {
+  margin-left: 4px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+
+.cortex-answer .markdown {
+  font-size: 15px;
+  line-height: 1.7;
   overflow-wrap: anywhere;
+}
+
+.cortex-answer .markdown li {
+  line-height: inherit;
+  padding-inline-start: .15em;
+}
+
+.cortex-answer .markdown :is(ol, ul) {
+  list-style-position: outside;
+  padding-inline-start: 1.45em;
+}
+
+.cortex-answer .markdown li::marker {
+  color: var(--accent);
+  font-size: .875em;
+  font-weight: 500;
 }
 
 .cortex-answer .markdown :is(h1, h2, h3) {
   font-weight: 650;
   line-height: 1.45;
+  letter-spacing: -.015em;
   text-wrap: pretty;
+}
+
+.cortex-answer .markdown h1 { font-size: 20px; }
+.cortex-answer .markdown h2 { font-size: 18px; }
+.cortex-answer .markdown h3 { font-size: 16px; }
+
+.cortex-answer .markdown__block:not(:first-child):has(> :is(h1, h2, h3)) {
+  margin-top: 1.1em;
+}
+
+.cortex-answer .markdown__block:has(> :is(p, ul, ol)):not(:last-child) {
+  margin-bottom: .65em;
+}
+
+.cortex-answer .markdown blockquote {
+  border-color: var(--accent);
+  font-style: normal;
+}
+
+.cortex-answer .markdown__block:has(table) {
+  overflow-x: auto;
+  margin-block: 16px;
+}
+
+.cortex-answer .markdown table {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+  border-collapse: separate;
+  border-spacing: 0;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+.cortex-answer .markdown :is(th, td) {
+  padding: 10px 16px;
+  border: 0;
+  overflow-wrap: normal;
+  word-break: keep-all;
+}
+
+.cortex-answer .markdown td {
+  border-top: 1px solid var(--separator);
 }
 
 .cortex-answer .markdown__inline-code {
   background: var(--trace-tint);
-  color: var(--cortex-ink);
-  padding: 0.15em 0.38em;
+  color: var(--accent);
+  padding: .15em .38em;
   border-radius: 5px;
 }
 
@@ -409,18 +714,19 @@ button[data-slot="chat-tool-reject"] {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 14px;
+  margin-block: 16px;
   min-width: 0;
   max-width: 100%;
 }
 
 .cortex-answer .code-block__header {
-  background: var(--trace-tint);
+  background: var(--surface-secondary);
   border-bottom: 1px solid var(--border);
   padding: 6px 12px 6px 16px;
 }
 
 .cortex-answer .markdown__code-language {
-  color: var(--cortex-ink);
+  color: var(--muted);
   font: 600 13px var(--font-mono);
   text-transform: none;
 }
@@ -431,26 +737,115 @@ button[data-slot="chat-tool-reject"] {
   tab-size: 4;
 }
 
-.cortex-trace {
-  padding-block: 0.125rem;
+.cortex-activity {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 20px;
+}
+
+.cortex-activity .cortex-trace {
+  width: auto;
+  min-width: 0;
   overflow-wrap: anywhere;
 }
 
-.cortex-trace .reasoning__trigger {
-  color: var(--muted);
+.cortex-activity .cortex-trace[data-expanded="true"],
+.cortex-execution:has(> button[aria-expanded="true"]) {
+  flex-basis: 100%;
+}
+
+.cortex-trace .reasoning__trigger,
+.cortex-execution > button {
   gap: 8px;
+  color: var(--muted);
   min-height: 30px;
+  font-size: 13px;
+  font-weight: 400;
+}
+
+.cortex-trace .reasoning__trigger:hover,
+.cortex-execution > button:hover {
+  color: var(--foreground);
 }
 
 .cortex-trace .chain-of-thought__step-title {
-  color: var(--cortex-ink);
+  color: var(--accent);
   font-size: 13px;
   font-weight: 600;
 }
 
 .cortex-trace .chain-of-thought__step-description {
-  color: color-mix(in oklab, var(--foreground) 80%, var(--background));
-  line-height: 1.65;
+  color: var(--muted);
+  line-height: 1.7;
+}
+
+.cortex-deliveries {
+  max-width: 32rem;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  overflow: hidden;
+  background: var(--surface);
+}
+
+.cortex-delivery:hover {
+  background: var(--surface-secondary);
+}
+
+.cortex-delivery + .cortex-delivery {
+  border-top: 1px solid var(--separator);
+}
+
+.cortex-delivery:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -3px;
+}
+
+.cortex-dock .cortex-composer {
+  border-radius: 20px;
+  box-shadow: 0 2px 4px #10244906, 0 6px 24px #1024490a;
+}
+
+@media (pointer: fine) {
+  .cortex-dock .cortex-composer [contenteditable] {
+    font-size: 15px;
+  }
+}
+
+.cortex-dock .cortex-composer:focus-within {
+  box-shadow: 0 0 0 3px var(--cortex-tint), 0 8px 24px #1439830d;
+}
+
+.cortex-dock .prompt-input__toolbar-start > .button:first-of-type {
+  background: var(--surface-secondary);
+  border-radius: 50%;
+}
+
+.cortex-dock .prompt-input__toolbar-start > .button:first-of-type:hover {
+  background: var(--default);
+}
+
+.cortex-dock .prompt-input__footer {
+  margin-top: 4px;
+}
+
+@container thread (width < 32rem) {
+  .cortex-question {
+    max-width: 94%;
+    padding: 10px 14px;
+  }
+
+  .cortex-answer .markdown :is(th, td) {
+    padding: 8px 12px;
+  }
+
+  .cortex-transcript .chat-message--user {
+    margin-bottom: 16px;
+  }
+
+  .cortex-dock .cortex-composer [contenteditable] {
+    padding-inline: 16px;
+  }
 }
 
 .cortex-workspace .file-tree__item {
@@ -486,10 +881,6 @@ button[data-slot="chat-tool-reject"] {
   color: var(--accent);
   box-shadow: inset 0 -2px var(--accent);
   font-weight: 600;
-}
-
-.cortex-deliveries {
-  background: light-dark(#eef8f1, #1c332b);
 }
 
 .cortex-preview-canvas {

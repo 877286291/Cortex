@@ -2,7 +2,7 @@
 
 import {ChevronRight, Clock, File as FileIcon, Folder as FolderIcon, MagicWand} from "@gravity-ui/icons";
 
-import {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from "react";
+import {memo, useEffect, useLayoutEffect, useMemo, useRef, useState} from "react";
 
 import type {ChatMessage, ChatMessageFile, ChatMessageReasoning, ChatMessageSource} from "../data/chat";
 
@@ -25,6 +25,7 @@ import {resolveFileRef, useWorkspaceEntries, type FileRef} from "../lib/workspac
 import {useOpenWorkspacePreview} from "../lib/workspace-preview";
 
 import {ChatAttachmentList} from "./chat-attachment-list";
+import {CortexMark} from "./cortex-mark";
 import {MessageActions} from "./message-actions";
 
 export interface ThreadMessageProps {
@@ -34,14 +35,7 @@ export interface ThreadMessageProps {
   /** Edit the user message (re-fills the composer) — user bubbles only.
    *  Must be a STABLE reference (see the memo below). */
   onEdit?: (text: string) => void;
-  /**
-   * Same-reply continuation: the previous VISIBLE row is also an assistant
-   * row (thinking card → merged "意图说明" card → answer). The list container's
-   * gap-8 is TURN spacing; the template keeps blocks of one reply 8px apart
-   * inside a single Body. Tight rows pull up with -mt-10 (= gap-8 32px minus
-   * the two 8px assistant row paddings, so the visible gap settles at the
-   * template's 8px Body gap).
-   */
+  /** Continuation of the previous reply, without another heading. */
   tight?: boolean;
 }
 
@@ -318,9 +312,9 @@ function DeliveryCard({file}: {file: ChatMessageFile}) {
         openPreview?.(file.path, version ? {version, artifactId} : undefined);
         layout?.setAsideOpen(true);
       }}
-      className="border-border bg-surface hover:border-accent flex w-full min-w-0 cursor-pointer items-center gap-3 rounded-xl border p-3 text-left transition-colors"
+      className="cortex-delivery group flex w-full min-w-0 cursor-pointer items-center gap-3 p-3 text-left transition-colors"
     >
-      <span className="bg-surface-secondary grid size-9 shrink-0 place-items-center rounded-lg [&_svg]:size-5">
+      <span className="bg-[var(--cortex-tint)] grid size-10 shrink-0 place-items-center rounded-lg [&_svg]:size-5">
         <WorkspaceFileIcon name={file.path} />
       </span>
       <span className="min-w-0 flex-1">
@@ -334,40 +328,29 @@ function DeliveryCard({file}: {file: ChatMessageFile}) {
           <span className="text-warning block text-xs">未归档 · {file.archiveError}</span>
         )}
       </span>
-      <ChevronRight className="text-muted size-4 shrink-0" aria-hidden />
+      <ChevronRight className="text-muted group-hover:text-accent size-4 shrink-0" aria-hidden />
     </button>
   );
 }
 
-function ThreadMessageInner({message, onRegenerate, onEdit, tight}: ThreadMessageProps) {
-  // Controlled Reasoning Disclosure: `reasoningExpanded` is the single source
-  // of truth for both the trigger/panel state (isExpanded) and whether the
-  // (potentially huge) raw trace is mounted. It follows a data-driven default
-  // (toUiReasoning) — the "意图说明" card and a still-thinking block are
-  // expanded; a block whose answer has started, or a finished run, is
-  // collapsed — until the user toggles the card, after which it stays where
-  // the user left it. Must run before the early returns below (hooks can't
-  // follow a conditional return).
-  const [reasoningExpanded, setReasoningExpanded] = useState(
-    message.reasoning?.defaultExpanded ?? false,
-  );
-  const [reasoningUserToggled, setReasoningUserToggled] = useState(false);
-  const handleReasoningToggle = useCallback((open: boolean) => {
-    setReasoningUserToggled(true);
-    setReasoningExpanded(open);
-  }, []);
+// ChatConversation normally follows new content to the bottom. An expanded
+// trace is existing history, so keep the reader at the disclosure they opened.
+function keepTraceInView(event: React.MouseEvent<HTMLDivElement>) {
+  const button = (event.target as Element).closest('button[aria-expanded="false"]');
+  const viewport = event.currentTarget.closest('[data-slot="chat-conversation"]');
+  if (!button || !viewport) return;
+  const top = viewport.scrollTop;
+  viewport.addEventListener("scroll", () => {
+    if (viewport.scrollTop > top && button.getBoundingClientRect().top < viewport.getBoundingClientRect().top) {
+      viewport.scrollTop = top;
+    }
+  }, {once: true, signal: AbortSignal.timeout(350)});
+}
 
-  // A message can TRANSFORM into a card mid-life (a preamble text row becomes
-  // the merged "意图说明" card once TOOL_CALL_START marks it), and a thinking
-  // block flips from expanded to collapsed the moment the answer starts. Sync
-  // the state whenever the default flips — render-phase adjustment (the
-  // documented prop->state pattern) — but never override the user's choice.
-  const defaultExpanded = message.reasoning?.defaultExpanded;
-  const prevDefaultExpanded = useRef(defaultExpanded);
-  if (prevDefaultExpanded.current !== defaultExpanded) {
-    prevDefaultExpanded.current = defaultExpanded;
-    if (!reasoningUserToggled) setReasoningExpanded(Boolean(defaultExpanded));
-  }
+function ThreadMessageInner({message, onRegenerate, onEdit, tight}: ThreadMessageProps) {
+  // Follow the run's default only until the user opens or closes this trace.
+  const [traceOpen, setTraceOpen] = useState<boolean>();
+  const reasoningExpanded = traceOpen ?? message.reasoning?.defaultExpanded ?? false;
 
   // A FINALIZED message's body never changes, yet ThreadMessage re-renders on
   // every SSE token of the live reply (new messages array -> new props).
@@ -412,17 +395,17 @@ function ThreadMessageInner({message, onRegenerate, onEdit, tight}: ThreadMessag
         {message.attachments?.length ? (
           <ChatAttachmentList attachments={message.attachments} className="mb-2" />
         ) : null}
-        <ChatMessagePrimitive.Bubble className="cortex-question">
-          <ChatMessagePrimitive.Content>
-            <UserMessageText text={userText} />
-          </ChatMessagePrimitive.Content>
-        </ChatMessagePrimitive.Bubble>
         {userText.trim() ? (
-          // Edit (re-fills the composer; the resend lands as a new turn) +
-          // Copy — right-aligned under the bubble like the assistant row.
-          <div className="mt-1">
-            <MessageActions text={userText} variant="minimal" onEdit={onEdit} />
-          </div>
+          <>
+            <ChatMessagePrimitive.Bubble className="cortex-question">
+              <ChatMessagePrimitive.Content>
+                <UserMessageText text={userText} />
+              </ChatMessagePrimitive.Content>
+            </ChatMessagePrimitive.Bubble>
+            <div className="cortex-edit">
+              <MessageActions text={userText} variant="minimal" onEdit={onEdit} />
+            </div>
+          </>
         ) : null}
       </ChatMessagePrimitive.User>
     );
@@ -440,7 +423,7 @@ function ThreadMessageInner({message, onRegenerate, onEdit, tight}: ThreadMessag
   // tail the user is watching and their height changes constantly.
   const rowClass =
     [
-      tight ? "-mt-10" : null,
+      tight ? "cortex-continuation" : null,
       message.status !== "streaming"
         ? "[content-visibility:auto] [contain-intrinsic-size:auto_220px]"
         : null,
@@ -448,63 +431,60 @@ function ThreadMessageInner({message, onRegenerate, onEdit, tight}: ThreadMessag
 
   return (
     <ChatMessagePrimitive.Assistant className={rowClass}>
-      <ChatMessagePrimitive.Avatar
-        alt={message.avatar?.alt ?? chatStrings.assistant.avatarAlt}
-        fallback={message.avatar?.fallback ?? chatStrings.assistant.avatarFallback}
-        show={message.showAvatar ?? false}
-        src={message.avatar?.src}
-      />
-
       <ChatMessagePrimitive.Body className="cortex-answer">
-        {reasoning ? (
-          // Controlled (isExpanded): the card follows the data-driven default
-          // (expanded while thinking, collapsed once the answer starts / the
-          // run completes) until the user toggles it. autoExpand stays off so
-          // the library's MutationObserver auto-open and its
-          // collapse-on-complete don't fight our state — `onExpandedChange`
-          // then fires ONLY on a real user click.
-          <Reasoning
-            className="cortex-trace"
-            autoExpand={false}
-            isExpanded={reasoningExpanded}
-            key={message.id}
-            onExpandedChange={handleReasoningToggle}
-            status={message.status === "streaming" ? "streaming" : "complete"}
-          >
-            <Reasoning.Trigger>
-              <Reasoning.Loader />
-              <Reasoning.Label>
-                {({isStreaming}) =>
-                  isStreaming ? (
-                    <TextShimmer>{reasoning.trigger}</TextShimmer>
-                  ) : (
-                    reasoning.trigger
-                  )
-                }
-              </Reasoning.Label>
-              {reasoning.growing !== undefined && (
-                <span className="text-muted text-xs tabular-nums">{reasoning.steps.length} 步</span>
-              )}
-              <Reasoning.Indicator />
-            </Reasoning.Trigger>
-            <Reasoning.Content>
-              {/* The raw trace (tens of KB per turn on a long run) is kept
-                  OUT of the DOM while collapsed: a thread of hundreds of
-                  turns would otherwise pin megabytes of text in the page.
-                  Mounting on expand lands on the newest step via
-                  ReasoningContent's justOpened logic. */}
-              {reasoningExpanded ? (
-                <ReasoningContent
-                  expanded
-                  reasoning={reasoning}
-                  streaming={message.status === "streaming"}
-                />
-              ) : null}
-            </Reasoning.Content>
-          </Reasoning>
-        ) : null}
-
-        {message.execution && <ExecutionTimeline steps={message.execution} timing={runTiming} />}
+        {!tight && (
+          <div className="cortex-author">
+            <CortexMark className="text-accent size-6" />
+            Cortex
+            {runTiming}
+          </div>
+        )}
+        {(reasoning || message.execution) && (
+          <div className="cortex-activity" onClickCapture={keepTraceInView}>
+            {reasoning && (
+              <Reasoning
+                className="cortex-trace"
+                autoExpand={false}
+                isExpanded={reasoningExpanded}
+                key={message.id}
+                onExpandedChange={setTraceOpen}
+                status={message.status === "streaming" ? "streaming" : "complete"}
+              >
+                <Reasoning.Trigger>
+                  <Reasoning.Loader />
+                  <Reasoning.Label>
+                    {({isStreaming}) =>
+                      isStreaming ? (
+                        <TextShimmer>{reasoning.trigger}</TextShimmer>
+                      ) : (
+                        reasoning.trigger
+                      )
+                    }
+                  </Reasoning.Label>
+                  {reasoning.growing !== undefined && (
+                    <span className="text-muted text-xs tabular-nums">{reasoning.steps.length} 步</span>
+                  )}
+                  <Reasoning.Indicator />
+                </Reasoning.Trigger>
+                <Reasoning.Content>
+                  {/* The raw trace (tens of KB per turn on a long run) is kept
+                      OUT of the DOM while collapsed: a thread of hundreds of
+                      turns would otherwise pin megabytes of text in the page.
+                      Mounting on expand lands on the newest step via
+                      ReasoningContent's justOpened logic. */}
+                  {reasoningExpanded ? (
+                    <ReasoningContent
+                      expanded
+                      reasoning={reasoning}
+                      streaming={message.status === "streaming"}
+                    />
+                  ) : null}
+                </Reasoning.Content>
+              </Reasoning>
+            )}
+            {message.execution && <ExecutionTimeline steps={message.execution} />}
+          </div>
+        )}
 
         {message.status === "streaming" ? (
           <>
@@ -524,7 +504,6 @@ function ThreadMessageInner({message, onRegenerate, onEdit, tight}: ThreadMessag
             {/* One "working" indicator per reply: only the tail streaming
                 message shows the dots (see toUiMessages `live`). */}
             {message.live ? <ChatLoader.Dots /> : null}
-            {!message.execution && runTiming}
           </>
         ) : null}
 
@@ -548,31 +527,20 @@ function ThreadMessageInner({message, onRegenerate, onEdit, tight}: ThreadMessag
           </ChatSources>
         ) : null}
         {message.fileGroup && message.fileGroup.files.length > 0 ? (
-          <div className="cortex-deliveries mt-2 min-w-0 rounded-2xl p-3">
-            <div className="mb-2 flex items-center gap-2 text-sm font-medium">
-              <span className="bg-[var(--cortex-success)] size-2 rounded-full" />
-              {message.fileGroup.label}
-            </div>
-            <div className="grid min-w-0 grid-cols-1 gap-2">
-              {message.fileGroup.files.map((file) => (
-                <DeliveryCard key={file.path} file={file} />
-              ))}
-            </div>
+          <div className="cortex-deliveries" role="group" aria-label={message.fileGroup.label}>
+            {message.fileGroup.files.map((file) => (
+              <DeliveryCard key={file.path} file={file} />
+            ))}
           </div>
         ) : null}
-        {message.status !== "streaming" ? (
-          <>
-            {!message.execution && runTiming}
-
-            {message.actions ? (
-              <MessageActions
-                text={message.markdown ?? message.text ?? ""}
-                variant={message.actions}
-                onRegenerate={onRegenerate}
-              />
-            ) : null}
-          </>
-        ) : null}
+        {tight && runTiming}
+        {message.status !== "streaming" && message.actions && (
+          <MessageActions
+            text={message.markdown ?? message.text ?? ""}
+            variant={message.actions}
+            onRegenerate={onRegenerate}
+          />
+        )}
       </ChatMessagePrimitive.Body>
     </ChatMessagePrimitive.Assistant>
   );

@@ -9,8 +9,9 @@ import {
   File as FileIcon,
   Folder as FolderIcon,
   Globe,
+  Layers,
   MagicWand,
-  Plus,
+  Paperclip,
   Shield,
   ShieldCheck,
 } from "@gravity-ui/icons";
@@ -630,7 +631,7 @@ export function ChatComposer({
             <div className="contents" onPaste={handleTokenPaste}>
             <PromptInput.Tokens>
               <PromptInput.TokenInput
-                className="min-h-16"
+                className={starters ? "min-h-20" : "min-h-14"}
                 placeholder={placeholder}
                 ref={tokenInputRef}
                 tokens={tokens}
@@ -727,7 +728,7 @@ export function ChatComposer({
                 tooltip={chatStrings.composer.attach}
                 onPress={() => fileInputRef.current?.click()}
               >
-                <Plus className="size-5" />
+                <Paperclip className="size-5" />
               </PromptInput.Action>
               <div className="flex min-w-0 items-center gap-1">
                 <Select
@@ -740,6 +741,7 @@ export function ChatComposer({
                 >
                   <Select.Trigger className="flex items-center gap-2 @max-[32rem]:size-10 @max-[32rem]:justify-center @max-[32rem]:p-0">
                     <Globe className="hidden size-4 shrink-0 @max-[32rem]:block" />
+                    {!starters && <Layers aria-hidden className="text-accent size-4 shrink-0 @max-[32rem]:hidden" />}
                     <Select.Value className="max-w-40 truncate @max-[32rem]:hidden" />
                     <Select.Indicator className="@max-[32rem]:hidden" />
                   </Select.Trigger>
@@ -806,13 +808,13 @@ export function ChatComposer({
         {!starters && <PromptInput.Footer>{chatStrings.disclaimer}</PromptInput.Footer>}
       </PromptInput>
       {starters && (
-        <div className="mt-5 flex flex-wrap justify-center gap-2 @lg:gap-3">
+        <div className="mt-4 flex flex-wrap justify-center gap-1 @lg:gap-4">
           {starters}
           <button type="button" className="cortex-shortcut" onClick={() => openPicker("/")}>
-            <MagicWand className="text-accent size-4" aria-hidden />调用技能
+            <span aria-hidden className="cortex-key">/</span>调用技能
           </button>
           <button type="button" className="cortex-shortcut" onClick={() => openPicker("@")}>
-            <FolderIcon className="size-4 text-emerald-700 dark:text-emerald-400" aria-hidden />引用文件
+            <span aria-hidden className="cortex-key">@</span>引用文件
           </button>
         </div>
       )}
