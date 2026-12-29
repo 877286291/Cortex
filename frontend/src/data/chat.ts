@@ -177,8 +177,8 @@ export const CHAT_NAV_ITEMS: readonly ChatNavItem[] = [
   {href: "/projects", icon: Folders, id: "projects", label: "项目空间"},
   {href: "/tasks", icon: ListCheck, id: "tasks", label: "任务中心"},
   {href: "/artifacts", icon: Archive, id: "artifacts", label: "成果库"},
-  {href: "/library", icon: CopyPicture, id: "library", label: "资料库"},
-  {href: "/explore", icon: Compass, id: "explore", label: "探索"},
+  {href: "/library", icon: CopyPicture, id: "library", label: "提示词模板"},
+  {href: "/explore", icon: Compass, id: "explore", label: "技能中心"},
 ] as const;
 
 /** Auto is resolved by the coordinator before sending a provider effort. */

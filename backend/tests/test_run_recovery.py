@@ -315,3 +315,141 @@ def test_restart_recovers_queue_but_does_not_repeat_started_tools(monkeypatch):
             assert not db.execute("SELECT 1 FROM jobs WHERE request IS NOT NULL").fetchone()
 
     asyncio.run(asyncio.wait_for(scenario(), 5))
+
+
+def test_paused_queue_survives_restart_and_can_stop(monkeypatch):
+    monkeypatch.setattr(config, "TASK_CONCURRENCY", 1)
+
+    async def scenario():
+        calls = []
+
+        async def source(thread, run, body):
+            calls.append(thread)
+            yield bridge.frame({"type": "RUN_FINISHED"})
+
+        identity.set_identity("alice", "Alice", True)
+        body = {"messages": [{"role": "user", "content": "完整提示词" * 70}]}
+        async with runs.scheduler(source):
+            job = runs.start("alice", "hold", "one", body, source)
+            job.control("pause")
+            await job.ready.wait()
+            assert job.status == "paused"
+            await runs.start("alice", "other", "two", body, source).worker
+        async with runs.scheduler(source):
+            job = runs.active["alice", "hold"]
+            await job.ready.wait()
+            assert job.status == "paused"
+            job.control("stop")
+            await job.worker
+            assert job.status == "cancelled"
+        assert calls == ["other"]
+        assert task_store.retry_prompt("alice", "hold", "one") == body["messages"][0]["content"]
+        assert not task_store.retry_prompt("alice", "other", "two")
+        assert not task_store.retry_prompt("bob", "hold", "one")
+        await runs.forget("alice", "hold")
+        assert not task_store.retry_prompt("alice", "hold", "one")
+
+    asyncio.run(asyncio.wait_for(scenario(), 5))
+
+
+def test_running_pause_releases_slot_and_does_not_repeat_steps(monkeypatch):
+    monkeypatch.setattr(config, "TASK_CONCURRENCY", 1)
+
+    async def scenario():
+        entered, release = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def source(thread, run, body):
+            calls.append(thread)
+            if thread == "pause":
+                entered.set()
+                await release.wait()
+                await asyncio.gather(runs.checkpoint(), runs.checkpoint())
+                calls.append("continued")
+            yield bridge.frame({"type": "RUN_FINISHED"})
+
+        identity.set_identity("alice", "Alice", True)
+        async with runs.scheduler(source):
+            job = runs.start("alice", "pause", "one", {}, source)
+            await entered.wait()
+            job.control("pause")
+            assert job.status == "pausing"
+            release.set()
+            await runs.start("alice", "next", "two", {}, source).worker
+            assert job.status == "paused"
+            assert calls == ["pause", "next"]
+            job.control("resume")
+            await job.worker
+            assert job.status == "completed"
+            assert calls == ["pause", "next", "continued"]
+
+    asyncio.run(asyncio.wait_for(scenario(), 5))
+
+
+def test_graph_pauses_before_tool_dispatch(monkeypatch, tmp_path):
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+    started, release = asyncio.Event(), asyncio.Event()
+
+    class Model(FakeMessagesListChatModel):
+        def bind_tools(self, *args, **kwargs):
+            return self
+
+        async def _agenerate(self, *args, **kwargs):
+            started.set()
+            await release.wait()
+            return await super()._agenerate(*args, **kwargs)
+
+    model = Model(responses=[AIMessage(content="", tool_calls=[
+        {"name": "write", "args": {"path": "pause.md", "content": "done"}, "id": "write1"}
+    ]), AIMessage(content="done")])
+    monkeypatch.setattr(config, "ARTIFACT_DB", tmp_path / "artifacts.db")
+    monkeypatch.setattr(coordinator.llm, "main_model", lambda: model)
+    monkeypatch.setattr(coordinator, "fire_auto_remember", lambda *_: None)
+
+    async def scenario():
+        identity.set_identity("alice", "Alice", True)
+        body = {"messages": [{"role": "user", "content": "write pause.md"}]}
+        async with runs.scheduler(coordinator.run):
+            job = runs.start("alice", "graph", "g", body, coordinator.run)
+            await started.wait()
+            job.control("pause")
+            release.set()
+            while job.status == "pausing":
+                await asyncio.sleep(.01)
+            assert job.status == "paused"
+            path = config.WORKSPACE_BASE / "alice/pause.md"
+            assert not path.exists()
+            job.control("resume")
+            await job.worker
+            assert job.status == "completed" and path.read_text() == "done"
+
+    asyncio.run(asyncio.wait_for(scenario(), 6))
+
+
+def test_task_controls_check_owner_and_run_id(monkeypatch):
+    from starlette.requests import Request
+
+    async def post(uid, action, run="current"):
+        monkeypatch.setattr(bridge, "resolve_identity", AsyncMock(return_value=(uid, uid, True)))
+        body = json.dumps({"threadId": "job", "runId": run, "action": action}).encode()
+        request = Request({"type": "http", "headers": []},
+                          AsyncMock(return_value={"type": "http.request", "body": body}))
+        return await bridge.control_task(request)
+
+    async def source(*args):
+        yield bridge.frame({"type": "RUN_STARTED"})
+        await asyncio.Event().wait()
+
+    async def scenario():
+        identity.set_identity("alice", "Alice", True)
+        async with runs.scheduler(source):
+            job = runs.start("alice", "job", "current", {"messages": [{"role": "user", "content": "draft"}]}, source)
+            await job.ready.wait()
+            assert (await post("bob", "stop")).status_code == 404
+            assert (await post("alice", "stop", "stale")).status_code == 404
+            assert not job.stopping
+            assert (await post("alice", "stop"))["status"] == "cancelled"
+            assert (await post("bob", "retry")).status_code == 404
+            assert json.loads((await post("alice", "retry")).body)["prompt"] == "draft"
+
+    asyncio.run(asyncio.wait_for(scenario(), 5))

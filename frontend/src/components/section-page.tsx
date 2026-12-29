@@ -16,12 +16,12 @@ export function SectionPage({title, description, beforeTitle, actions, compactAc
     <div className="@container h-full min-h-0 overflow-y-auto overscroll-contain">
       <div className="mx-auto w-full max-w-[1064px] px-4 pt-5 pb-16 @lg:px-8 @lg:pt-9">
         {beforeTitle && <div className="mb-5">{beforeTitle}</div>}
-        <header className="mb-5 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-2 @lg:mb-6">
-          <h1 className="text-2xl leading-tight font-semibold tracking-tight wrap-anywhere @lg:text-[28px]">
+        <header className="mb-6 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-2 @lg:mb-8">
+          <h1 className="cortex-display text-2xl wrap-anywhere @lg:text-[28px]">
             {title}
           </h1>
           {description && (
-            <div className={`text-muted col-span-full text-sm leading-6 ${actions ? "@xl:col-span-1 @xl:col-start-1" : ""}`}>
+            <div className={`text-muted col-span-full max-w-prose text-sm leading-6 ${actions ? "@xl:col-span-1 @xl:col-start-1" : ""}`}>
               {description}
             </div>
           )}

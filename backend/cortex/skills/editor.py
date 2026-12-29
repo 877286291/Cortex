@@ -4,11 +4,10 @@ All operations target the user's hidden store (``~/.cortex/skills/<uid>/``).
 """
 from __future__ import annotations
 
-import shutil
 from pathlib import Path
 from typing import Optional
 
-from . import model, store
+from . import model, store, versions
 from .market import _validate_name as market_validate
 
 
@@ -53,7 +52,7 @@ def get_my_skill_content(uid: str, name: str) -> dict:
             "body": s.body, "files": helper_files}
 
 
-def _write_my_skill(uid: str, name: str, description: str, category: Optional[str], body: str) -> model.Skill:
+def _write_my_skill(uid: str, name: str, description: str, category: Optional[str], body: str, old=None) -> model.Skill:
     """Create/overwrite SKILL.md in the hidden store (helper files untouched)."""
     desc = (description or "").strip()[:model.MAX_DESCRIPTION_CHARS] or name
     body_t = (body or "").strip()
@@ -61,14 +60,18 @@ def _write_my_skill(uid: str, name: str, description: str, category: Optional[st
         raise ValueError("技能正文不能为空")
     if len(body_t) > model.MAX_SKILL_BODY_CHARS:
         raise ValueError("技能正文过长")
-    d = store.my_skills_root(uid) / name
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "SKILL.md").write_text(_render_skill_md(name, desc, _clean_category(category), body_t), encoding="utf-8")
-    s = model.parse_skill_md((d / "SKILL.md").read_text(encoding="utf-8"), source="custom")
-    assert s is not None  # we just rendered it
+    root = store.my_skills_root(uid)
+    text = _render_skill_md(name, desc, _clean_category(category), body_t)
+    s = model.parse_skill_md(text, source="custom")
+    if not s or s.name != name:
+        raise ValueError("技能格式不正确")
+    entries = versions.read_files(root / (old or name))
+    entries["SKILL.md"] = text.encode()
+    versions.replace(root, name, entries.items(), old=old)
     return s
 
 
+@versions.serialized
 def save_my_skill(uid: str, name: str, description: str, body: str,
                   category: Optional[str] = None) -> model.Skill:
     """Create or fully overwrite one of the user's OWN skills (agent tool)."""
@@ -76,6 +79,7 @@ def save_my_skill(uid: str, name: str, description: str, body: str,
     return _write_my_skill(uid, n, description, category, body)
 
 
+@versions.serialized
 def edit_my_skill(uid: str, current: str, new_name: Optional[str], description: str,
                   category: Optional[str], body: str) -> model.Skill:
     """Edit one of the user's own skills; renames the dir (helpers included)
@@ -85,15 +89,18 @@ def edit_my_skill(uid: str, current: str, new_name: Optional[str], description: 
     if not (d / "SKILL.md").is_file():
         raise FileNotFoundError(f"你没有技能 /{n}")
     nn = market_validate(new_name or n)
-    if nn != n:
-        target = store.my_skills_root(uid) / nn
-        if target.exists():
-            raise ValueError(f"名称 /{nn} 已被占用")
-        shutil.move(str(d), str(target))
-        d = target
-    return _write_my_skill(uid, nn, description, category, body)
+    return _write_my_skill(uid, nn, description, category, body, old=n)
 
 
+@versions.serialized
+def create_my_skill(uid, name, description, category, body):
+    n = market_validate(name)
+    if store.resolve_skill(uid, n) or (store.my_skills_root(uid) / n).exists():
+        raise ValueError("技能名称已被占用")
+    return _write_my_skill(uid, n, description, category, body)
+
+
+@versions.serialized
 def upload_my_skill(uid: str, name: str, entries: list[tuple[str, bytes]]) -> model.Skill:
     """Import a skill folder into the hidden store (Explore 上传技能).
 
@@ -126,12 +133,7 @@ def upload_my_skill(uid: str, name: str, entries: list[tuple[str, bytes]]) -> mo
         raise ValueError("SKILL.md 格式不正确（需要 name/description 头部和正文）")
     if s.name != n:
         raise ValueError(f"SKILL.md 内的名称是 {s.name}，与上传名称 {n} 不一致")
-    d = store.my_skills_root(uid) / n
-    if d.exists():
-        shutil.rmtree(d, ignore_errors=True)
-    d.mkdir(parents=True, exist_ok=True)
-    for rel, data in rels:
-        target = d / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
+    if len(md_bytes) > model.MAX_SKILL_FILE_BYTES or len(dict(rels)) != len(rels):
+        raise ValueError("SKILL.md 过大或文件路径重复")
+    versions.replace(store.my_skills_root(uid), n, rels)
     return s

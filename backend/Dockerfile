@@ -36,6 +36,7 @@ RUN set -eux; \
     apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         chromium \
+        tesseract-ocr tesseract-ocr-chi-sim tesseract-ocr-eng \
         fonts-noto-cjk \
         libreoffice-writer \
         libreoffice-calc \

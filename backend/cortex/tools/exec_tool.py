@@ -13,7 +13,7 @@ from typing import Annotated
 from langchain_core.tools import InjectedToolCallId, tool
 from pydantic import Field
 
-from .. import approval, command_safety, config, identity
+from .. import approval, command_safety, identity
 from ..workspace_sandbox import WorkspaceError, exec_in_workspace
 
 
@@ -27,8 +27,7 @@ async def exec(command: Annotated[str, Field(pattern=r"\S")], timeoutMs: int = 2
     uid = identity.user_id()
     if not uid:
         raise WorkspaceError("no user identified for this request")
-    if ("exec" in config.APPROVAL_TOOLS
-            and not identity.auto_approve()
+    if (approval.requires_review("exec")
             and command_safety.is_gated("exec", {"command": command})):
         approved = await approval.wait_decision(uid, identity.thread_id(), tool_call_id, command)
         if not approved:

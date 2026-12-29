@@ -287,6 +287,8 @@ def _save_and_replace(db, uid, path, fd, name, data, source, *, expected=None, r
         current, info = _read(fd, name)
     except FileNotFoundError:
         pass
+    if identity.scheduled() and current is not None and current != data:
+        raise ArchiveError("定时任务无法直接覆盖已有文件，请使用新文件名", 409)
     if expected is not None and current != expected:
         raise ArchiveError("文件已变更，请重新读取后编辑", 409)
     previous = _latest(db, uid, path)
@@ -314,7 +316,11 @@ def write_with_id(uid, raw, data, source, expected=None) -> dict | None:
     except ArchiveError:
         # Hidden scratch files and system records are not deliverables.
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
+        if identity.scheduled():
+            with target.open("xb") as out:
+                out.write(data)
+        else:
+            target.write_bytes(data)
         return None
     with _db(uid, write=True) as db, _parent(uid, path, create=True) as (fd, name):
         if source == "upload" and not _latest(db, uid, path):

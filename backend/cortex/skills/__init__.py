@@ -53,6 +53,7 @@ from .market import (  # noqa: F401
     update_skill,
 )
 from .editor import (  # noqa: F401
+    create_my_skill,
     edit_my_skill,
     get_my_skill_content,
     save_my_skill,
@@ -64,3 +65,15 @@ from .prompt import (  # noqa: F401
     skill_prompt_section,
     sync_skill_to_workspace,
 )
+
+
+from .versions import history, rollback, serialized
+
+# Serialize changes which can replace or remove an active private package.
+publish_skill = serialized(publish_skill)
+unpublish_skill = serialized(unpublish_skill)
+delete_skill = serialized(delete_skill)
+uninstall_skill = serialized(uninstall_skill)
+update_skill = serialized(update_skill)
+restore_skill = serialized(restore_skill)
+install_skill = serialized(install_skill)

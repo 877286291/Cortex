@@ -1,10 +1,12 @@
 "use client";
 
-import {Archive, ArrowDownToLine, ArrowRotateRight, ChevronDown, Magnifier, TrashBin} from "@gravity-ui/icons";
+import {Archive, ArrowDownToLine, ArrowRotateRight, ChevronDown, TrashBin} from "@gravity-ui/icons";
 import {useAppLayout} from "@heroui-pro/react";
 import Link from "next/link";
 import {useCallback, useEffect, useMemo, useRef, useState} from "react";
 
+import {CatalogSearch} from "../components/catalog-search";
+import {SectionPage} from "../components/section-page";
 import {Snapshot, textFile} from "../components/artifact-snapshot";
 import {FileIcon} from "../components/workspace-tree/file-icon";
 import {formatBytes, isImageFile, isSheetFile} from "../components/workspace-tree/helpers";
@@ -162,21 +164,20 @@ export function ArtifactsPage() {
     && file.path.toLowerCase().includes(search.trim().toLowerCase()));
 
   return (
-    <main className="h-full overflow-y-auto">
-      <div className="mx-auto max-w-5xl px-5 py-9 sm:px-10">
-        <header className="flex flex-wrap items-center gap-3">
-          <h1 className="mr-auto text-2xl font-semibold">成果库 <span className="text-muted ml-1 text-base font-normal">{groups.length} 份文件</span></h1>
-          <label className="bg-default/60 focus-within:ring-accent flex min-w-0 items-center gap-2 rounded-xl px-3 py-2 focus-within:ring-2">
-            <Magnifier className="text-muted" />
-            <input type="search" aria-label="搜索文件名或路径" placeholder="搜索文件名或路径" value={search}
-              className="min-w-0 bg-transparent text-sm outline-none" onChange={(e) => setSearch(e.target.value)} />
-          </label>
+    <SectionPage
+      title="成果库"
+      description={rows && `共 ${groups.length} 份文件`}
+      actions={
+        <div className="flex w-full items-center gap-2">
+          <CatalogSearch label="搜索文件名或路径" query={search} onChange={setSearch} />
           <button className={iconButton} aria-label="刷新成果库" onClick={() => void reload("已刷新")}><ArrowRotateRight /></button>
-        </header>
-        <div className="border-border mt-6 flex gap-5 overflow-x-auto border-b text-sm">
+        </div>
+      }
+    >
+      <div>
+        <div className="flex gap-1 overflow-x-auto" role="group" aria-label="按文件类型筛选">
           {filters.map((label) => (
-            <button key={label} aria-pressed={filter === label} onClick={() => setFilter(label)}
-              className="text-muted aria-pressed:text-foreground aria-pressed:border-foreground shrink-0 border-b-2 border-transparent py-3 aria-pressed:font-semibold">
+            <button key={label} aria-pressed={filter === label} onClick={() => setFilter(label)} className="cortex-filter">
               {label}
             </button>
           ))}
@@ -192,7 +193,7 @@ export function ArtifactsPage() {
               : <p>Agent 写入和交付的文件会出现在这里。也可以在工作区预览中点击「保存到成果库」。</p>}
           </div>
         )}
-        <ul className="divide-border divide-y">
+        <ul className="divide-separator border-separator mt-5 divide-y border-t empty:hidden">
           {visible.map((versions) => {
             const file = versions[0];
             const name = file.path.split("/").pop()!;
@@ -218,6 +219,6 @@ export function ArtifactsPage() {
           })}
         </ul>
       </div>
-    </main>
+    </SectionPage>
   );
 }

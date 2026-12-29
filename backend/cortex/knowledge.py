@@ -6,6 +6,8 @@ import math
 import os
 import re
 import stat
+import subprocess
+import sys
 import zipfile
 from pathlib import Path
 from urllib.parse import urlencode
@@ -66,8 +68,30 @@ def _pages(data, ext):
         reader = PdfReader(io.BytesIO(data))
         if len(reader.pages) > 300:
             raise KnowledgeError("PDF 超过 300 页，请拆分后添加")
+        pages = {}
+        scans = []
+        total = 0
         for i, page in enumerate(reader.pages, 1):
-            yield i, page.extract_text()
+            text = page.extract_text().strip()
+            total += len(text)
+            if total > MAX_CHUNKS * 720:
+                raise KnowledgeError("文档过长，请拆分后添加")
+            pages[i] = text
+            if not text and page.get("/Contents") is not None:
+                scans.append(i)
+        if scans:
+            if len(scans) > 30:
+                raise KnowledgeError("扫描页超过 30 页，请拆分后添加")
+            try:
+                proc = subprocess.run(
+                    [sys.executable, str(Path(__file__).with_name("pdf_ocr.py")), json.dumps(scans)],
+                    input=data, capture_output=True, timeout=90, check=True,
+                )
+                for number, text in json.loads(proc.stdout).items():
+                    pages[int(number)] = text
+            except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                raise KnowledgeError("扫描页识别失败或超时，请检查 OCR 环境或拆分 PDF") from exc
+        yield from pages.items()
     elif ext == ".docx":
         from docx import Document
         with zipfile.ZipFile(io.BytesIO(data)) as z:
@@ -100,7 +124,7 @@ def _chunks(data, ext):
     except Exception as exc:
         raise KnowledgeError("解析失败，请检查文件格式、加密状态或 UTF-8 编码") from exc
     if not chunks:
-        raise KnowledgeError("未提取到文字，扫描件请先进行 OCR")
+        raise KnowledgeError("未提取到文字，请检查页面是否空白或扫描图像是否清晰")
     return chunks
 
 
@@ -128,7 +152,7 @@ def _vectors(texts):
         raise KnowledgeError("向量服务暂不可用，请检查配置后重试") from exc
 
 
-def index(key, path):
+def index(key, path, *, previous=None):
     try:
         _validate(path)
         with artifacts._parent(key, path) as (fd, name):
@@ -142,6 +166,13 @@ def index(key, path):
     with projects._db() as db:
         if _stamp(info) != _current(key, path):
             raise KnowledgeError("文件已更新，请重新添加")
+        if previous is not None:
+            # Never resurrect an index removed while OCR or embedding was running.
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("""SELECT 1 FROM project_docs d JOIN project_sync s USING(project,path)
+                                  WHERE d.project=? AND d.path=? AND d.stamp=? AND s.model=?""",
+                              (key, path, previous, _model())).fetchone():
+                return
         db.execute("INSERT OR REPLACE INTO project_docs VALUES(?,?,?,?,?,?)",
                    (key, path, _stamp(info) + "|" + hashlib.sha256(data).hexdigest(),
                     _model(), json.dumps(chunks, ensure_ascii=False), len(chunks)))
@@ -150,19 +181,50 @@ def index(key, path):
 
 def remove(key, path):
     with projects._db() as db:
+        db.execute("DELETE FROM project_sync WHERE project=? AND path=?", (key, path))
         db.execute("DELETE FROM project_docs WHERE project=? AND path=?", (key, path))
     return {"ok": True}
+
+
+def set_sync(key, path, enabled):
+    with projects._db() as db:
+        if enabled:
+            cursor = db.execute("""INSERT OR REPLACE INTO project_sync
+                SELECT project,path,? FROM project_docs WHERE project=? AND path=?""", (_model(), key, path))
+            if not cursor.rowcount:
+                raise KnowledgeError("请先添加文档")
+        else:
+            db.execute("DELETE FROM project_sync WHERE project=? AND path=?", (key, path))
+    return {"ok": True}
+
+
+def _refresh(key):
+    with projects._db() as db:
+        rows = db.execute("""SELECT d.path,d.stamp,d.model FROM project_docs d
+                             JOIN project_sync s USING(project,path) WHERE d.project=? AND s.model=?""",
+                          (key, _model())).fetchall()
+    failed = []
+    for row in rows:
+        path = row["path"]
+        current = _current(key, path)
+        if current and (row["stamp"].split("|")[0] != current or row["model"] != _model()):
+            try:
+                index(key, path, previous=row["stamp"])
+            except KnowledgeError:
+                failed.append(path)
+    return failed
 
 
 def listing(key):
     with projects._db() as db:
         rows = db.execute("SELECT path,stamp,model,count FROM project_docs WHERE project=? ORDER BY path",
                           (key,)).fetchall()
+        synced = {r[0] for r in db.execute("SELECT path FROM project_sync WHERE project=? AND model=?", (key, _model()))}
         docs = []
         for row in rows:
             current = _current(key, row["path"])
             matches = _matches_source(db, key, row["path"], row["stamp"], current)
-            docs.append(dict(path=row["path"], count=row["count"], missing=not current,
+            docs.append(dict(path=row["path"], autoSync=row["path"] in synced, count=row["count"], missing=not current,
                              stale=not matches or row["model"] != _model()))
     known = {doc["path"] for doc in docs}
     candidates = []
@@ -188,6 +250,7 @@ def search(key, query, limit=5):
     query = query.strip()[:500]
     if not query:
         raise KnowledgeError("请输入检索内容")
+    failed = _refresh(key)
     terms = set(_terms(query))
     degraded = False
     vector = None
@@ -227,7 +290,9 @@ def search(key, query, limit=5):
     hits.sort(key=lambda h: h["score"], reverse=True)
     selected = hits[:max(1, min(10, limit))]
     result = dict(hits=selected, degraded=degraded)
-    if complete and not degraded and documents and len(selected) == documents:
+    if failed:
+        result["syncFailed"] = failed
+    if complete and not degraded and not failed and documents and len(selected) == documents:
         result["allIndexedText"] = True
     return result
 

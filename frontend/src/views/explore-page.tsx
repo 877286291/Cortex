@@ -8,6 +8,7 @@ import {useCallback, useEffect, useMemo, useState, type ReactNode} from "react";
 import {CatalogSearch} from "../components/catalog-search";
 import {SectionPage} from "../components/section-page";
 import {SkillEditDialog} from "../components/skill-edit-dialog";
+import {SkillVersions} from "../components/skill-versions";
 import {SkillUploadDialog} from "../components/skill-upload-dialog";
 import {
   SKILL_CATEGORIES,
@@ -31,7 +32,7 @@ const SKILL_ICONS: Record<SkillCategory, typeof MagicWand> = {
   other: MagicWand,
 };
 
-type SkillAction = "publish" | "unpublish" | "install" | "uninstall" | "restore" | "delete" | "update" | "edit";
+type SkillAction = "history" | "publish" | "unpublish" | "install" | "uninstall" | "restore" | "delete" | "update" | "edit";
 
 /** Semantic button color: red = takes a skill away (下架/卸载/删除),
  * blue (accent) = makes one available (发布/安装/取回). */
@@ -47,10 +48,11 @@ function cardActions(skill: SkillInfo): {label: string; action: SkillAction}[] {
     // 一键更新: the owner re-published after this install (content changed).
     return skill.update_available
       ? [
+          {label: "版本历史", action: "history"},
           {label: "更新", action: "update"},
           {label: "卸载", action: "uninstall"},
         ]
-      : [{label: "卸载", action: "uninstall"}];
+      : [{label: "版本历史", action: "history"}, {label: "卸载", action: "uninstall"}];
   }
   if (skill.source === "shared") {
     // The publisher's own card offers 取回 (copy the published version back
@@ -71,6 +73,7 @@ function cardActions(skill: SkillInfo): {label: string; action: SkillAction}[] {
     }
     // 编辑 opens the edit dialog (skills are hidden — this is the only edit
     // surface); 删除 removes the user's own copy.
+    actions.push({label: "版本历史", action: "history"});
     actions.push({label: "编辑", action: "edit"});
     actions.push({label: "删除", action: "delete"});
     return actions;
@@ -81,6 +84,8 @@ function cardActions(skill: SkillInfo): {label: string; action: SkillAction}[] {
 export function ExplorePage() {
   const [skills, setSkills] = useState<SkillInfo[] | null>(null); // null = loading
   const [error, setError] = useState<string | null>(null);
+  const [source, setSource] = useState("all");
+  const [history, setHistory] = useState<SkillInfo | null>(null);
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState<string>("all");
   const [uploadOpen, setUploadOpen] = useState(false);
@@ -132,6 +137,12 @@ export function ExplorePage() {
   // re-fetch (the shared library, install dir and my-skills dir are re-scanned
   // per request). 编辑 is a local dialog, handled before any API call.
   const runAction = useCallback(async (skill: SkillInfo, action: SkillAction) => {
+    if (action === "history") {
+      setHistory(skill);
+      return;
+    }
+    if ((action === "delete" || action === "uninstall") &&
+        !window.confirm(`确定${action === "delete" ? "删除" : "卸载"} /${skill.name}？本地副本和版本历史将一并删除。`)) return;
     if (action === "edit") {
       setEditSkill(skill);
       return;
@@ -189,19 +200,23 @@ export function ExplorePage() {
     if (!skills) return [] as SkillInfo[];
     const q = query.trim().toLowerCase();
     return skills.filter((s) => {
+      if (source === "updates" ? !s.update_available : source !== "all" && s.source !== source) return false;
       if (activeCategory !== "all" && effectiveCategory(s.name, s.category) !== activeCategory) return false;
       return !q || [s.name, skillTitle(s.name), s.description].some((text) => text.toLowerCase().includes(q));
     });
-  }, [skills, query, activeCategory]);
+  }, [skills, query, activeCategory, source]);
 
   const loading = skills === null && !error;
 
   return (
     <SectionPage
-      title="技能市场"
+      title="技能中心"
       compactAction
-      description="选择技能开始对话，也可输入 / 搜索技能。"
+      description="管理个人技能、安装共享技能，在对话中输入 / 调用。"
       actions={
+        <div className="flex flex-wrap gap-2">
+        <button className="cortex-secondary" disabled={loading || !!error}
+          onClick={() => setEditSkill({name: "", source: "custom", description: ""})}>新建技能</button>
         <button
           className="cortex-primary"
           disabled={loading || !!error}
@@ -211,6 +226,7 @@ export function ExplorePage() {
           <ArrowUpFromLine aria-hidden className="size-4" />
           上传技能
         </button>
+        </div>
       }
     >
       {loading ? (
@@ -229,6 +245,12 @@ export function ExplorePage() {
       ) : (
         <>
           <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+            <select aria-label="技能来源" className="border-border bg-background rounded-xl border px-3 py-2 text-sm"
+              value={source} onChange={e => setSource(e.target.value)}>
+              <option value="all">全部来源</option><option value="custom">我的技能</option>
+              <option value="installed">已安装</option><option value="updates">有更新</option>
+              <option value="builtin">内置技能</option><option value="shared">共享市场</option>
+            </select>
             <CatalogSearch label="搜索技能名称或描述" query={query} onChange={setQuery} />
             {presentCategories.length > 1 && (
               <div role="group" aria-label="技能分类" className="grid w-full grid-cols-4 gap-1.5 @lg:flex @lg:w-auto @lg:flex-wrap @4xl:order-first">
@@ -263,10 +285,11 @@ export function ExplorePage() {
                 const categoryId = effectiveCategory(skill.name, skill.category);
                 const Icon = SKILL_ICONS[categoryId];
                 const title = skillTitle(skill.name);
+                const shared = skill.source === "shared";
+
                 return (
                   <li key={`${skill.source}:${skill.name}`} className="cortex-panel relative">
-                    <Link
-                      href={`/new?prompt=${encodeURIComponent(`/${skill.name} `)}`}
+                    <SkillCard skill={skill}
                       className="group focus-visible:outline-accent flex h-full flex-col gap-3 rounded-[inherit] p-5 transition-colors hover:bg-[var(--cortex-tint)]"
                     >
                       <div className={`flex items-center gap-3 ${actions.length ? "pr-7" : ""}`}>
@@ -291,7 +314,11 @@ export function ExplorePage() {
                           <span className="truncate">共享{!skill.mine && skill.publisher ? ` · 来自 ${skill.publisher}` : ""}</span>
                         )}
                       </div>
-                    </Link>
+                      {shared && <button type="button" className="cortex-secondary self-start" disabled={!!acting}
+                        onClick={() => void runAction(skill, skill.mine ? "restore" : "install")}>
+                        {skill.mine ? "取回技能" : "安装技能"}
+                      </button>}
+                    </SkillCard>
                     {actions.length > 0 && (
                       <Dropdown>
                         <Dropdown.Trigger
@@ -326,6 +353,7 @@ export function ExplorePage() {
                 className="cortex-secondary mt-3"
                 type="button"
                 onClick={() => {
+                  setSource("all");
                   setCategory("all");
                   setQuery("");
                 }}
@@ -339,6 +367,11 @@ export function ExplorePage() {
         </>
       )}
 
+      {history && <SkillVersions skill={history} close={() => setHistory(null)} restored={() => {
+        setNotice({kind: "ok", text: `已恢复 /${history.name}，恢复前的版本已保留`});
+        setHistory(null);
+        void refreshSkills();
+      }} />}
       {uploadOpen ? (
         <SkillUploadDialog
           existing={skills ?? []}
@@ -360,6 +393,11 @@ export function ExplorePage() {
       ) : null}
     </SectionPage>
   );
+}
+
+function SkillCard({skill, className, children}: {skill: SkillInfo; className: string; children: ReactNode}) {
+  if (skill.source === "shared") return <div className={className}>{children}</div>;
+  return <Link className={className} href={`/new?prompt=${encodeURIComponent(`/${skill.name} `)}`}>{children}</Link>;
 }
 
 function MarketEmpty({title, body, children}: {title: string; body: string; children?: ReactNode}) {

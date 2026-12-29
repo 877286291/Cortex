@@ -11,9 +11,11 @@ import {useEffect, useRef, useState} from "react";
 
 import {CatalogSearch} from "../components/catalog-search";
 import {SectionPage} from "../components/section-page";
-import {workspaceApi} from "../lib/api";
+import {workspaceApi, skillsApi, type SkillInfo} from "../lib/api";
 import {FILE_RESTORED} from "../lib/artifacts";
-import {artifactPage, currentProject, knowledgeApi, type Knowledge, type SearchResult, projectsApi, type Project} from "../lib/projects";
+import {CHAT_THINKING_MODES} from "../data/chat";
+import {loadModels} from "../lib/model-choice";
+import {defaultAgent, accessNames, type AgentSettings, artifactPage, currentProject, knowledgeApi, type Knowledge, type SearchResult, projectsApi, type Project} from "../lib/projects";
 import {relativeTime} from "../lib/threads";
 
 const primary = "cortex-primary";
@@ -24,8 +26,78 @@ const field = "border-border bg-background focus:border-[var(--cortex-ink)] focu
 const sectionHeading = "flex items-center gap-2 text-base font-semibold [&>svg]:text-[var(--cortex-ink)]";
 const failure = (err: unknown) => err instanceof Error ? err.message : "请求失败，请重试";
 
+function ProjectSkills({settings, change}: {settings: AgentSettings; change: (value: AgentSettings) => void}) {
+  const [items, setItems] = useState<SkillInfo[]>();
+  const [query, setQuery] = useState("");
+  const [error, setError] = useState(false);
+  const grants = settings.skillGrants;
+  useEffect(() => {
+    if (!grants || items) return;
+    let active = true;
+    skillsApi.list().then(list => {
+      if (active) setItems(list.filter(s => s.source !== "shared"));
+    }).catch(() => {if (active) setError(true);});
+    return () => {active = false;};
+  }, [grants, items]);
+  const sources = {custom: "我的", installed: "已安装", builtin: "内置", shared: "共享"};
+  const missing = grants && items ? Object.keys(grants).filter(key =>
+    !items.some(s => s.source + ":" + s.name === key)) : [];
+  const update = (key: string, value: string) => {
+    const next = {...grants};
+    if (value === "inherit" || value === "review") next[key] = value;
+    else delete next[key];
+    change({...settings, skillGrants: next});
+  };
+
+  return <div className="grid gap-3 text-sm">
+    <label className="grid gap-2">技能绑定
+      <select className={field} value={grants ? "selected" : "all"}
+        onChange={e => change({...settings, skillGrants: e.target.value === "all" ? undefined : {}})}>
+        <option value="all">使用全部可用技能</option>
+        <option value="selected">仅使用选定技能</option>
+      </select>
+    </label>
+    {grants && <>
+      <p className="text-muted text-xs leading-5">已选 {Object.keys(grants).length - missing.length} 项。未选中的技能无法调用。强制审批会在该技能运行时关闭命令自动授权。此模式下 Agent 不能编辑账号技能。</p>
+      {error && <p role="alert">技能加载失败，请关闭设置后重试。</p>}
+      {missing.map(key => <div key={key} className="flex justify-between gap-2">
+        <span className="break-all">不可用 · /{key.split(":")[1]}</span>
+        <button type="button" className="text-danger" onClick={() => update(key, "")}>移除绑定</button>
+      </div>)}
+      {items && <>
+        <input className={field} aria-label="搜索可绑定技能" placeholder="搜索技能名称或描述" value={query} onChange={e => setQuery(e.target.value)} />
+        <div className="divide-border max-h-60 divide-y overflow-y-auto">
+          {items.filter(s => (s.name + s.description).toLowerCase().includes(query.trim().toLowerCase())).map(skill => {
+            const key = skill.source + ":" + skill.name;
+            return <div key={key} className="flex flex-wrap items-center justify-between gap-2 py-2">
+              <div className="min-w-0 flex-1">
+                <p className="break-all">/{skill.name} <span className="text-muted text-xs">{sources[skill.source]}</span></p>
+                <p className="text-muted truncate text-xs" title={skill.description}>{skill.description}</p>
+              </div>
+              <select aria-label={"绑定 /" + skill.name} className="border-border bg-background rounded-lg border p-2 text-xs"
+                value={grants[key] ?? ""} onChange={e => update(key, e.target.value)}>
+                <option value="">未启用</option><option value="inherit">跟随项目权限</option><option value="review">强制命令审批</option>
+              </select>
+            </div>;
+          })}
+        </div>
+      </>}
+    </>}
+  </div>;
+}
+
 function ProjectForm({item, close, saved}: {item?: Project; close: () => void; saved: (project: Project) => void}) {
   const [name, setName] = useState(item?.name ?? "");
+  const [settings, setSettings] = useState(item?.settings ?? defaultAgent);
+  const [models, setModels] = useState<readonly string[]>([]);
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadModels(controller.signal).then(list => {
+      if (!controller.signal.aborted) setModels(list);
+    });
+    return () => controller.abort();
+  }, []);
+  const limited = settings.access === "readonly" || settings.access === "files";
   const [notes, setNotes] = useState(item?.notes ?? "");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -36,7 +108,7 @@ function ProjectForm({item, close, saved}: {item?: Project; close: () => void; s
       if (!name.trim() || saving) return;
       setSaving(true);
       try {
-        saved(await projectsApi.save(name.trim(), notes, item));
+        saved(await projectsApi.save(name.trim(), notes, item, settings));
       } catch (err) {
         setError(failure(err));
         setSaving(false);
@@ -49,6 +121,59 @@ function ProjectForm({item, close, saved}: {item?: Project; close: () => void; s
         <textarea rows={4} maxLength={6000} className={field} value={notes} placeholder="写下目标、背景或交付要求，项目内每次对话都会读取。"
           onChange={(e) => setNotes(e.target.value)} />
       </label>
+      <fieldset className="border-border grid gap-4 border-t pt-4" disabled={saving}>
+        <legend className="pr-3 text-sm font-semibold">项目 Agent</legend>
+        {!settings.role && <div className="flex flex-wrap gap-2">
+          {[
+            ["产品经理", "梳理用户需求、优先级和验收标准，指出尚未验证的假设。"],
+            ["数据分析师", "先核对数据来源和统计口径，再给出可复算的结论。"],
+            ["研发助手", "先检查现有实现和测试，再给出改动与验证结果。"],
+          ].map(([name, description]) => (
+            <button key={name} type="button" className={secondary}
+              onClick={() => setSettings({...settings, role: name + "。" + description})}>{name}</button>
+          ))}
+        </div>}
+        <label className="grid gap-2 text-sm font-medium">角色与职责
+          <textarea rows={2} maxLength={1200} className={field} value={settings.role}
+            placeholder="例如，作为数据分析师，先核对数据来源，再给出结论。"
+            onChange={e => setSettings({...settings, role: e.target.value})} />
+        </label>
+        <div className="grid gap-4 @lg:grid-cols-2">
+          <label className="grid min-w-0 gap-2 text-sm">回复语言
+            <select className={field} value={settings.language} onChange={e => setSettings({...settings, language: e.target.value})}>
+              <option value="">跟随对话</option><option>中文</option><option>English</option>
+            </select>
+          </label>
+          <label className="grid min-w-0 gap-2 text-sm">项目模型
+            <select className={field} value={settings.model} onChange={e => setSettings({...settings, model: e.target.value})}>
+              <option value="">跟随会话选择</option>
+              {models.map(m => <option key={m}>{m}</option>)}
+            </select>
+          </label>
+          <label className="grid min-w-0 gap-2 text-sm">思考模式
+            <select className={field} value={settings.thinking} onChange={e => setSettings({...settings, thinking: e.target.value as AgentSettings["thinking"]})}>
+              <option value="">跟随会话选择</option>
+              {CHAT_THINKING_MODES.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}
+            </select>
+          </label>
+          <label className="grid min-w-0 gap-2 text-sm">工具权限
+            <select className={field} value={settings.access} onChange={e => setSettings({...settings, access: e.target.value as AgentSettings["access"]})}>
+              {Object.entries(accessNames).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+            </select>
+          </label>
+        </div>
+        <p className="text-muted text-xs leading-5">{{
+          standard: "允许标准工具，命令审批跟随会话的自动授权设置。",
+          review: "关闭会话自动授权。有副作用的终端命令仍需确认，普通文件写入不受此限制。",
+          files: "允许读写项目文件、计算和检索。关闭联网工具、终端、技能和子任务。",
+          readonly: "允许读取文件、检索和联网查询。禁止 Agent 写文件、更新记忆、调用终端或委派任务。",
+        }[settings.access]} 设置适用于后续任务，不限制你手动操作工作区。</p>
+        {!limited && <label className="flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={settings.skills} onChange={e => setSettings({...settings, skills: e.target.checked})} />
+          允许使用账号技能和委派子任务
+        </label>}
+        {!limited && settings.skills && <ProjectSkills settings={settings} change={setSettings} />}
+      </fieldset>
       {error && <p role="alert" className="text-danger text-sm">{error}</p>}
       <div className="flex justify-end gap-2">
         <button type="button" className={secondary} onClick={close} disabled={saving}>取消</button>
@@ -176,7 +301,7 @@ export function ProjectPage({id}: {id: string}) {
       )}
       actions={project && (
         <div className="flex flex-wrap gap-2">
-          <button className={secondary} disabled={busy || editing} onClick={() => setEditing(true)}><Pencil />编辑</button>
+          <button className={secondary} disabled={busy || editing} onClick={() => setEditing(true)}><Pencil />项目设置</button>
           <button className={primary} disabled={busy || editing} onClick={() => void action(async () => {
             const thread = await projectsApi.createThread(id);
             router.push("/" + thread.id);
@@ -276,7 +401,12 @@ function ProjectKnowledge({id}: {id: string}) {
     };
   }, [id]);
 
-  async function perform(operation: "index" | "remove" | "search", value: string) {
+  async function perform(operation: "index" | "remove" | "search" | "sync" | "unsync", value: string) {
+    const toggle = operation === "sync" || operation === "unsync";
+    if (toggle && data) {
+      setData({...data, documents: data.documents.map(doc =>
+        doc.path === value ? {...doc, autoSync: operation === "sync"} : doc)});
+    }
     inFlight.current = true;
     const version = ++generation.current;
     setBusy(true);
@@ -286,12 +416,16 @@ function ProjectKnowledge({id}: {id: string}) {
       if (operation === "search") {
         const result = await api.search(value);
         if (version === generation.current) setResults(result);
+        const next = await api.list();
+        if (version === generation.current) setData(next);
       } else {
         await api[operation](value);
+        if (toggle) return;
         const next = await api.list();
         if (version === generation.current) setData(next);
       }
     } catch (err) {
+      if (toggle) setData(data);
       if (version === generation.current) setError(failure(err));
     } finally {
       inFlight.current = false;
@@ -307,7 +441,7 @@ function ProjectKnowledge({id}: {id: string}) {
         {data && <span className="text-muted text-xs">{data.semantic ? "语义与关键词检索" : "本地关键词检索"}</span>}
         <button className={quiet + " ml-auto"} disabled={busy} onClick={() => window.dispatchEvent(new Event(FILE_RESTORED))}><ArrowRotateRight />刷新</button>
       </div>
-      <p className="text-muted mt-2">从项目文件添加 PDF、DOCX、MD、TXT、CSV 或 JSON，供项目会话检索和引用。</p>
+      <p className="text-muted mt-2">从项目文件添加 PDF、DOCX、MD、TXT、CSV 或 JSON，供项目会话检索和引用。扫描 PDF 支持中英文识别。</p>
       {data?.semantic && <p className="text-muted mt-1">添加的文档内容和查询将发送到已配置的向量服务。</p>}
       {!!data?.candidates.length && <div className="mt-4 flex flex-col gap-2 @md:flex-row @md:items-center">
         <select className={field + " min-w-0 @md:flex-1"} aria-label="选择项目文件" value={path} onChange={e => setSelected(e.target.value)}>
@@ -322,6 +456,10 @@ function ProjectKnowledge({id}: {id: string}) {
             <FileText className="mt-0.5 shrink-0 text-[var(--cortex-ink)]" />{doc.path}
           </span>
           <span className="text-muted text-xs">{doc.missing ? "原文件已移除" : doc.stale ? "待更新" : doc.count + " 个片段"}</span>
+          <label className="inline-flex items-center gap-1 text-xs" title="检索时自动更新已修改的文档">
+            <input type="checkbox" disabled={busy} checked={doc.autoSync}
+              onChange={() => perform(doc.autoSync ? "unsync" : "sync", doc.path)} />自动更新
+          </label>
           {doc.stale && !doc.missing && <button className={quiet} disabled={busy} onClick={() => perform("index", doc.path)}>重新索引</button>}
           <button className={quiet} disabled={busy} onClick={() => perform("remove", doc.path)} title="仅移除索引，保留原文件">移除</button>
         </div>
@@ -336,6 +474,7 @@ function ProjectKnowledge({id}: {id: string}) {
       </form>}
       {busy && <p role="status" className="text-muted mt-3">处理中…</p>}
       {error && <p role="alert" className="text-danger mt-3">{error}</p>}
+      {results?.syncFailed?.length && <p role="alert">更新失败，请手动重新索引 {results.syncFailed.join("、")}</p>}
       {results?.degraded && <p className="text-muted mt-3">向量服务不可用，本次仅使用关键词检索。</p>}
       {results && !results.hits.length && <p className="text-muted mt-3">未找到匹配片段，试试其他关键词或更新索引。</p>}
       {results?.hits.map(hit => <article key={hit.path + hit.location} className="mt-4 border-l-2 border-[var(--cortex-ink)] pl-3">

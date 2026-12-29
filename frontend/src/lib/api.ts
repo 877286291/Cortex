@@ -343,7 +343,23 @@ async function skillMutate(
   if (!res.ok) throw new Error(data?.message ?? data?.error ?? `操作失败 (${res.status})`);
 }
 
+export type SkillVersion = {
+  id: string; timestamp: number; digest: string | null; name: string;
+  description: string; body: string; files: string[];
+};
+
 export const skillsApi = {
+  async versions(skill: SkillInfo): Promise<SkillVersion[]> {
+    const res = await fetch(`/agent/skills/${encodeURIComponent(skill.name)}/versions?source=${skill.source}`, {cache: "no-store"});
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.message || "读取版本失败");
+    return data.versions;
+  },
+  async rollback(skill: SkillInfo, version: string, expected: string) {
+    const params = new URLSearchParams({source: skill.source, expected});
+    const res = await fetch(`/agent/skills/${encodeURIComponent(skill.name)}/versions/${version}?${params}`, {method: "POST"});
+    if (!res.ok) throw new Error((await res.json()).message || "恢复失败");
+  },
   /** Builtin + custom + shared skills — feeds the composer's `/` menu and the Explore page. */
   async list(): Promise<SkillInfo[]> {
     const res = await fetch("/agent/skills");
@@ -395,7 +411,7 @@ export const skillsApi = {
   /** Edit the user's own skill; `newName` renames it when different. */
   async save(
     name: string,
-    payload: {newName?: string; description: string; category: string; body: string},
+    payload: {create?: boolean; newName?: string; description: string; category: string; body: string},
   ): Promise<void> {
     const res = await fetch(`/agent/skills/${encodeURIComponent(name)}`, {
       method: "PUT",

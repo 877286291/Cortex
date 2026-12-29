@@ -1,4 +1,28 @@
+import type {ThinkingMode} from "../data/chat";
+
+export const accessNames = {
+  standard: "标准权限",
+  review: "强制命令审批",
+  files: "项目文件处理",
+  readonly: "只读分析",
+};
+
+export type AgentSettings = {
+  role: string;
+  language: string;
+  model: string;
+  thinking: ThinkingMode | "";
+  access: keyof typeof accessNames;
+  skills: boolean;
+  skillGrants?: Record<string, "inherit" | "review">;
+};
+
+export const defaultAgent: AgentSettings = {
+  role: "", language: "", model: "", thinking: "", access: "standard", skills: true,
+};
+
 export type Project = {
+  settings: AgentSettings;
   id: string;
   name: string;
   notes: string;
@@ -39,13 +63,13 @@ async function request<T>(path: string, method = "GET", body?: unknown): Promise
 export const projectsApi = {
   list: () => request<Project[]>(""),
   get: (id: string) => request<Project>("/" + id),
-  save: (name: string, notes: string, project?: Project) =>
-    request<Project>(project ? "/" + project.id : "", project ? "PUT" : "POST", {name, notes, archived: project?.archived ?? false}),
+  save: (name: string, notes: string, project?: Project, settings?: AgentSettings) =>
+    request<Project>(project ? "/" + project.id : "", project ? "PUT" : "POST", {name, notes, settings, archived: project?.archived ?? false}),
   createThread: (id: string) => request<{id: string}>("/" + id + "/threads", "POST"),
 };
 
 export type Knowledge = {
-  documents: {path: string; count: number; stale: boolean; missing: boolean}[];
+  documents: {path: string; count: number; autoSync: boolean; stale: boolean; missing: boolean}[];
   candidates: string[];
   semantic: boolean;
 };
@@ -53,12 +77,15 @@ export type Knowledge = {
 export type SearchResult = {
   hits: {path: string; location: string; text: string; url: string}[];
   degraded: boolean;
+  syncFailed?: string[];
 };
 
 export function knowledgeApi(id: string) {
   const base = "/" + id + "/knowledge";
   return {
     list: () => request<Knowledge>(base),
+    sync: (path: string) => request(base + "/sync", "PUT", {path, enabled: true}),
+    unsync: (path: string) => request(base + "/sync", "PUT", {path, enabled: false}),
     index: (path: string) => request(base, "POST", {path}),
     remove: (path: string) => request(base, "DELETE", {path}),
     search: (query: string) => request<SearchResult>(base + "/search", "POST", {query}),

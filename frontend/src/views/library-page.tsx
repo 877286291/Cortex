@@ -36,16 +36,16 @@ export function LibraryPage({basePath = ""}: LibraryPageProps) {
       actions={<CatalogSearch label="搜索模板或标签" query={query} onChange={setQuery} />}
     >
       {items.length ? (
-        <ul className="cortex-panel divide-border divide-y overflow-hidden">
+        <ul className="divide-separator border-separator divide-y border-y">
           {items.map((item) => {
             const Icon = TEMPLATE_ICONS[item.id] ?? FileText;
             return (
               <li key={item.id}>
                 <Link
-                  className="group hover:bg-[var(--cortex-tint)] focus-visible:outline-accent flex items-start gap-3 p-4 outline-offset-[-3px] transition-colors @lg:items-center @lg:gap-4 @lg:px-6 @lg:py-5"
+                  className="group hover:bg-surface-secondary focus-visible:outline-accent flex items-start gap-3 py-4 outline-offset-[-3px] transition-colors @lg:items-center @lg:gap-4 @lg:px-3 @lg:py-5"
                   href={`${basePath}/new?prompt=${encodeURIComponent(item.prompt)}`}
                 >
-                  <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-[var(--cortex-tint)] text-[var(--cortex-ink)] @lg:size-10">
+                  <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-surface-secondary text-muted group-hover:text-accent @lg:size-10">
                     <Icon aria-hidden className="size-5" />
                   </span>
                   <div className="flex min-w-0 flex-1 flex-col gap-2 @3xl:flex-row @3xl:items-center @3xl:gap-5">
@@ -55,7 +55,7 @@ export function LibraryPage({basePath = ""}: LibraryPageProps) {
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5 text-xs">
                       {item.tags.map((tag) => (
-                        <span key={tag} className="bg-default/60 text-muted rounded-md px-2 py-1">{tag}</span>
+                        <span key={tag} className="text-muted rounded-md bg-surface-secondary px-2 py-1">{tag}</span>
                       ))}
                       <span className="text-muted ml-auto @3xl:ml-4 @3xl:w-14 @3xl:text-right">{item.updatedAt}</span>
                     </div>

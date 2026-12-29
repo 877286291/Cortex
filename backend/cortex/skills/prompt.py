@@ -9,6 +9,7 @@ skill ships helper files (mirrored into the workspace by
 from __future__ import annotations
 
 import os
+import shutil
 from pathlib import Path
 from typing import Optional
 
@@ -75,12 +76,19 @@ def sync_skill_to_workspace(uid: str, skill: model.Skill) -> Optional[tuple[str,
 
         src_files = dict(_skill_dir_files(src))
         helpers = sorted(rel for rel in src_files if rel != "SKILL.md")
-        if not helpers:
-            return None
         dst = files.workspace_root(identity.workspace_id() if identity.project() else uid) / model.WS_SKILLS_DIRNAME / skill.name
+        if dst.parent.is_symlink() or dst.is_symlink():
+            return None
+        if not helpers:
+            if dst.is_dir():
+                shutil.rmtree(dst)
+            return None
         dst.mkdir(parents=True, exist_ok=True)
         # prune stale files (skill edited / re-uploaded since the last sync)
         for f in sorted(dst.rglob("*")):
+            if f.is_symlink():
+                f.unlink()
+                continue
             if not f.is_file():
                 continue
             try:

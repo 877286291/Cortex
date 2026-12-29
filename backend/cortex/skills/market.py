@@ -135,7 +135,8 @@ def install_skill(uid: str, name: str) -> Optional[model.Skill]:
     if not src.is_dir() or not (src / "SKILL.md").is_file():
         raise FileNotFoundError(f"共享技能 /{n} 不存在")
     dst = store.installed_root(uid) / n
-    _copy_skill_dir(src, dst)
+    from . import versions
+    versions.replace(dst.parent, n, versions.read_files(src).items())
     return store.installed_skills(uid).get(n)
 
 
@@ -146,7 +147,8 @@ def uninstall_skill(uid: str, name: str) -> None:
     dst = store.installed_root(uid) / n
     if not dst.is_dir() or not (dst / "SKILL.md").is_file():
         raise FileNotFoundError(f"你还没有安装技能 /{n}")
-    shutil.rmtree(dst, ignore_errors=True)
+    shutil.rmtree(dst)
+    shutil.rmtree(dst.parent / ".versions" / n, ignore_errors=True)
     _drop_workspace_copy(uid, n)
 
 
@@ -162,19 +164,6 @@ def _skill_dir_files(d: Path) -> list[tuple[str, bytes]]:
     return out
 
 
-def _dir_signature(d: Path) -> tuple | None:
-    """(count, total_size, sorted (relpath, mtime_ns, size) tuples) of a skill
-    dir's files (meta and symlinks excluded); None on any stat/read failure."""
-    try:
-        entries = []
-        for f in _skill_files(d):
-            st = f.stat()
-            entries.append((f.relative_to(d).as_posix(), st.st_mtime_ns, st.st_size))
-        return (len(entries), sum(e[2] for e in entries), tuple(entries))
-    except OSError:
-        return None
-
-
 def has_skill_update(uid: str, name: str) -> bool:
     """True when the user's INSTALLED copy differs from the current published
     version (content-based) — i.e. the owner re-published after the install."""
@@ -182,13 +171,6 @@ def has_skill_update(uid: str, name: str) -> bool:
     src = store.shared_dir() / n
     dst = store.installed_root(uid) / n
     if not (src / "SKILL.md").is_file() or not (dst / "SKILL.md").is_file():
-        return False
-    # Fast path: stat metadata only (mtime/size per file). A re-publish is a
-    # fresh copy with new mtimes, so a metadata match means an identical
-    # copy; only on a mismatch fall back to the full byte comparison. This
-    # runs for EVERY installed skill on each GET /agent/skills — which the
-    # composer re-fetches on mount and after every finished run.
-    if _dir_signature(src) == _dir_signature(dst):
         return False
     return _skill_dir_files(src) != _skill_dir_files(dst)
 
@@ -203,7 +185,8 @@ def update_skill(uid: str, name: str) -> Optional[model.Skill]:
         raise FileNotFoundError(f"共享技能 /{n} 不存在（可能已下架）")
     if not (dst / "SKILL.md").is_file():
         raise FileNotFoundError(f"你还没有安装技能 /{n}")
-    _copy_skill_dir(src, dst)
+    from . import versions
+    versions.replace(dst.parent, n, versions.read_files(src).items())
     return store.installed_skills(uid).get(n)
 
 
@@ -220,7 +203,8 @@ def restore_skill(uid: str, name: str) -> Optional[model.Skill]:
         raise FileNotFoundError(f"共享技能 /{n} 不存在")
     _assert_owner(src, uid, "取回")
     dst = store.my_skills_root(uid) / n
-    _copy_skill_dir(src, dst)
+    from . import versions
+    versions.replace(dst.parent, n, versions.read_files(src).items())
     return store.user_skills(uid).get(n)
 
 
@@ -235,7 +219,8 @@ def delete_skill(uid: str, name: str) -> None:
     dst = store.my_skills_root(uid) / n
     if not dst.is_dir() or not (dst / "SKILL.md").is_file():
         raise FileNotFoundError(f"你没有技能 /{n}")
-    shutil.rmtree(dst, ignore_errors=True)
+    shutil.rmtree(dst)
+    shutil.rmtree(dst.parent / ".versions" / n, ignore_errors=True)
     _drop_workspace_copy(uid, n)
 
 

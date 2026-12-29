@@ -22,6 +22,7 @@ import {CortexMark} from "./cortex-mark";
 
 import {CHAT_NAV_ITEMS} from "../data/chat";
 import {resolveChatActivePage} from "../data/chat";
+import {threadProject} from "../lib/projects";
 import {useCortex} from "../lib/cortex-context";
 import {chatStrings} from "../i18n/strings";
 
@@ -188,7 +189,7 @@ function SidebarContents({
 
   const confirmClear = () => {
     clearThreads();
-    if (activePage.kind === "thread") router.push(`${basePath}/new`);
+    if (activePage.kind === "thread" && !threadProject(activePage.threadId)) router.push(`${basePath}/new`);
     setClearOpen(false);
   };
 

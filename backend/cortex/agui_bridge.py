@@ -330,6 +330,33 @@ async def tasks_list(request: Request):
     return JSONResponse({"tasks": tasks}, headers={"Cache-Control": "no-store"})
 
 
+@router.post("/agent/tasks/control")
+async def control_task(request: Request):
+    ident = await resolve_identity(request)
+    if not ident:
+        return _unauthorized()
+    body = _parse_envelope(await request.body())
+    thread, run, action = (body.get(k) for k in ("threadId", "runId", "action"))
+    if not all(isinstance(v, str) and v for v in (thread, run, action)):
+        return JSONResponse({"message": "任务参数无效"}, status_code=400)
+    uid = ident[0]
+    if action == "retry":
+        prompt = await asyncio.to_thread(task_store.retry_prompt, uid, thread, run)
+        if prompt:
+            return JSONResponse({"prompt": prompt}, headers={"Cache-Control": "private, no-store"})
+        return JSONResponse({"message": "没有可恢复的任务指令"}, status_code=404)
+    live = background_runs.active.get((uid, thread))
+    if not live or live.run_id != run:
+        return JSONResponse({"message": "任务已结束或不存在"}, status_code=404)
+    try:
+        live.control(action)
+    except ValueError as exc:
+        return JSONResponse({"message": str(exc)}, status_code=409)
+    if action == "stop" and live.worker:
+        await asyncio.shield(live.worker)
+    return live.summary()
+
+
 @router.post("/agent/tasks/read")
 async def mark_task_read(request: Request):
     ident = await resolve_identity(request)
@@ -365,7 +392,8 @@ async def skills_list(request: Request):
         shared = await asyncio.to_thread(skills.shared_skills)
     except Exception:  # noqa: BLE001 - fall back to builtins only
         items, shared = list(skills.builtin_skills().values()), {}
-    return JSONResponse({"skills": [_skill_item(s, uid, shared) for s in items[:50]]})
+    catalog = await asyncio.to_thread(lambda: [_skill_item(s, uid, shared) for s in items])
+    return JSONResponse({"skills": catalog}, headers={"Cache-Control": "private, no-store"})
 
 
 async def _skill_mutation(fn, uid: str, name: str, *args):
@@ -491,10 +519,10 @@ async def skill_edit(name: str, request: Request):
     if not isinstance(payload, dict):
         return JSONResponse({"error": "invalid", "message": "请求体必须是 JSON 对象"}, status_code=400)
     return await _skill_mutation(
-        skills.edit_my_skill,
+        skills.create_my_skill if payload.get("create") is True else skills.edit_my_skill,
         uid,
         name,
-        payload.get("name") or name,
+        *([] if payload.get("create") is True else [payload.get("name") or name]),
         str(payload.get("description", "")),
         payload.get("category") if isinstance(payload.get("category"), str) else None,
         str(payload.get("body", "")),
@@ -526,3 +554,23 @@ async def skill_upload(
     except (ValueError, OSError) as e:
         return JSONResponse({"error": "invalid", "message": str(e) or "上传失败"}, status_code=400)
     return JSONResponse({"ok": True, "name": s.name, "description": s.description})
+
+
+@router.get("/agent/skills/{name}/versions")
+async def skill_versions(name: str, request: Request, source: str = "custom"):
+    ident = await resolve_identity(request)
+    if not ident:
+        return _unauthorized()
+    try:
+        rows = await asyncio.to_thread(skills.history, ident[0], name, source)
+        return JSONResponse({"versions": rows}, headers={"Cache-Control": "private, no-store"})
+    except (ValueError, OSError) as exc:
+        return JSONResponse({"message": str(exc)}, status_code=404)
+
+
+@router.post("/agent/skills/{name}/versions/{version}")
+async def skill_rollback(name: str, version: str, request: Request, expected: str, source: str = "custom"):
+    ident = await resolve_identity(request)
+    if not ident:
+        return _unauthorized()
+    return await _skill_mutation(skills.rollback, ident[0], name, source, version, expected)

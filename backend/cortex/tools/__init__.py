@@ -46,9 +46,25 @@ COORDINATOR_TOOLS = [
 
 def coordinator_tools():
     """Keep the registered tool set and the model's schemas in sync."""
-    if identity.project():
-        return COORDINATOR_TOOLS
-    return [tool for tool in COORDINATOR_TOOLS if tool is not project_search]
+    if not identity.project():
+        return [tool for tool in COORDINATOR_TOOLS if tool is not project_search]
+    settings = identity.agent_settings()
+    tools = COORDINATOR_TOOLS
+    access = settings.get("access")
+    if access == "readonly":
+        from ..agents.turn_check import scoped_tools
+        tools = scoped_tools(tools, True)
+    if access == "files":
+        allowed = {"read", "write", "edit", "grep", "glob", "calculator", "date", "unit",
+                   "project_search", "conversation_search", "askUserQuestion", "present_files"}
+        tools = [t for t in tools if t.name in allowed]
+    if settings.get("skillGrants") is not None:
+        # Selected skills can run, but cannot rewrite the account's skill library.
+        tools = [t for t in tools if t.name not in {"get_skill", "save_skill"}]
+    if access == "readonly" or not settings.get("skills", True):
+        tools = [t for t in tools if t.name not in {"list_skills", "get_skill", "save_skill",
+                                                  "subtasks", "researchTask", "planTask"}]
+    return tools
 
 
 __all__ = [

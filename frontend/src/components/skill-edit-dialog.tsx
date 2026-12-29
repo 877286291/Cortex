@@ -31,7 +31,7 @@ interface SkillEditDialogProps {
 }
 
 export function SkillEditDialog({skill, existing, onClosed, onSaved}: SkillEditDialogProps) {
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!!skill.name);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [name, setName] = useState(skill.name);
   const [description, setDescription] = useState("");
@@ -41,6 +41,7 @@ export function SkillEditDialog({skill, existing, onClosed, onSaved}: SkillEditD
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
+    if (!skill.name) return;
     let cancelled = false;
     skillsApi
       .get(skill.name)
@@ -83,7 +84,8 @@ export function SkillEditDialog({skill, existing, onClosed, onSaved}: SkillEditD
     setError(null);
     try {
       const desc = description.trim().replace(/\s*\n\s*/g, " ").replace(/^["']|["']$/g, "");
-      await skillsApi.save(skill.name, {
+      await skillsApi.save(skill.name || trimmedName, {
+        create: !skill.name,
         newName: trimmedName,
         description: desc,
         category,
@@ -112,7 +114,7 @@ export function SkillEditDialog({skill, existing, onClosed, onSaved}: SkillEditD
             <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-[var(--cortex-tint)] text-[var(--cortex-ink)]">
               <Pencil className="size-4" />
             </span>
-            <Modal.Heading>编辑技能</Modal.Heading>
+            <Modal.Heading>{skill.name ? "编辑技能" : "新建技能"}</Modal.Heading>
             <span className="flex-1" />
             <Modal.CloseTrigger isDisabled={busy} />
           </Modal.Header>
@@ -150,9 +152,9 @@ export function SkillEditDialog({skill, existing, onClosed, onSaved}: SkillEditD
                       <p className="text-warning mt-1.5 text-xs">
                         已有技能 /{renameClash.name}，保存会重命名到已被占用的名称
                       </p>
-                    ) : trimmedName !== skill.name ? (
+                    ) : skill.name && trimmedName !== skill.name ? (
                       <p className="text-muted mt-1.5 text-xs">
-                        重命名后新的调用命令是 /{trimmedName}（旧名 /{skill.name} 失效）
+                        重命名后新的调用命令是 /{trimmedName}，项目需重新绑定（旧名 /{skill.name} 失效）
                       </p>
                     ) : null}
                   </div>

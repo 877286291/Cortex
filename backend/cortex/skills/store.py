@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Optional
 
 from . import model
-from .. import config, files
+from .. import config, files, identity
 
 _UID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
@@ -21,7 +21,7 @@ _UID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 def my_skills_root(uid: str) -> Path:
     """The user's hidden dir of OWN skills (``~/.cortex/skills/<uid>/``)."""
     u = (uid or "").strip()
-    if not _UID_RE.fullmatch(u):
+    if u in {".", ".."} or not _UID_RE.fullmatch(u):
         raise ValueError("invalid user id")
     return config.MY_SKILLS_DIR / u
 
@@ -112,7 +112,7 @@ def _scan_skill_dirs(skills_dir: Path, source: str, limit: int) -> dict[str, mod
 def installed_root(uid: str) -> Path:
     """The user's hidden install dir (``~/.cortex/installed_skills/<uid>/``)."""
     u = (uid or "").strip()
-    if not _UID_RE.fullmatch(u):
+    if u in {".", ".."} or not _UID_RE.fullmatch(u):
         raise ValueError("invalid user id")
     return config.INSTALLED_SKILLS_DIR / u
 
@@ -178,6 +178,16 @@ def shared_skills() -> dict[str, model.Skill]:
     return out
 
 
+def grant(skill: model.Skill) -> str | None:
+    settings = identity.agent_settings()
+    if not settings.get("skills", True) or settings.get("access") in {"files", "readonly"}:
+        return None
+    grants = settings.get("skillGrants")
+    if grants is None:
+        return "inherit"
+    return grants.get(f"{skill.source}:{skill.name}")
+
+
 def available_skills(uid: str) -> list[model.Skill]:
     """Invocable skills in precedence order, without scanning the marketplace."""
     builtin = model.builtin_skills()
@@ -196,7 +206,7 @@ def available_skills(uid: str) -> list[model.Skill]:
     for n in sorted(installed):
         if n not in builtin and n not in custom and len(merged) < model.MAX_LIST_ITEMS:
             merged.append(installed[n])
-    return merged
+    return [s for s in merged if grant(s)]
 
 
 def list_skills(uid: str) -> list[model.Skill]:
@@ -214,6 +224,11 @@ def list_skills(uid: str) -> list[model.Skill]:
 
 
 def resolve_skill(uid: str, name: str) -> Optional[model.Skill]:
+    skill = _resolve(uid, name)
+    return skill if skill and grant(skill) else None
+
+
+def _resolve(uid: str, name: str) -> Optional[model.Skill]:
     """Resolve a skill by name: builtin > the user's custom copy > installed.
 
     Names are case-sensitive, but a case-insensitive match is tried as a

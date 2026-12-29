@@ -17,10 +17,12 @@ import {
 } from "@gravity-ui/icons";
 import {ListBox, Select} from "@heroui/react";
 import {PromptInput, TokenFieldValue, usePromptInputTokens} from "@heroui-pro/react";
-import {useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ClipboardEvent, type DragEvent} from "react";
+import {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type DragEvent} from "react";
 
 import {CHAT_THINKING_MODES, type ThinkingMode} from "../data/chat";
 import {chatStrings} from "../i18n/strings";
+import {usePathname} from "next/navigation";
+import {accessNames, projectAt, projectsApi, type Project} from "../lib/projects";
 import {getAutoApprove, setAutoApprove} from "../lib/auto-approve";
 import {getModelChoice, loadModels, setModelChoice} from "../lib/model-choice";
 import {getThinkingMode, setThinkingMode} from "../lib/thinking-choice";
@@ -198,6 +200,8 @@ export interface ChatComposerProps {
   onStop: () => void;
 }
 
+const NO_SKILLS: SkillInfo[] = [];
+
 export function ChatComposer({
   className,
   starters,
@@ -214,6 +218,19 @@ export function ChatComposer({
   const [isFileDragging, setIsFileDragging] = useState(false);
   // "自动授权" toggle: persisted per browser (localStorage), hydrated after
   // mount (SSR-safe) and shared with the chat hook via the same store.
+  const path = usePathname();
+  const projectId = projectAt(path);
+  const [project, setProject] = useState<Project>();
+  useEffect(() => {
+    if (!projectId) return;
+    let active = true;
+    projectsApi.get(projectId).then(item => {
+      if (active) setProject(item);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [projectId, path]);
+  const policy = project?.id === projectId ? project?.settings : undefined;
+  const restrict = policy && policy.access !== "standard";
   const autoApprove = useSyncExternalStore(subscribePreferences, getAutoApprove, () => false);
   const toggleAutoApprove = useCallback(() => {
     setAutoApprove(!getAutoApprove());
@@ -240,14 +257,21 @@ export function ChatComposer({
   // Thinking picker: "off" or an effort level. Rides along with every run
   // (the chat hook reads the same store at send time, see lib/thinking-choice).
   // Hydrated after mount (SSR-safe), like the model picker.
-  const thinking = useSyncExternalStore<ThinkingMode>(subscribePreferences, getThinkingMode, () => "auto");
+  const preference = useSyncExternalStore<ThinkingMode>(subscribePreferences, getThinkingMode, () => "auto");
+  const thinking = policy?.thinking || preference;
   const changeThinking = useCallback((mode: ThinkingMode) => {
     setThinkingMode(mode);
     window.dispatchEvent(new Event(PREFERENCE_CHANGED));
   }, []);
   // Slash menus: `/` = skills, `@` = workspace files. Fetched lists + the
   // token-field state that tracks the active trigger, query, and inserts chips.
-  const [skills, setSkills] = useState<SkillInfo[]>([]);
+  const [availableSkills, setSkills] = useState<SkillInfo[]>([]);
+  const skills = useMemo(() => {
+    if (projectId && !policy) return NO_SKILLS;
+    if (policy && (!policy.skills || policy.access === "files" || policy.access === "readonly")) return NO_SKILLS;
+    const grants = policy?.skillGrants;
+    return grants ? availableSkills.filter(s => grants[s.source + ":" + s.name]) : availableSkills;
+  }, [policy, projectId, availableSkills]);
   const {entries, refresh: loadFiles} = useWorkspaceEntries();
   const files = entries.slice(0, 500);
   // allowsSpaces: workspace folder names contain spaces — without it the @
@@ -733,9 +757,9 @@ export function ChatComposer({
               <div className="flex min-w-0 items-center gap-1">
                 <Select
                   aria-label={chatStrings.composer.model}
-                  selectedKey={model}
+                  selectedKey={policy?.model || model}
                   onSelectionChange={(key) => changeModel(String(key))}
-                  isDisabled={isGenerating || disabled || !models.length}
+                  isDisabled={isGenerating || disabled || !models.length || !!policy?.model}
                   placeholder="默认模型"
                   variant="secondary"
                 >
@@ -761,7 +785,7 @@ export function ChatComposer({
                     aria-label={chatStrings.composer.thinking}
                     selectedKey={thinking}
                     onSelectionChange={(key) => changeThinking(String(key) as ThinkingMode)}
-                    isDisabled={isGenerating || disabled}
+                    isDisabled={isGenerating || disabled || !!policy?.thinking}
                     variant="secondary"
                   >
                     <Select.Trigger className="flex items-center gap-2 @max-[32rem]:size-10 @max-[32rem]:justify-center @max-[32rem]:p-0">
@@ -789,7 +813,7 @@ export function ChatComposer({
                   </Select>
                 </div>
               </div>
-              <PromptInput.Action
+              {restrict ? <span className="text-muted min-w-0 text-xs leading-tight" title={accessNames[policy.access]}>{accessNames[policy.access]}</span> : <PromptInput.Action
                 aria-label={autoApprove ? chatStrings.composer.autoApproveOn : chatStrings.composer.autoApprove}
                 // Red while ON: auto-approve lets side-effect commands run
                 // unattended — the color is the standing warning to the user.
@@ -798,7 +822,7 @@ export function ChatComposer({
                 onPress={toggleAutoApprove}
               >
                 {autoApprove ? <ShieldCheck className="size-4" /> : <Shield className="size-4" />}
-              </PromptInput.Action>
+              </PromptInput.Action>}
             </PromptInput.ToolbarStart>
             <PromptInput.ToolbarEnd>
               <PromptInput.Send className="cortex-send" aria-label={sendLabel} isDisabled={!canSend} />

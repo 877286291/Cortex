@@ -46,6 +46,15 @@ def build_prompt() -> str:
             "没有匹配时明确说明。",
             f"用户维护的项目说明：{project['notes']}",
         ])
+        settings = identity.agent_settings()
+        if settings.get("role"):
+            context.append("项目角色与职责：" + settings["role"])
+        if settings.get("language"):
+            context.append("默认回复语言：" + settings["language"])
+        if settings.get("access") == "readonly":
+            context.append("项目为只读模式，不修改文件、记忆或清单，无法操作时解释原因。")
+        if settings.get("access") == "files":
+            context.append("项目仅允许本地文件处理与检索，不调用联网、终端或委派工具。")
     if facts := stores.read_facts_sync(identity.workspace_id()):
         context.append("已知信息（无需重复询问）：" + "、".join(
             f"{f['key']}={f['value']}" for f in facts))

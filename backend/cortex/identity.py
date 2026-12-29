@@ -36,6 +36,10 @@ def project() -> dict | None:
     return _project.get()
 
 
+def agent_settings() -> dict:
+    return (project() or {}).get("settings", {})
+
+
 def workspace_id() -> str:
     scope = project()
     return scope["id"] if scope else user_id()
@@ -44,6 +48,17 @@ def workspace_id() -> str:
 def set_identity(user_id: str, name: str, authenticated: bool = False) -> None:
     set_project(None)
     _current.set(Identity(user_id, name, authenticated))
+
+
+_scheduled = contextvars.ContextVar("scheduled_run", default=False)
+
+
+def set_scheduled(value: bool) -> None:
+    _scheduled.set(value)
+
+
+def scheduled() -> bool:
+    return _scheduled.get()
 
 
 _thread_id: contextvars.ContextVar[str] = contextvars.ContextVar("cortex_thread_id", default="")

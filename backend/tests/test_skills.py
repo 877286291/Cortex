@@ -758,3 +758,80 @@ def test_uninstall_skill_removes_workspace_copy(shared_env):
     assert (base / "a.md").is_file()
     S.uninstall_skill("u2", "team-skill")
     assert not base.exists()
+
+
+def test_restore_private_package_after_rename_and_prevent_lost_update(shared_env):
+    _, _, _, ms = shared_env
+    S.upload_my_skill("u1", "demo", [
+        ("SKILL.md", _skill_md("demo", body="v1").encode()), ("refs/a.txt", b"old")])
+    with pytest.raises(ValueError):
+        S.edit_my_skill("u1", "demo", "renamed", "desc", None, "")
+    assert S.get_my_skill_content("u1", "demo")["body"] == "v1"
+    S.edit_my_skill("u1", "demo", "renamed", "desc", None, "v2")
+    current, old = S.history("u1", "renamed", "custom")
+    assert old["name"] == "demo" and current["body"] == "v2"
+    with pytest.raises(FileNotFoundError):
+        S.history("u2", "renamed", "custom")
+    S.upload_my_skill("u1", "renamed", [("SKILL.md", _skill_md("renamed", body="v3").encode())])
+    with pytest.raises(ValueError, match="已更新"):
+        S.rollback("u1", "renamed", "custom", old["id"], current["digest"])
+    latest = S.history("u1", "renamed", "custom")[0]
+    S.rollback("u1", "renamed", "custom", old["id"], latest["digest"])
+    assert S.resolve_skill("u1", "renamed").body == "v1"
+    assert (ms["u1"] / "renamed/refs/a.txt").read_bytes() == b"old"
+    assert S.history("u1", "renamed", "custom")[1]["body"] == "v3"
+    assert S.resolve_skill("u1", "demo") is None
+
+
+def test_installed_rollback_keeps_shared_unchanged(shared_env):
+    _, _, installed, ms = shared_env
+    _seed(ms["u1"], "weekly", body="before", helper=("template.txt", "one"))
+    S.publish_skill("u1", "weekly", "Author")
+    S.install_skill("u2", "weekly")
+    _seed(ms["u1"], "weekly", body="after", helper=("template.txt", "two"))
+    S.publish_skill("u1", "weekly", "Author")
+    S.update_skill("u2", "weekly")
+    current, old = S.history("u2", "weekly", "installed")
+    S.rollback("u2", "weekly", "installed", old["id"], current["digest"])
+    assert (installed / "u2/weekly/template.txt").read_text() == "one"
+    assert S.has_skill_update("u2", "weekly")
+    assert S.shared_skills()["weekly"].body == "after"
+    S.uninstall_skill("u2", "weekly")
+    S.install_skill("u2", "weekly")
+    assert len(S.history("u2", "weekly", "installed")) == 1
+
+
+def test_version_retention_and_duplicate_creation(shared_env):
+    S.create_my_skill("u1", "demo", "desc", None, "initial")
+    with pytest.raises(ValueError):
+        S.create_my_skill("u1", "demo", "desc", None, "overwrite")
+    for i in range(23):
+        S.save_my_skill("u1", "demo", "desc", str(i))
+    rows = S.history("u1", "demo", "custom")
+    assert len(rows) == 21 and rows[-1]["body"] == "2"
+
+
+def test_restore_body_only_drops_previous_workspace_helpers(shared_env):
+    _, ws, _, _ = shared_env
+    S.save_my_skill("u1", "demo", "desc", "body")
+    S.upload_my_skill("u1", "demo", [
+        ("SKILL.md", _skill_md("demo", body="with script").encode()), ("old.py", b"old")])
+    S.skill_prompt_section("u1", "/demo")
+    helper = ws["u1"] / S.WS_SKILLS_DIRNAME / "demo/old.py"
+    assert helper.exists()
+    current, old = S.history("u1", "demo", "custom")
+    S.rollback("u1", "demo", "custom", old["id"], current["digest"])
+    S.skill_prompt_section("u1", "/demo")
+    assert not helper.exists()
+
+
+def test_catalog_includes_installed_skills_after_fifty_custom_entries(shared_env):
+    _, _, _, ms = shared_env
+    for i in range(50):
+        _seed(ms["u2"], f"demo-{i}")
+    _seed(ms["u1"], "weekly")
+    S.publish_skill("u1", "weekly", "author")
+    S.install_skill("u2", "weekly")
+    assert any(s.name == "weekly" and s.source == "installed" for s in S.list_skills("u2"))
+    with pytest.raises(ValueError, match="上限"):
+        S.save_my_skill("u2", "overflow", "desc", "body")

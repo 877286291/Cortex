@@ -9,12 +9,14 @@ import Link from "next/link";
 import {useEffect, useState} from "react";
 
 import {formatDuration} from "../../../i18n/strings";
-import {agui} from "../../../lib/api";
 import {listVersions, versionUrl, type Version} from "../../../lib/artifacts";
 import {artifactPage, threadProject} from "../../../lib/projects";
 import {Snapshot} from "../../../components/artifact-snapshot";
+import {Connectors, SourceSummary} from "../../../components/connectors";
+import type {Connector} from "../../../lib/connectors";
+import {Schedules} from "../../../components/schedules";
 import {SectionPage} from "../../../components/section-page";
-import {loadTasks, taskLabels as labels, type Task} from "../../../lib/tasks";
+import {taskControl, type TaskAction, loadTasks, taskLabels as labels, type Task} from "../../../lib/tasks";
 
 const statusStyles = {
   queued: {Icon: Clock, color: "bg-default text-muted"},
@@ -23,7 +25,9 @@ const statusStyles = {
   completed: {Icon: CircleCheck, color: "bg-success-soft text-success-soft-foreground"},
   failed: {Icon: CircleXmark, color: "bg-danger-soft text-danger-soft-foreground"},
   interrupted: {Icon: CircleExclamation, color: "bg-warning-soft text-warning-soft-foreground"},
-  cancelled: {Icon: CirclePause, color: "bg-default text-muted"},
+  paused: {Icon: CirclePause, color: "bg-default text-muted"},
+  pausing: {Icon: CirclePause, color: "bg-default text-muted"},
+  cancelled: {Icon: CircleStop, color: "bg-default text-muted"},
 };
 
 function TaskStatus({status}: {status: Task["status"]}) {
@@ -63,6 +67,7 @@ function Timeline({task}: {task: Task}) {
         执行记录
         <span className="ml-0.5 tabular-nums">{steps.length + (end ? 1 : 0)}</span>
       </summary>
+      {task.source && <SourceSummary source={task.source} />}
       <ol className="border-border mt-2 ml-1.5 border-l pl-4">
         {[...steps, ...(end ? [{at: end, label: labels[task.status]}] : [])].map((step, index) => (
           <li key={index} className="relative flex gap-3 pb-3 text-[13px] leading-5 last:pb-0">
@@ -91,7 +96,48 @@ function Timeline({task}: {task: Task}) {
   );
 }
 
+function TaskControls({task, updated}: {task: Task; updated: (value: Task) => void}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function act(action: TaskAction) {
+    setBusy(true);
+    setError("");
+    try {
+      updated(await taskControl(task, action));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "操作失败，请重试");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (task.endedAt) return task.canRetry ? (
+    <Link className="cortex-secondary" href={"/" + encodeURIComponent(task.threadId) + "?retry=" + encodeURIComponent(task.runId)}>
+      编辑后重试
+    </Link>
+  ) : null;
+
+  return <div className="flex flex-wrap items-center justify-end gap-2">
+    {task.status === "waiting" ? (
+      <Link className="cortex-secondary" href={"/" + encodeURIComponent(task.threadId)}>去确认</Link>
+    ) : task.status === "paused" || task.status === "pausing" ? (
+      <button className="cortex-secondary" disabled={busy} onClick={() => act("resume")}>
+        {task.status === "paused" ? "继续" : "撤销暂停"}
+      </button>
+    ) : (
+      <button className="cortex-secondary" disabled={busy} onClick={() => act("pause")}><CirclePause />暂停</button>
+    )}
+    <button className="text-danger hover:bg-danger-soft inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-sm"
+      disabled={busy} onClick={() => act("stop")}><CircleStop />停止</button>
+    {error && <p role="alert" className="text-danger text-xs">{error}</p>}
+  </div>;
+}
+
 export default function TasksPage() {
+  const [tab, setTab] = useState("执行记录");
+  const [weekly, setWeekly] = useState<Connector>();
+  const [plan, setPlan] = useState<{id: string; name: string} | null>(null);
   const [tasks, setTasks] = useState<Task[] | null>(null);
   const [filter, setFilter] = useState("全部");
   const [error, setError] = useState("");
@@ -118,16 +164,27 @@ export default function TasksPage() {
     };
   }, []);
 
-  const visible = tasks?.filter((task) => filter === "全部" || labels[task.status] === filter);
+  const scoped = plan ? tasks?.filter(task => task.scheduleId === plan.id) : tasks;
+  const visible = scoped?.filter((task) => filter === "全部" || labels[task.status] === filter);
   return (
     <SectionPage
       title="任务中心"
-      description="关闭页面后任务继续执行。服务重启后，排队任务会自动恢复。"
+      description="关闭页面后任务继续执行。暂停在下一次模型或工具调用前生效。"
     >
-      <div>
+      <div className="border-separator mb-5 flex gap-5 border-b">
+        {["执行记录", "定时任务", "数据源"].map((label) => <button key={label} aria-pressed={tab === label}
+          className="text-muted border-b-2 border-transparent pb-3 text-sm font-medium aria-pressed:border-[var(--cortex-ink)] aria-pressed:text-[var(--cortex-ink)]"
+          onClick={() => { setTab(label); setWeekly(undefined); setPlan(null); }}>{label}</button>)}
+      </div>
+      {tab === "数据源" ? <Connectors weekly={item => {
+        setWeekly(item); setTab("定时任务");
+      }} /> : tab === "定时任务" ? <Schedules weekly={weekly} history={(id, name) => {
+        setPlan({id, name}); setFilter("全部"); setTab("执行记录");
+      }} /> : <div>
+        {plan && <button className="cortex-secondary mb-3" onClick={() => setPlan(null)}>{plan.name} ×</button>}
         <div className="flex flex-wrap gap-1" role="group" aria-label="按状态筛选">
           {["全部", ...Object.values(labels)].map((label) => {
-            const count = label === "全部" ? tasks?.length : tasks?.filter((task) => labels[task.status] === label).length;
+            const count = label === "全部" ? scoped?.length : scoped?.filter((task) => labels[task.status] === label).length;
             return (
               <button key={label} aria-pressed={filter === label} onClick={() => setFilter(label)} className="cortex-filter">
                 {label}
@@ -155,6 +212,7 @@ export default function TasksPage() {
                 </div>
                 {task.step && !task.endedAt && <p className="text-muted mt-2 text-sm wrap-anywhere">{task.step}</p>}
                 <div className="text-muted mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs tabular-nums">
+                  {task.scheduleId && <span>定时任务</span>}
                   <time>{new Date(task.startedAt).toLocaleString()}</time>
                   <span className="inline-flex items-center gap-1">
                     <Stopwatch aria-hidden className="size-3.5" />
@@ -162,10 +220,12 @@ export default function TasksPage() {
                   </span>
                 </div>
               </Link>
-              {!task.endedAt && <button className="text-danger hover:bg-danger-soft inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-sm transition-colors" onClick={async () => {
-                if (!await agui.stop(task.threadId, task.runId)) setError("停止失败，请重试");
-              }}><CircleStop />停止</button>}
+              <TaskControls task={task} updated={value => setTasks(rows => rows?.map(row =>
+                row.threadId === value.threadId && row.runId === value.runId ? value : row) ?? null)} />
               <div className="w-full min-w-0">
+                {task.connectorId && task.status === "failed" && <p className="text-danger mt-2 text-sm wrap-anywhere">
+                  {task.timeline.at(-1)?.label}。请在定时任务中检查数据源后重新运行。
+                </p>}
                 {task.status === "interrupted" && (
                   <p className="bg-warning-soft text-warning-soft-foreground mt-3 rounded-lg px-3 py-2 text-sm">服务重启时任务尚未结束。请核对已生成的文件和操作记录，再决定是否重新提交。</p>
                 )}
@@ -174,7 +234,7 @@ export default function TasksPage() {
             </li>
           ))}
         </ul>
-      </div>
+      </div>}
     </SectionPage>
   );
 }

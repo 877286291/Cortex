@@ -6,8 +6,43 @@ import sqlite3
 import time
 import uuid
 from contextlib import contextmanager
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
 
 from . import config
+
+
+class AgentSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role: str = Field(default="", max_length=1200)
+    language: Literal["", "中文", "English"] = ""
+    model: str = Field(default="", max_length=160)
+    thinking: Literal["", "auto", "off", "low", "medium", "xhigh"] = ""
+    access: Literal["standard", "review", "files", "readonly"] = "standard"
+    skills: bool = True
+    skillGrants: dict[Annotated[str, Field(pattern=r"^(builtin|custom|installed):[一-鿿A-Za-z0-9][一-鿿A-Za-z0-9-]{0,63}$")],
+                      Literal["inherit", "review"]] | None = Field(default=None, max_length=300)
+
+
+def _settings(db, key):
+    row = db.execute("SELECT settings FROM project_settings WHERE project=?", (key,)).fetchone()
+    settings = AgentSettings.model_validate_json(row[0]) if row else AgentSettings()
+    if settings.model not in config.MODEL_CHOICES:
+        settings.model = ""
+    return settings.model_dump(exclude_none=True)
+
+
+def apply_settings(body, settings):
+    options = dict(body)
+    if settings.get("model") in config.MODEL_CHOICES:
+        options["model"] = settings["model"]
+    if mode := settings.get("thinking"):
+        options["enableThinking"] = mode != "off"
+        options["thinkingEffort"] = None if mode == "off" else mode
+    if settings.get("access", "standard") != "standard":
+        options["autoApprove"] = False
+    return options
 
 
 class MissingProject(Exception):
@@ -42,6 +77,9 @@ def _db():
               notes TEXT NOT NULL, archived INTEGER DEFAULT 0, updatedAt INTEGER);
             CREATE TABLE IF NOT EXISTS project_threads(
               id TEXT PRIMARY KEY, project TEXT NOT NULL, title TEXT NOT NULL, updatedAt INTEGER);
+            CREATE TABLE IF NOT EXISTS project_settings(project TEXT PRIMARY KEY, settings TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS project_sync(
+              project TEXT, path TEXT, model TEXT, PRIMARY KEY(project,path));
             CREATE TABLE IF NOT EXISTS project_docs(
               project TEXT, path TEXT, stamp TEXT, model TEXT, chunks TEXT, count INTEGER,
               PRIMARY KEY(project,path));
@@ -69,7 +107,7 @@ def _owned(db, uid, key):
 def _details(db, row):
     threads = db.execute("SELECT id,title,updatedAt FROM project_threads WHERE project=? ORDER BY updatedAt DESC",
                          (row["id"],))
-    return dict(id=row["id"], name=row["name"], notes=row["notes"], archived=bool(row["archived"]),
+    return dict(settings=_settings(db, row["id"]), id=row["id"], name=row["name"], notes=row["notes"], archived=bool(row["archived"]),
                 updatedAt=row["updatedAt"], threads=[dict(t) for t in threads])
 
 
@@ -84,7 +122,7 @@ def get(uid, key):
         return _details(db, _owned(db, uid, key))
 
 
-def save(uid, name, notes, archived=False, key=None):
+def save(uid, name, notes, archived=False, key=None, settings=None):
     with _db() as db:
         if key is None:
             key = "proj-" + uuid.uuid4().hex
@@ -93,14 +131,16 @@ def save(uid, name, notes, archived=False, key=None):
             _owned(db, uid, key)
             db.execute("UPDATE projects SET name=?,notes=?,archived=?,updatedAt=? WHERE id=? AND owner=?",
                        (name, notes, archived, _now(), key, uid))
+        if settings is not None:
+            db.execute("INSERT OR REPLACE INTO project_settings VALUES(?,?)", (key, settings.model_dump_json()))
         return _details(db, _owned(db, uid, key))
 
 
-def new_thread(uid, key):
+def new_thread(uid, key, *, scheduled_id=None):
     with _db() as db:
         _owned(db, uid, key)
-        tid = key + "-" + uuid.uuid4().hex
-        db.execute("INSERT INTO project_threads VALUES(?,?,?,?)", (tid, key, "新对话", _now()))
+        tid = scheduled_id or key + "-" + uuid.uuid4().hex
+        db.execute("INSERT OR IGNORE INTO project_threads VALUES(?,?,?,?)", (tid, key, "新对话", _now()))
         db.execute("UPDATE projects SET updatedAt=? WHERE id=?", (_now(), key))
         return tid
 
@@ -118,7 +158,7 @@ def for_thread(uid, thread, title=None):
                           title=CASE WHEN title='新对话' THEN ? ELSE title END WHERE id=?""",
                        (_now(), title.strip()[:60], thread))
             db.execute("UPDATE projects SET updatedAt=? WHERE id=?", (_now(), row["id"]))
-        return dict(row)
+        return dict(row, settings=_settings(db, row["id"]))
 
 
 def forget(uid, thread):

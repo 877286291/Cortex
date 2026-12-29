@@ -1,5 +1,7 @@
+import type {IssueSource} from "./connectors";
+
 export const taskLabels = {
-  queued: "排队中", running: "执行中", waiting: "待确认", completed: "已完成",
+  queued: "排队中", pausing: "暂停中", paused: "已暂停", running: "执行中", waiting: "待确认", completed: "已完成",
   failed: "失败", interrupted: "已中断", cancelled: "已停止",
 };
 
@@ -7,6 +9,10 @@ export type Task = {
   threadId: string;
   runId: string;
   title: string;
+  scheduleId?: string;
+  source?: IssueSource;
+  connectorId?: string;
+  canRetry?: boolean;
   step: string;
   status: keyof typeof taskLabels;
   startedAt: number;
@@ -28,4 +34,18 @@ export async function markRead({threadId, runId}: Task) {
     keepalive: true,
   });
   if (!response.ok) throw new Error("无法更新已读状态");
+}
+
+export type TaskAction = "pause" | "resume" | "stop";
+
+export async function taskControl<A extends TaskAction | "retry">(
+  {threadId, runId}: Pick<Task, "threadId" | "runId">, action: A, signal?: AbortSignal,
+): Promise<A extends "retry" ? {prompt: string} : Task> {
+  const res = await fetch("/agent/tasks/control", {
+    method: "POST", signal, headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({threadId, runId, action}),
+  });
+  const result = await res.json();
+  if (!res.ok) throw new Error(result.message || "任务操作失败");
+  return result;
 }

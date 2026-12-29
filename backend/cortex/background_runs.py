@@ -11,11 +11,25 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import AsyncIterator, Callable
 
-from . import config, identity, projects, task_store
+from . import config, connectors, identity, projects, schedules, task_store
 from .agui_replay import HISTORY, _run_prefix, _seed_history_from_store, history_key
 
 active: dict[tuple[str, str], Run] = {}
 slots = asyncio.Semaphore(config.TASK_CONCURRENCY)
+
+
+_current = contextvars.ContextVar("current_run", default=None)
+
+
+def connected_data():
+    run = _current.get()
+    return run.snapshot if run else None
+
+
+async def checkpoint():
+    job = _current.get()
+    if job and (job.pausing or not job.holding_slot):
+        await job.checkpoint()
 
 
 def event(data: dict) -> str:
@@ -43,14 +57,79 @@ class Run:
     timeline: list[dict] = field(default_factory=list)
     pending: set[str] = field(default_factory=set)
     shutting_down: bool = False
+    dispatched: bool = False
+    pausing: bool = False
+    holding_slot: bool = False
+    resumed: asyncio.Event = field(default_factory=asyncio.Event)
+    gate: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    schedule_id: str | None = None
+    connector_id: str | None = None
+    snapshot: dict | None = field(default=None, repr=False)
+
+    def control(self, action):
+        if self.stopping or self.ended or self.status not in ("queued", "running", "pausing", "paused", "waiting"):
+            raise ValueError("任务已结束")
+        if action == "stop":
+            self.mark("请求停止")
+            self.stop()
+            return
+        if action == "pause" and not self.pausing and not self.pending:
+            self.pausing = True
+            self.resumed.clear()
+            self.status = "pausing" if self.dispatched else "paused"
+            self.mark("请求暂停" if self.dispatched else "排队已暂停")
+        elif action == "resume" and self.pausing:
+            self.pausing = False
+            self.resumed.set()
+            self.status = ("waiting" if self.pending else "running") if self.holding_slot else "queued"
+            self.mark("继续执行" if self.holding_slot else "重新排队")
+        else:
+            raise ValueError("任务状态已变化，请刷新后重试")
+        self.persist()
+
+    def persist(self):
+        save = task_store.save if self.dispatched else task_store.save_queued
+        save(self.uid, self.summary())
+
+    async def checkpoint(self):
+        # Parallel tools share one permit. Reacquire it once for the whole run.
+        async with self.gate:
+            while self.pausing or not self.holding_slot:
+                if self.pausing:
+                    self.release_slot()
+                    if self.status != "paused":
+                        self.status = "paused"
+                        self.mark("已暂停")
+                        self.persist()
+                    await self.resumed.wait()
+                    continue
+                await slots.acquire()
+                self.holding_slot = True
+            if self.dispatched and self.status == "queued":
+                self.status = "waiting" if self.pending else "running"
+                self.mark("已恢复执行")
+                self.persist()
+
+    def release_slot(self):
+        if self.holding_slot:
+            slots.release()
+            self.holding_slot = False
 
     def mark(self, label: str):
         self.timeline.append({"at": int(time.time() * 1000), "label": label})
         self.timeline = self.timeline[-100:]
 
     def summary(self):
+        provenance = {}
+        if self.snapshot:
+            provenance = {k: v for k, v in self.snapshot.items() if k != "issues"}
+            provenance["issueNumbers"] = [item["number"] for item in self.snapshot["issues"]]
         return dict(threadId=self.thread, runId=self.run_id, title=self.title, status=self.status,
-                    step=self.step, startedAt=self.started, endedAt=self.ended, timeline=list(self.timeline))
+                    step=self.step, startedAt=self.started, endedAt=self.ended, timeline=list(self.timeline),
+                    **({"scheduleId": self.schedule_id} if self.schedule_id else {}),
+                    **({"connectorId": self.connector_id} if self.connector_id else {}),
+                    **({"source": provenance} if provenance else {}))
 
     def publish(self, chunk: str):
         if chunk.startswith("data: "):
@@ -60,10 +139,13 @@ class Run:
                 self.status = "cancelled" if (data.get("outcome") or {}).get("type") == "cancelled" else "completed"
             elif kind == "RUN_ERROR":
                 self.status = "failed"
+                if self.schedule_id and data.get("message"):
+                    self.mark(str(data["message"])[:300])
             elif kind in ("TOOL_APPROVAL_REQUEST", "TOOL_QUESTION_REQUEST"):
                 self.pending.add(data.get("toolCallId", ""))
                 self.mark("等待授权" if kind == "TOOL_APPROVAL_REQUEST" else "等待回答")
-                self.status = "waiting"
+                if not self.pausing:
+                    self.status = "waiting"
             elif kind == "TOOL_CALL_START":
                 self.step = data.get("toolCallName", "")
                 self.mark("调用 " + self.step)
@@ -71,19 +153,24 @@ class Run:
                 self.pending.discard(data.get("toolCallId", ""))
                 self.mark("工具返回结果")
                 self.step = ""
-                self.status = "waiting" if self.pending else "running"
+                if not self.pausing:
+                    self.status = "waiting" if self.pending else "running"
         self.chunks.append(chunk)
         self.changed.set()
 
     def stop(self):
         self.stopping = True
-        if self.ready.is_set() and self.worker and self.status in ("queued", "running", "waiting"):
+        if self.ready.is_set() and self.worker and self.status in ("queued", "running", "waiting", "paused", "pausing"):
             self.worker.cancel()
 
     async def produce(self, body: dict, source: Callable[..., AsyncIterator[str]]):
-        acquired = False
+        _current.set(self)
+        identity.set_scheduled(bool(self.schedule_id))
         try:
             if self.thread.startswith("proj-"):
+                if self.schedule_id:
+                    await asyncio.to_thread(projects.new_thread, self.uid, self.thread.rsplit("-", 1)[0],
+                                            scheduled_id=self.thread)
                 scope = await asyncio.to_thread(projects.for_thread, self.uid, self.thread, self.title)
                 identity.set_project(scope)
             await _seed_history_from_store(self.thread)
@@ -92,20 +179,34 @@ class Run:
             self.ready.set()
             if self.stopping:
                 raise asyncio.CancelledError
-            await slots.acquire()
-            acquired = True
+            await self.checkpoint()
+            if self.thread.startswith("proj-"):
+                # Settings may have changed while this job was queued.
+                identity.set_project(await asyncio.to_thread(projects.for_thread, self.uid, self.thread))
+                await self.checkpoint()
+            self.dispatched = True
             self.status = "running"
             self.mark("开始执行")
             # Commit dispatch before invoking the agent. Only queued requests
             # are ever eligible for automatic replay.
             task_store.save(self.uid, self.summary())
+            if self.connector_id:
+                project = (identity.project() or {}).get("id")
+                self.mark("读取 GitHub Issues")
+                self.snapshot = await connectors.read(self.uid, self.connector_id, project)
+                self.mark(f"已读取 {self.snapshot['repository']} 最近更新的 {self.snapshot['updated']} 条议题")
+                await self.checkpoint()
+                await asyncio.to_thread(connectors.lookup, self.uid, self.connector_id, project)
+                task_store.save(self.uid, self.summary())
             async for chunk in source(self.thread, self.run_id, body):
                 last = self.timeline[-1]
                 self.publish(chunk)
                 if self.timeline[-1] is not last:
                     task_store.save(self.uid, self.summary())
-            if self.status in ("running", "waiting"):
+            if self.status not in ("completed", "failed", "cancelled"):
                 raise RuntimeError("missing terminal event")
+        except connectors.SourceError as exc:
+            self.publish(event({"type": "RUN_ERROR", "message": str(exc)}))
         except asyncio.CancelledError:
             self.publish(event({"type": "RUN_FINISHED", "runId": self.run_id,
                                 "threadId": self.thread, "outcome": {"type": "cancelled"}}))
@@ -113,8 +214,7 @@ class Run:
             logging.exception("Agent run failed")
             self.publish(event({"type": "RUN_ERROR", "message": "任务执行失败，请重试"}))
         finally:
-            if acquired:
-                slots.release()
+            self.release_slot()
             self.ended = int(time.time() * 1000)
             if not self.shutting_down or self.status in ("completed", "failed"):
                 try:
@@ -145,7 +245,7 @@ class Run:
                 yield ": keepalive\n\n"
 
 
-def start(uid: str, thread: str, run_id: str, body: dict, source, restored=None) -> Run:
+def start(uid: str, thread: str, run_id: str, body: dict, source, restored=None, fresh=False) -> Run:
     key = (uid, thread)
     if key in active:
         raise ValueError("该会话已有任务正在执行")
@@ -153,9 +253,18 @@ def start(uid: str, thread: str, run_id: str, body: dict, source, restored=None)
                   if m.get("role") == "user"), "")
     run = Run(uid, thread, run_id, title or "未命名任务")
     if restored:
+        run.schedule_id = restored.get("scheduleId")
+        if run.schedule_id:
+            run.connector_id = restored.get("connectorId")
+        run.title = restored["title"]
         run.started = restored["startedAt"]
         run.timeline = restored["timeline"]
-        run.mark("恢复排队")
+        if restored["status"] == "paused":
+            run.pausing = True
+            run.status = "paused"
+            run.mark("服务重启，保持暂停")
+        elif not fresh:
+            run.mark("恢复排队")
     else:
         run.mark("进入队列")
         try:
@@ -178,6 +287,23 @@ async def forget(uid: str, thread: str | None = None):
     await asyncio.to_thread(task_store.delete, uid, thread)
 
 
+def dispatch(queued, source, fresh=False):
+    for uid, summary, request in queued:
+        context = contextvars.Context()
+        context.run(identity.set_identity, uid, request["name"], True)
+        context.run(start, uid, summary["threadId"], summary["runId"],
+                    request["body"], source, summary, fresh)
+
+
+async def poll_schedules(source):
+    while True:
+        try:
+            dispatch(await asyncio.to_thread(schedules.claim_due), source, fresh=True)
+        except Exception:
+            logging.exception("定时任务调度失败")
+        await asyncio.sleep(2)
+
+
 @asynccontextmanager
 async def scheduler(source):
     """One worker owns the journal and all live SSE subscriptions."""
@@ -188,16 +314,15 @@ async def scheduler(source):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         slots = asyncio.Semaphore(config.TASK_CONCURRENCY)
         queued = await asyncio.to_thread(task_store.initialize)
+        dispatch(queued, source)
+        poller = asyncio.create_task(poll_schedules(source))
         try:
-            for uid, summary, request in queued:
-                context = contextvars.copy_context()
-                context.run(identity.set_identity, uid, request["name"], True)
-                context.run(start, uid, summary["threadId"], summary["runId"],
-                            request["body"], source, summary)
             yield
         finally:
+            poller.cancel()
+            await asyncio.gather(poller, return_exceptions=True)
             jobs = list(active.values())
             for job in jobs:
-                job.shutting_down = not job.stopping and job.status in ("queued", "running", "waiting")
+                job.shutting_down = not job.stopping and job.status in ("queued", "running", "waiting", "paused", "pausing")
                 job.stop()
             await asyncio.gather(*(job.worker for job in jobs if job.worker), return_exceptions=True)

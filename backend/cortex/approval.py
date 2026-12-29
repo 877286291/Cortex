@@ -22,7 +22,15 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 
-from . import config
+from . import config, identity
+
+
+def requires_review(name: str) -> bool:
+    """Keep the approval card and the executing tool on the same policy."""
+    if name == "exec" and (identity.scheduled() or identity.agent_settings().get("access") == "review"):
+        return True
+    return name in config.APPROVAL_TOOLS and not identity.auto_approve()
+
 
 # A pending decision's outcome: a bool for approvals (approved or not) or a
 # dict for questions (the user's answer, e.g. {"selected": [...], "custom": ...}).

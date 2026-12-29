@@ -260,3 +260,93 @@ def test_project_coverage_requires_current_complete_index_and_no_result_limit(cl
     files.write_text_file(project, "old.txt", "报销额度 " * 300)
     knowledge.index(project, "old.txt")
     assert not knowledge.search(project, "报销").get("allIndexedText")
+
+
+def test_opt_in_refresh_and_removal(client):
+    from cortex import knowledge
+    key = projects.save("alice", "sync", "")["id"]
+    url = f"/agent/projects/{key}/knowledge/sync"
+    path = "notes.md"
+    body = {"path": path, "enabled": True}
+    files.write_text_file(key, path, "old")
+    knowledge.index(key, path)
+    assert client.put(url, json=body, headers={"x-user": "bob"}).status_code == 404
+    assert client.put(url, json=body).is_success
+    files.write_text_file(key, path, "new")
+    assert knowledge.search(key, "new")["hits"]
+    assert not knowledge.search(key, "old")["hits"]
+    assert knowledge.listing(key)["documents"][0]["autoSync"]
+    files.write_text_file(key, path, "")
+    assert knowledge.search(key, "new")["syncFailed"] == [path]
+    knowledge.remove(key, path)
+    files.write_text_file(key, path, "again")
+    knowledge.index(key, path)
+    assert not knowledge.listing(key)["documents"][0]["autoSync"]
+
+
+def test_ocr_only_on_scanned_pages(monkeypatch):
+    from cortex import knowledge
+    import io
+    import subprocess
+    from PIL import Image
+    from types import SimpleNamespace
+    stream = io.BytesIO()
+    Image.new("RGB", (100, 100), "white").save(stream, "PDF")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout=b'{"1":"Sales 46"}'))
+    assert knowledge._chunks(stream.getvalue(), ".pdf")[0]["text"] == "Sales 46"
+
+
+@pytest.mark.parametrize("access", ["standard", "review", "readonly", "files"])
+def test_project_agent_settings(client, access):
+    from cortex.tools import coordinator_tools
+    settings = dict(role="独立审阅员", language="English", model=config.DEFAULT_MODEL,
+                    thinking="off", access=access, skills=False)
+    project = client.post("/agent/projects", json={"name": "A", "settings": settings}).json()
+    path = "/agent/projects/" + project["id"]
+    assert project["settings"] == settings
+    assert client.put(path, json={"name": "X"}, headers={"x-user": "bob"}).status_code == 404
+    assert client.put(path, json={"name": "B", "archived": True}).json()["settings"] == settings
+    assert client.put(path, json={"name": "A", "settings": {"model": "missing"}}).status_code == 400
+    assert client.put(path, json={"name": "A", "settings": {"access": "invalid"}}).status_code == 422
+    thread = projects.new_thread("alice", project["id"])
+    identity.set_project(projects.for_thread("alice", thread))
+    try:
+        policy = identity.agent_settings()
+        body = projects.apply_settings(dict(autoApprove=True, enableThinking=True), policy)
+        assert body["autoApprove"] is (access == "standard")
+        assert body["enableThinking"] is False and body["model"] == config.DEFAULT_MODEL
+        assert "独立审阅员" in build_prompt() and "English" in build_prompt()
+        names = {tool.name for tool in coordinator_tools()}
+        assert not names.intersection({"get_skill", "save_skill", "researchTask", "subtasks"})
+        assert "read" in names and "project_search" in names
+        assert ("write" in names) is (access != "readonly")
+        assert ("exec" in names) is (access in {"review", "standard"})
+        if access == "files":
+            assert not names.intersection({"webSearch", "fetchWeb", "browser"})
+        if access == "readonly":
+            assert not names.intersection({"edit", "userMemory", "todo", "browser"})
+    finally:
+        identity.set_project(None)
+    assert "exec" in {tool.name for tool in coordinator_tools()}
+
+
+def test_project_forces_command_review_even_if_disabled_by_default(monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from cortex import approval
+    from cortex.tools import exec_tool
+
+    monkeypatch.setattr(config, "APPROVAL_TOOLS", set())
+    execute = AsyncMock()
+    monkeypatch.setattr(exec_tool, "exec_in_workspace", execute)
+    monkeypatch.setattr(approval, "wait_decision", AsyncMock(return_value=False))
+    identity.set_project({"id": "test", "settings": {"access": "review"}})
+    identity.set_auto_approve(True)
+    try:
+        assert approval.requires_review("exec")
+        result = asyncio.run(exec_tool.exec.coroutine(command="touch denied.txt"))
+        assert result["rejected"]
+        execute.assert_not_awaited()
+    finally:
+        identity.set_auto_approve(False)
+        identity.set_project(None)

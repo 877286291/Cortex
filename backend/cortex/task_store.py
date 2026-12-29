@@ -23,17 +23,28 @@ def initialize():
     with connection() as db:
         db.executescript("""
             PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS connectors(
+                id TEXT PRIMARY KEY, uid TEXT NOT NULL, project TEXT, repo TEXT NOT NULL, secret BLOB);
+            CREATE INDEX IF NOT EXISTS connector_owner ON connectors(uid);
+            CREATE TABLE IF NOT EXISTS schedules(
+                id TEXT PRIMARY KEY, uid TEXT NOT NULL, owner TEXT NOT NULL, spec TEXT NOT NULL,
+                enabled INTEGER DEFAULT 1, next_at INTEGER, last_thread TEXT, last_run TEXT,
+                requested INTEGER DEFAULT 0);
+            CREATE INDEX IF NOT EXISTS schedule_owner ON schedules(uid);
+            CREATE INDEX IF NOT EXISTS schedule_due ON schedules(enabled,next_at);
             CREATE TABLE IF NOT EXISTS jobs(
                 uid TEXT, thread TEXT, run TEXT, submitted INTEGER, summary TEXT,
                 request TEXT, finished INTEGER, unread INTEGER DEFAULT 0,
                 PRIMARY KEY(uid,thread,run));
+            CREATE TABLE IF NOT EXISTS retry_prompts(
+                uid TEXT, thread TEXT, run TEXT, prompt TEXT, PRIMARY KEY(uid,thread,run));
             CREATE INDEX IF NOT EXISTS by_owner ON jobs(uid,submitted DESC);
         """)
         queued = []
         for uid, thread, run, summary, request in db.execute(
                 "SELECT uid,thread,run,summary,request FROM jobs WHERE finished IS NULL ORDER BY submitted").fetchall():
             data = json.loads(summary)
-            if request and data["status"] == "queued":
+            if request and data["status"] in ("queued", "paused"):
                 queued.append((uid, data, json.loads(request)))
                 continue
             # An in-flight tool may have committed its effects before a crash.
@@ -46,9 +57,36 @@ def initialize():
 
 def enqueue(uid, summary, request):
     with connection() as db:
-        db.execute("INSERT INTO jobs(uid,thread,run,submitted,summary,request) VALUES(?,?,?,?,?,?)",
-                   (uid, summary["threadId"], summary["runId"], summary["startedAt"],
-                    json.dumps(summary), json.dumps(request)))
+        insert_job(db, uid, summary, request)
+
+
+def insert_job(db, uid, summary, request):
+    db.execute("INSERT INTO jobs(uid,thread,run,submitted,summary,request) VALUES(?,?,?,?,?,?)",
+               (uid, summary["threadId"], summary["runId"], summary["startedAt"],
+                json.dumps(summary), json.dumps(request)))
+    messages = request.get("body", {}).get("messages") or []
+    prompt = next((m.get("content") for m in reversed(messages) if m.get("role") == "user"), None)
+    if not summary.get("connectorId") and isinstance(prompt, str) and prompt.strip():
+        db.execute("INSERT INTO retry_prompts VALUES(?,?,?,?)",
+                   (uid, summary["threadId"], summary["runId"], prompt))
+
+
+def retry_prompt(uid, thread, run):
+    with connection() as db:
+        row = db.execute("""SELECT prompt FROM retry_prompts JOIN jobs USING(uid,thread,run)
+                            WHERE uid=? AND thread=? AND run=? AND finished IS NOT NULL""",
+                         (uid, thread, run)).fetchone()
+        return row[0] if row else None
+
+
+def save_queued(uid, summary):
+    """Do not discard an undispatched request when pausing or resuming it."""
+    with connection() as db:
+        result = db.execute("""UPDATE jobs SET summary=? WHERE uid=? AND thread=? AND run=?
+                               AND finished IS NULL AND request IS NOT NULL""",
+                            (json.dumps(summary), uid, summary["threadId"], summary["runId"]))
+        if not result.rowcount:
+            raise RuntimeError("任务已开始执行")
 
 
 def save(uid, summary):
@@ -60,13 +98,24 @@ def save(uid, summary):
                             (json.dumps(summary), finished, unread, uid, summary["threadId"], summary["runId"]))
         if cursor.rowcount != 1:
             raise RuntimeError("任务已失效")
+        if finished and summary["status"] == "completed":
+            db.execute("DELETE FROM retry_prompts WHERE uid=? AND thread=? AND run=?",
+                       (uid, summary["threadId"], summary["runId"]))
 
 
 def history(uid, unread=False):
     with connection() as db:
-        sql = "SELECT summary FROM jobs WHERE uid=? AND finished IS NOT NULL"
+        sql = """SELECT summary, prompt IS NOT NULL FROM jobs
+                 LEFT JOIN retry_prompts USING(uid,thread,run)
+                 WHERE uid=? AND finished IS NOT NULL"""
         sql += " AND unread=1 ORDER BY finished DESC LIMIT 20" if unread else " ORDER BY finished DESC LIMIT 500"
-        return [json.loads(row[0]) for row in db.execute(sql, (uid,))]
+        results = []
+        for summary, available in db.execute(sql, (uid,)):
+            item = json.loads(summary)
+            if available and item["status"] in ("failed", "interrupted", "cancelled"):
+                item["canRetry"] = True
+            results.append(item)
+        return results
 
 
 def acknowledge(uid, thread, run):
@@ -77,6 +126,8 @@ def acknowledge(uid, thread, run):
 def delete(uid, thread):
     with connection() as db:
         if thread is None:
+            db.execute("DELETE FROM retry_prompts WHERE uid=? AND thread NOT GLOB 'proj-*'", (uid,))
             db.execute("DELETE FROM jobs WHERE uid=? AND thread NOT GLOB 'proj-*'", (uid,))
         else:
+            db.execute("DELETE FROM retry_prompts WHERE uid=? AND thread=?", (uid, thread))
             db.execute("DELETE FROM jobs WHERE uid=? AND thread=?", (uid, thread))

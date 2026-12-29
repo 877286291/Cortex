@@ -17,6 +17,8 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from cortex import config, background_runs
 from cortex.agui_bridge import router as agui_router, _run_stream
+from cortex.connectors import router as connector_router
+from cortex.schedules import router as schedule_router
 from cortex.project_routes import router as project_router
 from cortex.artifact_routes import router as artifact_router
 from cortex.auth.routes import router as auth_router
@@ -45,6 +47,8 @@ app.add_middleware(
 app.include_router(agui_router)
 app.include_router(artifact_router)
 app.include_router(project_router)
+app.include_router(schedule_router)
+app.include_router(connector_router)
 app.include_router(auth_router)
 app.include_router(workspace_router)
 

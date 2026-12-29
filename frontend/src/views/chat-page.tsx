@@ -1,7 +1,8 @@
 "use client";
 
 import {ChatConversation, ChatLoader} from "@heroui-pro/react";
-import {useCallback, useMemo, useRef, useState} from "react";
+import {useSearchParams} from "next/navigation";
+import {useCallback, useEffect, useMemo, useRef, useState} from "react";
 
 import {ChatComposer} from "../components/chat-composer";
 import {ActionCard} from "../components/action-card";
@@ -11,6 +12,7 @@ import {ThreadMessage} from "../components/thread-message";
 import type {ChatMessage} from "../data/chat";
 import {useCortexChat} from "../hooks/use-cortex-chat";
 import {latestTodosInfo, toUiMessages, type ToolCallState} from "../lib/agui-chat";
+import {taskControl} from "../lib/tasks";
 import {chatStrings} from "../i18n/strings";
 
 export interface ChatPageProps {
@@ -95,6 +97,25 @@ export function ChatPage({threadId}: ChatPageProps) {
     editSeqRef.current += 1;
     setEditPrefill({seq: editSeqRef.current, text});
   }, []);
+  const retryId = useSearchParams().get("retry");
+  const [retryNote, setRetryNote] = useState("");
+  useEffect(() => {
+    if (!retryId) return;
+    const controller = new AbortController();
+    taskControl({threadId, runId: retryId}, "retry", controller.signal).then(({prompt}) => {
+      if (controller.signal.aborted) return;
+      handleEdit(prompt);
+      setRetryNote("已填入原指令。请核对已完成的操作和附件，发送后将在当前会话中重新执行。");
+    }).catch(() => {
+      if (!controller.signal.aborted) setRetryNote("无法恢复原指令，请查看任务记录。");
+    }).finally(() => {
+      if (controller.signal.aborted) return;
+      const url = new URL(location.href);
+      url.searchParams.delete("retry");
+      window.history.replaceState(null, "", url);
+    });
+    return () => controller.abort();
+  }, [retryId, threadId, handleEdit]);
   const handleRegenerate = useCallback(() => {
     void regenerate();
   }, [regenerate]);
@@ -203,13 +224,14 @@ export function ChatPage({threadId}: ChatPageProps) {
               <TaskPanel key={taskInfo.key} info={taskInfo} />
             </div>
           ) : null}
+          {retryNote && <p role="status" className="text-muted mb-2 text-sm">{retryNote}</p>}
           <ChatComposer
             placeholder="继续对话，/ 调用技能，@ 引用文件"
-            disabled={replaying}
+            disabled={replaying || !!retryId}
             prefill={editPrefill?.text ?? null}
             prefillSeq={editPrefill?.seq ?? 0}
             status={status}
-            onSubmit={(text, files) => void send(text, files)}
+            onSubmit={(text, files) => {setRetryNote(""); void send(text, files);}}
             onStop={stop}
           />
         </div>
