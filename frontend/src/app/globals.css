@@ -265,7 +265,7 @@ body {
 
 .cortex-composer [contenteditable] {
   padding: 16px 20px 8px;
-  font-size: 16px;
+  font-size: 14px;
   line-height: 1.6;
 }
 
@@ -606,7 +606,7 @@ button[data-slot="chat-tool-reject"] {
 
 .cortex-question .chat-message__content {
   white-space: pre-wrap;
-  font-size: 15px;
+  font-size: 14px;
   line-height: 1.7;
 }
 
@@ -632,7 +632,7 @@ button[data-slot="chat-tool-reject"] {
 }
 
 .cortex-answer .markdown {
-  font-size: 15px;
+  font-size: 14px;
   line-height: 1.7;
   overflow-wrap: anywhere;
 }
@@ -804,12 +804,6 @@ button[data-slot="chat-tool-reject"] {
 .cortex-dock .cortex-composer {
   border-radius: 20px;
   box-shadow: 0 2px 4px #10244906, 0 6px 24px #1024490a;
-}
-
-@media (pointer: fine) {
-  .cortex-dock .cortex-composer [contenteditable] {
-    font-size: 15px;
-  }
 }
 
 .cortex-dock .cortex-composer:focus-within {
