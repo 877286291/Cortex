@@ -111,7 +111,7 @@ export function LoginPage() {
       <ParticleWave cover />
       <header className="flex items-center justify-between px-6 py-5 sm:px-10 sm:py-8">
         <Link href="/" aria-label="返回 Cortex 应用" className="flex items-center gap-2 rounded-md text-2xl font-semibold tracking-tight text-white">
-          <CortexMark className="size-8 text-[#8fcfff]" />
+          <CortexMark className="size-8 text-white" />
           Cortex
         </Link>
         <ThemeSwitch />
@@ -194,7 +194,7 @@ export function LoginPage() {
           <span className="text-muted">{COPY[mode].switchText}</span>
           <button
             type="button"
-            className="text-accent cursor-pointer rounded-md py-1 font-medium underline-offset-4 hover:underline"
+            className="text-accent cursor-pointer rounded-md py-1 font-medium underline decoration-muted/50 underline-offset-4 hover:decoration-current"
             onClick={() => switchMode(COPY[mode].switchTo)}
           >
             {COPY[mode].switchAction}

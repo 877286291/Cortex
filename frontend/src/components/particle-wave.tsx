@@ -12,7 +12,7 @@ uniform ivec2 grid;
 uniform bool light;
 uniform float time;
 uniform float scale;
-out vec3 ink;
+out float ink;
 
 float hash(uint n) {
   n = (n ^ (n >> 16)) * 0x7feb352du;
@@ -30,13 +30,13 @@ void main() {
   float depth = hash(seed + 3u);
   float size;
   float intensity;
-  vec3 color;
+  float tone;
   vec2 pos;
 
   if (id >= cols * rows) {
     // Stationary, faint dust behind the login wave.
     pos = vec2(grain, scatter);
-    color = vec3(.18, .55, 1.);
+    tone = .54;
     intensity = .42 * pow(depth, 5.);
     size = 2. + grain * 3.;
   } else {
@@ -57,8 +57,8 @@ void main() {
     pos = vec2(x, y);
 
     float crest = .5 + .5*cos(15.*v + 5.*x - .5*swell);
-    float cyan = clamp(.48 + .55*sin(7.*x + 4.*v - .7), 0., 1.);
-    color = light ? vec3(.94, .61 - .29*cyan, .09) : vec3(.06 + .13*cyan, .21 + .56*cyan, 1.);
+    float sheen = .5 + .5*sin(7.*x + 4.*v - .7);
+    tone = light ? mix(.74, .46, sheen) : mix(.29, .83, sheen);
     intensity = (.36 + 1.45*grain*grain) * (.33 + .13*cos(6.*v + 7.*x) + .75*pow(crest, 6.));
     size = (cover ? 5.0 : 6.3) * (1. + .67*v);
     if (grain > .975) {
@@ -74,19 +74,19 @@ void main() {
   // Keep small dots antialiased at low pixel ratios without adding energy.
   gl_PointSize = max(3., size * scale);
   float coverage = size * scale / gl_PointSize;
-  ink = color * intensity * coverage * coverage;
+  ink = tone * intensity * coverage * coverage;
 }`;
 
 const fragment = `#version 300 es
 precision highp float;
-in vec3 ink;
+in float ink;
 out vec4 pixel;
 
 void main() {
   vec2 d = gl_PointCoord - .5;
   float r = dot(d, d);
   float falloff = exp(-23.*r) + .08*exp(-6.*r);
-  pixel = vec4(1. - exp(-ink * falloff), 1.);
+  pixel = vec4(vec3(1. - exp(-ink * falloff)), 1.);
 }`;
 
 function makeProgram(gl: WebGL2RenderingContext) {
@@ -140,8 +140,8 @@ export function ParticleWave({cover = false}: {cover?: boolean}) {
         gl.clearColor(1, 1, 1, 1);
         gl.blendFunc(gl.ZERO, gl.ONE_MINUS_SRC_COLOR);
       } else {
-        if (cover) gl.clearColor(4 / 255, 10 / 255, 25 / 255, 1);
-        else gl.clearColor(16 / 255, 20 / 255, 29 / 255, 1);
+        const shade = (cover ? 11 : 22) / 255;
+        gl.clearColor(shade, shade, shade, 1);
         gl.blendFunc(gl.ONE_MINUS_DST_COLOR, gl.ONE);
       }
       gl.clear(gl.COLOR_BUFFER_BIT);

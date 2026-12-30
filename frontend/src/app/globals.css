@@ -7,24 +7,24 @@
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
     "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
   --text-sm: 14px;
-  --background: light-dark(#fff, #10141d);
-  --foreground: light-dark(#191f2d, #f3f4f7);
-  --surface: light-dark(#fff, #1b2230);
-  --surface-secondary: light-dark(#f6f7f9, #202837);
-  --surface-tertiary: light-dark(#eff1f5, #293345);
+  --background: light-dark(#fff, #161616);
+  --foreground: light-dark(#202020, #f4f4f3);
+  --surface: light-dark(#fff, #202020);
+  --surface-secondary: light-dark(#f7f7f6, #262626);
+  --surface-tertiary: light-dark(#efefed, #323232);
   --overlay: var(--surface);
-  --muted: light-dark(#666d7b, #acb1bd);
-  --default: light-dark(#eceef2, #293345);
-  --border: light-dark(#e4e6eb, #343e50);
-  --separator: light-dark(#eceef1, #252f40);
+  --muted: light-dark(#6a6a67, #aeaeab);
+  --default: light-dark(#ededeb, #323232);
+  --border: light-dark(#e4e4e1, #3d3d3b);
+  --separator: light-dark(#ebebe9, #30302f);
   --field-background: var(--surface);
   --field-foreground: var(--foreground);
-  --accent: light-dark(#2156ce, #9bbaff);
-  --accent-foreground: light-dark(#fff, #142449);
-  --cortex-action-hover: light-dark(#1e40a4, #b9ccfc);
+  --accent: var(--foreground);
+  --accent-foreground: var(--background);
+  --cortex-action-hover: light-dark(#3a3a39, #dcdcd9);
   --cortex-success: light-dark(#14803e, #72d696);
   --cortex-ink: var(--accent);
-  --cortex-tint: light-dark(#eaf0ff, #283653);
+  --cortex-tint: light-dark(#efefed, #30302f);
   --accent-soft: var(--cortex-tint);
   --accent-soft-foreground: var(--accent);
   --focus: var(--accent);
@@ -32,6 +32,11 @@
 
 body {
   background-color: var(--background);
+  accent-color: var(--accent);
+}
+
+::selection {
+  background: color-mix(in srgb, var(--foreground) 18%, transparent);
 }
 
 .cortex-display {
@@ -48,11 +53,13 @@ body {
 }
 
 .cortex-wave-cover {
-  background: #060e21 url("../assets/wave-cover.webp") center / cover;
+  background: #0b0b0b url("../assets/wave-cover.webp") center / cover;
 }
 
 .cortex-wave-cover,
 .cortex-wave {
+  /* Keep the static posters neutral during loading and reduced motion. */
+  background-blend-mode: luminosity;
   position: relative;
   pointer-events: none;
 }
@@ -71,11 +78,7 @@ body {
   content: "";
   position: absolute;
   inset: 0;
-  background: radial-gradient(ellipse 90% 42% at 45% 50%, #064fff38, transparent);
-}
-
-.cortex-wave:has(canvas[data-ready]) {
-  mask-image: linear-gradient(to right, transparent, black 25% 75%, transparent);
+  background: radial-gradient(ellipse 90% 42% at 45% 50%, #ffffff12, transparent);
 }
 
 @media (prefers-reduced-motion: no-preference) {
@@ -94,7 +97,10 @@ body {
   width: min(360px, 85%);
   aspect-ratio: 3;
   margin: 0 auto 12px;
-  background: url("../assets/wave.webp") center / contain no-repeat;
+  background: var(--background) url("../assets/wave.webp") center / contain no-repeat;
+  mask-image: linear-gradient(to right, transparent, black 25% 75%, transparent),
+    linear-gradient(to bottom, transparent, black 12% 88%, transparent);
+  mask-composite: intersect;
 }
 
 .dark .cortex-wave {
@@ -114,7 +120,7 @@ body {
   }
 
   .cortex-login > header {
-    background: linear-gradient(#060e21aa, transparent);
+    background: linear-gradient(#0b0b0baa, transparent);
   }
 }
 
@@ -125,7 +131,7 @@ body {
   }
 
   .cortex-login > header {
-    background: #060e21;
+    background: #0b0b0b;
     padding-block: 12px;
   }
 
@@ -137,7 +143,7 @@ body {
 
 @media (width < 52rem), (height < 36rem) {
   .cortex-login > header button {
-    color: #d3e6ff;
+    color: #f6f6f4;
   }
 
   .cortex-login > header button:hover {
@@ -169,7 +175,7 @@ body {
 }
 
 .sidebar {
-  background: light-dark(#f6f7f9, #0c1018);
+  background: light-dark(#f7f7f6, #101010);
   border-inline-end: 1px solid var(--separator);
 }
 
@@ -193,7 +199,7 @@ body {
 .cortex-row.cortex-current .sidebar__menu-item-content {
   color: var(--foreground);
   background: var(--surface);
-  box-shadow: 0 1px 4px #1118270d, 0 0 0 1px var(--border);
+  box-shadow: 0 1px 4px #0000000d, 0 0 0 1px var(--border);
 }
 
 .cortex-current .sidebar__menu-icon {
@@ -246,9 +252,9 @@ body {
 
 .cortex-composer {
   border-radius: 22px;
-  border: 1px solid light-dark(#d9dce3, #39465a);
+  border: 1px solid light-dark(#dcdcd9, #424240);
   background: var(--surface);
-  box-shadow: 0 2px 4px #141b2d06, 0 8px 32px #141b2d0d;
+  box-shadow: 0 2px 4px #17171406, 0 8px 32px #1717140d;
   transition: border-color 180ms, box-shadow 180ms;
 }
 
@@ -260,7 +266,7 @@ body {
 
 .cortex-composer:focus-within {
   border-color: color-mix(in srgb, var(--accent) 50%, var(--border));
-  box-shadow: 0 0 0 3px var(--cortex-tint), 0 8px 32px #141b2d0d;
+  box-shadow: 0 0 0 3px var(--cortex-tint), 0 8px 32px #1717140d;
 }
 
 .cortex-composer [contenteditable] {
@@ -552,7 +558,7 @@ button[data-slot="chat-tool-reject"] {
 .cortex-conversation .chat-conversation__scroll-button {
   background: var(--surface);
   border: 1px solid var(--border);
-  box-shadow: 0 3px 12px #11182714;
+  box-shadow: 0 3px 12px #00000014;
 }
 
 .cortex-transcript .chat-message--user {
@@ -597,7 +603,7 @@ button[data-slot="chat-tool-reject"] {
 
 .cortex-question {
   max-width: 86%;
-  background: light-dark(#edf3ff, #203356);
+  background: var(--cortex-tint);
   color: var(--foreground);
   border-radius: 18px 18px 5px 18px;
   padding: 10px 16px;
@@ -640,6 +646,17 @@ button[data-slot="chat-tool-reject"] {
 .cortex-answer .markdown li {
   line-height: inherit;
   padding-inline-start: .15em;
+}
+
+.cortex-answer .markdown a[href] {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: .2em;
+  text-decoration-color: var(--muted);
+}
+
+.cortex-answer .markdown a[href]:hover {
+  text-decoration-color: currentColor;
 }
 
 .cortex-answer .markdown :is(ol, ul) {
@@ -803,11 +820,11 @@ button[data-slot="chat-tool-reject"] {
 
 .cortex-dock .cortex-composer {
   border-radius: 20px;
-  box-shadow: 0 2px 4px #10244906, 0 6px 24px #1024490a;
+  box-shadow: 0 2px 4px #16161406, 0 6px 24px #1616140a;
 }
 
 .cortex-dock .cortex-composer:focus-within {
-  box-shadow: 0 0 0 3px var(--cortex-tint), 0 8px 24px #1439830d;
+  box-shadow: 0 0 0 3px var(--cortex-tint), 0 8px 24px #1616140d;
 }
 
 .cortex-dock .prompt-input__toolbar-start > .button:first-of-type {
@@ -878,7 +895,7 @@ button[data-slot="chat-tool-reject"] {
 }
 
 .cortex-preview-canvas {
-  background: light-dark(#e8eef5, #14191f);
+  background: light-dark(#ecece9, #191919);
 }
 
 .cortex-paper {
@@ -888,7 +905,7 @@ button[data-slot="chat-tool-reject"] {
   min-height: 100%;
   padding: clamp(12px, 6cqw, 48px);
   background: var(--surface);
-  box-shadow: 0 2px 12px #12294a1a;
+  box-shadow: 0 2px 12px #1717141a;
   overflow-wrap: anywhere;
 }
 
