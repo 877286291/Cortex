@@ -4,7 +4,7 @@ import type {ChatNavItem, ChatNavItemId, ChatThread} from "../data/chat";
 
 import {
   ChevronUp,
-  EllipsisVertical,
+  Ellipsis,
   Pencil,
   Person,
   Pin,
@@ -488,7 +488,7 @@ function ChatSidebarThreadItem({
               className="sidebar__menu-action"
               data-slot="sidebar-menu-action"
             >
-              <EllipsisVertical className="text-muted size-3.5" />
+              <Ellipsis className="text-muted size-4" />
             </Dropdown.Trigger>
             <Dropdown.Popover className="w-44" offset={6} placement="right top">
               <Dropdown.Menu aria-label={chatStrings.threads.moreActions}>

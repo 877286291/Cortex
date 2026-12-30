@@ -194,12 +194,22 @@ body {
 
 .cortex-thread .sidebar__menu-item-content {
   min-height: 36px;
+  padding-inline-end: 8px;
+  gap: 6px;
+  border-radius: 8px;
+}
+
+.cortex-row:not(.cortex-create, .cortex-current):is(:hover, [data-hovered="true"]) .sidebar__menu-item-content {
+  background-color: color-mix(in srgb, var(--foreground) 4%, transparent);
 }
 
 .cortex-row.cortex-current .sidebar__menu-item-content {
   color: var(--foreground);
-  background: var(--surface);
-  box-shadow: 0 1px 4px #0000000d, 0 0 0 1px var(--border);
+  background-color: color-mix(in srgb, var(--foreground) 8%, transparent);
+}
+
+.cortex-thread.cortex-current .sidebar__menu-label {
+  font-weight: 550;
 }
 
 .cortex-current .sidebar__menu-icon {
