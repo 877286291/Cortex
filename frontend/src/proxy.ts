@@ -1,8 +1,8 @@
 import {NextResponse} from "next/server";
 import type {NextRequest} from "next/server";
 
-// Same name as config.AUTH_COOKIE_NAME in the backend.
-const SESSION_COOKIE = "cortex_token";
+import {SESSION_COOKIE} from "./lib/session-cookie";
+
 const LOGIN_PATH = "/login";
 
 // API/proxied paths are handled by the backend's own 401 responses — never
@@ -16,7 +16,7 @@ export function proxy(request: NextRequest) {
     return NextResponse.next();
   }
 
-  if (!request.cookies.get(SESSION_COOKIE)) {
+  if (!request.cookies.get(SESSION_COOKIE)?.value) {
     const url = new URL(LOGIN_PATH, request.url);
     if (pathname !== "/") url.searchParams.set("from", pathname);
     return NextResponse.redirect(url);

@@ -52,10 +52,15 @@ function sessionFor(user: CortexUser | null) {
 
 const signedOut = sessionFor(null);
 
-export function CortexProvider({children}: {children: ReactNode}) {
+export function CortexProvider({children, hasSessionCookie}: {
+  children: ReactNode;
+  hasSessionCookie: boolean;
+}) {
   // Switch account and metadata together. No render can pair a new user
   // with the preceding user's sidebar, even before effects run.
-  const [session, setSession] = useState<ReturnType<typeof sessionFor>>();
+  const [session, setSession] = useState<ReturnType<typeof sessionFor> | undefined>(
+    hasSessionCookie ? undefined : signedOut,
+  );
   const {user, metas, modified} = session ?? signedOut;
   const authReady = session !== undefined;
   const [probeFailed, setProbeFailed] = useState(false);
@@ -71,8 +76,9 @@ export function CortexProvider({children}: {children: ReactNode}) {
     setSession(sessionFor(next));
   }, []);
 
-  // Resolve the session once (the cortex_token cookie is same-origin via the proxy).
+  // An absent cookie means signed out. Only the backend can validate a present one.
   useEffect(() => {
+    if (!hasSessionCookie) return;
     const controller = new AbortController();
     void authApi.me(controller.signal).then(({user}) => {
       if (controller.signal.aborted) return;
@@ -83,7 +89,7 @@ export function CortexProvider({children}: {children: ReactNode}) {
       if (!controller.signal.aborted) setProbeFailed(true);
     });
     return () => controller.abort();
-  }, [probeAttempt]);
+  }, [hasSessionCookie, probeAttempt]);
 
   const updateMetas = useCallback((update: (current: ThreadMeta[]) => ThreadMeta[]) => {
     setSession((session) => {

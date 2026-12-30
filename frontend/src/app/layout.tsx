@@ -1,7 +1,9 @@
 import type {Metadata} from "next";
+import {cookies} from "next/headers";
 import type {ReactNode} from "react";
 
 import {CortexProvider} from "../lib/cortex-context";
+import {SESSION_COOKIE} from "../lib/session-cookie";
 
 import "./globals.css";
 
@@ -21,14 +23,15 @@ const initialTheme = `(() => {
     (theme === "system" && matchMedia("(prefers-color-scheme: dark)").matches));
 })();`;
 
-export default function RootLayout({children}: {children: ReactNode}) {
+export default async function RootLayout({children}: {children: ReactNode}) {
+  const hasSessionCookie = Boolean((await cookies()).get(SESSION_COOKIE)?.value);
   return (
     <html suppressHydrationWarning className="bg-background text-foreground" lang="zh-CN">
       <head>
         <script dangerouslySetInnerHTML={{__html: initialTheme}} />
       </head>
       <body className="font-sans antialiased">
-        <CortexProvider>{children}</CortexProvider>
+        <CortexProvider hasSessionCookie={hasSessionCookie}>{children}</CortexProvider>
       </body>
     </html>
   );

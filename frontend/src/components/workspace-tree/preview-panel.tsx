@@ -3,7 +3,7 @@
 import {Archive, ArrowDownToLine, ChevronsCollapseUpRight, ChevronsExpandUpRight} from "@gravity-ui/icons";
 import {Button, Tooltip} from "@heroui/react";
 import {useCallback, useEffect, useRef, useState} from "react";
-import * as pdfjsLib from "pdfjs-dist";
+import type * as pdfjsLib from "pdfjs-dist";
 import * as XLSX from "xlsx";
 
 import {archiveFile, versionPreviewUrl, versionUrl} from "../../lib/artifacts";
@@ -25,15 +25,6 @@ import {
   PDF_PREVIEW_MAX,
 } from "./helpers";
 import type {PreviewResult} from "./types";
-
-// pdf.js renders PDFs in the browser (no reliance on the browser's built-in
-// PDF plugin, which some browsers refuse to run inside iframes). Its heavy
-// page rasterization runs in a worker; Next bundles the worker referenced
-// this way as a static asset.
-pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
-  "pdfjs-dist/build/pdf.worker.min.mjs",
-  import.meta.url,
-).toString();
 
 interface PreviewPanelProps {
   path: string | null;
@@ -313,23 +304,21 @@ function PdfPreview({nonce, url}: {name: string; nonce: number; url: string}) {
     // without it, rapidly clicking through documents keeps every previous
     // fetch alive to completion.
     const ctrl = new AbortController();
-    fetch(url, {cache: "no-store", signal: ctrl.signal})
-      .then(async (res) => {
+    // Load the browser build and its worker only when a PDF is opened.
+    Promise.all([import("pdfjs-dist"), fetch(url, {cache: "no-store", signal: ctrl.signal})])
+      .then(async ([{GlobalWorkerOptions, getDocument}, res]) => {
         if (!res.ok) throw new Error(`PDF 加载失败 (${res.status})`);
         const data = await res.arrayBuffer();
         if (data.byteLength === 0)
           throw new Error("未获取到 PDF 内容（响应为空），请点击「下载」查看");
-        return data;
-      })
-      .then((data) => {
-        task = pdfjsLib.getDocument({data});
-        return task.promise;
-      })
-      .then((loaded) => {
-        if (cancelled) {
-          task?.destroy().catch(() => {});
-          return;
-        }
+        if (cancelled) return;
+        GlobalWorkerOptions.workerSrc = new URL(
+          "pdfjs-dist/build/pdf.worker.min.mjs",
+          import.meta.url,
+        ).toString();
+        task = getDocument({data});
+        const loaded = await task.promise;
+        if (cancelled) return;
         setPdf(loaded);
         setNumPages(loaded.numPages);
       })
