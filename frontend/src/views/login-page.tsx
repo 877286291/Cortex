@@ -1,11 +1,11 @@
 "use client";
 
-import {CircleExclamation, Eye, EyeSlash} from "@gravity-ui/icons";
+import {ArrowRight, CircleExclamation, Eye, EyeSlash, Lock, Person, Pencil} from "@gravity-ui/icons";
 import {Button, Form, Input, Label} from "@heroui/react";
 import Link from "next/link";
 import {useRouter} from "next/navigation";
 import {useCallback, useEffect, useState} from "react";
-import type {FormEvent} from "react";
+import type {FormEvent, ReactNode} from "react";
 
 import {CortexMark} from "../components/cortex-mark";
 import {ParticleWave} from "../components/particle-wave";
@@ -18,25 +18,47 @@ function firstLine(err: unknown): string {
 
 const COPY = {
   login: {
-    description: "登录 Cortex，继续上次的工作。",
     switchAction: "立即注册",
     switchTo: "register",
     switchText: "还没有账号？",
     submit: "登录",
-    title: "欢迎回来",
+    title: "登录 Cortex",
   },
   register: {
-    description: "注册后即可跨设备同步会话和工作区。",
     switchAction: "直接登录",
     switchTo: "login",
     switchText: "已有账号？",
     submit: "注册并登录",
-    title: "创建你的账号",
+    title: "创建 Cortex 账号",
   },
 } as const;
 
-const fieldClass =
-  "h-12 w-full rounded-xl border border-foreground/15 bg-surface px-4 text-base shadow-none hover:border-foreground/30 focus:border-accent";
+function AccountField({id, label, icon: Icon, autoComplete, type = "text", value, onChange, children}: {
+  id: string;
+  label: string;
+  icon: typeof Person;
+  autoComplete: string;
+  type?: "text" | "password";
+  value: string;
+  onChange: (value: string) => void;
+  children?: ReactNode;
+}) {
+  return (
+    <div className="cortex-account-field">
+      <Icon aria-hidden className="pointer-events-none absolute left-4 size-4" />
+      <Input
+        id={id}
+        type={type}
+        autoComplete={autoComplete}
+        placeholder=" "
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+      />
+      <Label htmlFor={id}>{label}</Label>
+      {children}
+    </div>
+  );
+}
 
 export function LoginPage() {
   const router = useRouter();
@@ -117,62 +139,51 @@ export function LoginPage() {
         <ThemeSwitch />
       </header>
 
-      <section className="mx-auto my-auto w-full max-w-[26rem] px-6 py-10">
-        <h1 className="cortex-display text-[32px]">{COPY[mode].title}</h1>
-        <p className="text-muted mt-3 text-sm leading-6">{COPY[mode].description}</p>
+      <section aria-labelledby="account-title" className="cortex-account mx-auto my-auto w-full px-6 py-10">
+        <div aria-hidden className="cortex-account-mark">
+          <CortexMark className="size-8" />
+        </div>
+        <h1 id="account-title" className="cortex-display mt-5 text-center text-[26px]">
+          {COPY[mode].title}
+        </h1>
 
-        <Form
-          className="mt-8 flex flex-col gap-5"
-          onSubmit={(e) => void handleSubmit(e)}
-        >
-          <div className="flex flex-col gap-2">
-            <Label htmlFor="login-username">用户名</Label>
-            <Input
-              id="login-username"
-              className={fieldClass}
-              autoComplete="username"
-              placeholder={mode === "login" ? "输入用户名" : "例如 dev_001"}
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-            />
-          </div>
-
+        <Form className="mt-8 flex flex-col gap-3.5" onSubmit={(e) => void handleSubmit(e)}>
+          <AccountField
+            id="login-username"
+            label="用户名"
+            icon={Person}
+            autoComplete="username"
+            value={username}
+            onChange={setUsername}
+          />
           {mode === "register" && (
-            <div className="flex flex-col gap-2">
-              <Label htmlFor="login-name">昵称（可选）</Label>
-              <Input
-                id="login-name"
-                className={fieldClass}
-                autoComplete="name"
-                placeholder="例如 小明"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-              />
-            </div>
+            <AccountField
+              id="login-name"
+              label="昵称（可选）"
+              icon={Pencil}
+              autoComplete="nickname"
+              value={name}
+              onChange={setName}
+            />
           )}
-
-          <div className="flex flex-col gap-2">
-            <Label htmlFor="login-password">密码</Label>
-            <div className="relative">
-              <Input
-                id="login-password"
-                className={`${fieldClass} pr-12`}
-                autoComplete={mode === "login" ? "current-password" : "new-password"}
-                placeholder={mode === "login" ? "输入密码" : "至少 6 位"}
-                type={passwordVisible ? "text" : "password"}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-              />
-              <button
-                type="button"
-                aria-label={passwordVisible ? "隐藏密码" : "显示密码"}
-                className="text-muted hover:text-foreground absolute top-1/2 right-1 grid size-11 -translate-y-1/2 cursor-pointer place-items-center rounded-full"
-                onClick={() => setPasswordVisible((visible) => !visible)}
-              >
-                {passwordVisible ? <EyeSlash className="size-4" /> : <Eye className="size-4" />}
-              </button>
-            </div>
-          </div>
+          <AccountField
+            id="login-password"
+            label={mode === "login" ? "密码" : "密码（至少 6 位）"}
+            icon={Lock}
+            autoComplete={mode === "login" ? "current-password" : "new-password"}
+            type={passwordVisible ? "text" : "password"}
+            value={password}
+            onChange={setPassword}
+          >
+            <button
+              type="button"
+              aria-label={passwordVisible ? "隐藏密码" : "显示密码"}
+              className="text-muted hover:text-foreground absolute right-1 grid size-11 cursor-pointer place-items-center rounded-lg"
+              onClick={() => setPasswordVisible((visible) => !visible)}
+            >
+              {passwordVisible ? <EyeSlash className="size-4" /> : <Eye className="size-4" />}
+            </button>
+          </AccountField>
 
           {error && (
             <p className="text-danger flex items-start gap-2 text-sm wrap-anywhere" role="alert">
@@ -182,19 +193,21 @@ export function LoginPage() {
           )}
 
           <Button
-            className="mt-2 h-12 w-full rounded-xl text-base font-medium"
+            className="cortex-account-submit mt-2 h-12 w-full gap-2.5 rounded-xl text-[15px] font-medium"
             isPending={busy}
             type="submit"
           >
             {COPY[mode].submit}
+            {!busy && <ArrowRight aria-hidden className="size-4" />}
           </Button>
         </Form>
 
-        <div className="mt-6 flex items-center justify-center gap-1 text-sm">
+        <div className="mt-5 flex items-center justify-center gap-1 text-sm">
           <span className="text-muted">{COPY[mode].switchText}</span>
           <button
             type="button"
-            className="text-accent cursor-pointer rounded-md py-1 font-medium underline decoration-muted/50 underline-offset-4 hover:decoration-current"
+            disabled={busy}
+            className="text-foreground cursor-pointer rounded-md py-2 font-medium underline-offset-4 hover:underline"
             onClick={() => switchMode(COPY[mode].switchTo)}
           >
             {COPY[mode].switchAction}
