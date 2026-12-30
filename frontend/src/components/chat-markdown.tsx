@@ -19,7 +19,8 @@ export function sanitizeBareTildes(text: string): string {
   if (!text.includes("~")) return text;
   let out = "";
   let last = 0;
-  for (const m of text.matchAll(/~+/g)) {
+  // A tilde in a URL is part of the destination, including signed query strings.
+  for (const m of text.matchAll(/https?:\/\/[^\s<>）)，。]+|~+/gi)) {
     const idx = m.index ?? 0;
     out += text.slice(last, idx);
     out += m[0].length === 1 ? "\uFF5E" : m[0];

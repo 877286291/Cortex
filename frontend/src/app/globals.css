@@ -783,6 +783,37 @@ button[data-slot="chat-tool-reject"] {
   text-decoration-color: currentColor;
 }
 
+.cortex-answer .markdown a.cortex-source-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  max-width: min(100%, 22ch);
+  padding: 0 6px;
+  border-radius: 6px;
+  background: var(--cortex-tint);
+  color: var(--foreground);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.6;
+  text-decoration: none;
+  vertical-align: middle;
+}
+
+.cortex-source-link > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cortex-source-link::after {
+  content: "↗";
+  color: var(--muted);
+}
+
+.cortex-answer .markdown a.cortex-source-link:is(:hover, :focus-visible) {
+  background: var(--border);
+}
+
 .cortex-answer .markdown :is(ol, ul) {
   list-style-position: outside;
   padding-inline-start: 1.45em;

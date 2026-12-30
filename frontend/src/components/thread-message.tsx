@@ -19,6 +19,7 @@ import {
 import {ExecutionTimeline} from "./execution-timeline";
 import {FileIcon as WorkspaceFileIcon} from "./workspace-tree/file-icon";
 import {Markdown} from "./chat-markdown";
+import {answerLinks} from "./answer-links";
 
 import {chatStrings, formatDuration} from "../i18n/strings";
 import {resolveFileRef, useWorkspaceEntries, type FileRef} from "../lib/workspace-refs";
@@ -297,7 +298,7 @@ function useSampledText(text: string, intervalMs = 250): string {
  */
 function StreamingMarkdown({text}: {text: string}) {
   const sampled = useSampledText(text);
-  return <Markdown>{sampled}</Markdown>;
+  return <Markdown components={answerLinks}>{sampled}</Markdown>;
 }
 
 function DeliveryCard({file}: {file: ChatMessageFile}) {
@@ -364,7 +365,7 @@ function ThreadMessageInner({message, onRegenerate, onEdit, tight}: ThreadMessag
     () =>
       completedText ? (
         <ChatMessagePrimitive.Content>
-          <Markdown>{completedText}</Markdown>
+          <Markdown components={answerLinks}>{completedText}</Markdown>
         </ChatMessagePrimitive.Content>
       ) : null,
     [completedText],
