@@ -10,6 +10,7 @@ precision highp float;
 uniform bool cover;
 uniform ivec2 grid;
 uniform bool light;
+uniform bool flipY;
 uniform float time;
 uniform float scale;
 out float ink;
@@ -71,6 +72,8 @@ void main() {
     }
   }
   gl_Position = vec4(pos * vec2(2., -2.) + vec2(-1., 1.), 0., 1.);
+  // Pixel pack buffers start at the bottom, ImageData starts at the top.
+  if (flipY) gl_Position.y = -gl_Position.y;
   // Keep small dots antialiased at low pixel ratios without adding energy.
   gl_PointSize = max(3., size * scale);
   float coverage = size * scale / gl_PointSize;
@@ -111,11 +114,80 @@ function makeProgram(gl: WebGL2RenderingContext) {
   return program;
 }
 
+// Chromium presents software WebGL canvases with a blocking readback. Keep
+// those off the DOM and transfer completed frames to a visible 2D canvas.
+// Hardware renderers can present the original canvas directly.
+function softwareOutput(gl: WebGL2RenderingContext) {
+  const info = gl.getExtension("WEBGL_debug_renderer_info");
+  const renderer = gl.getParameter(info?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER);
+  if (!/SwiftShader|llvmpipe|softpipe|Software Rasterizer|Microsoft Basic Render Driver/i.test(renderer)) {
+    return null;
+  }
+  return document.createElement("canvas").getContext("2d", {alpha: false});
+}
+
+function frameQueue(gl: WebGL2RenderingContext, output: CanvasRenderingContext2D) {
+  const {drawingBufferWidth: width, drawingBufferHeight: height} = gl;
+  const pixels = output.createImageData(width, height);
+  // One frame can be in flight while the preceding one is being displayed.
+  const buffers: WebGLBuffer[] = [];
+  const pending: {buffer: WebGLBuffer; fence: WebGLSync}[] = [];
+  return {
+    present() {
+      const next = pending[0];
+      if (!next) return;
+      // Poll without waiting on the UI thread.
+      const status = gl.clientWaitSync(next.fence, 0, 0);
+      if (status === gl.TIMEOUT_EXPIRED) return;
+
+      pending.shift();
+      gl.deleteSync(next.fence);
+      buffers.push(next.buffer);
+      if (status === gl.WAIT_FAILED) return;
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, next.buffer);
+      gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, pixels.data);
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+      // Keep the previous image visible until the first resized frame is ready.
+      if (output.canvas.width !== width) output.canvas.width = width;
+      if (output.canvas.height !== height) output.canvas.height = height;
+      output.putImageData(pixels, 0, 0);
+      if (!output.canvas.hasAttribute("data-ready")) output.canvas.setAttribute("data-ready", "");
+    },
+    get full() {
+      return pending.length >= 2;
+    },
+    submit() {
+      // Allocate on first use. A fence also snapshots any unused READ buffers.
+      const spare = buffers.pop();
+      const buffer = spare ?? gl.createBuffer();
+      if (!buffer) return;
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, buffer);
+      if (!spare) gl.bufferData(gl.PIXEL_PACK_BUFFER, pixels.data.byteLength, gl.STREAM_READ);
+      gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, 0);
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+      const fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      if (fence) pending.push({buffer, fence});
+      else buffers.push(buffer);
+      gl.flush();
+    },
+    dispose() {
+      for (const {buffer, fence} of pending) {
+        gl.deleteSync(fence);
+        gl.deleteBuffer(buffer);
+      }
+      for (const buffer of buffers) gl.deleteBuffer(buffer);
+    },
+  };
+}
+
 export function ParticleWave({cover = false}: {cover?: boolean}) {
-  const ref = useRef<HTMLCanvasElement>(null);
+  const ref = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    const canvas = ref.current!;
+    const host = ref.current!;
+    const canvas = document.createElement("canvas");
+    let output: CanvasRenderingContext2D | null = null;
+    let queue: ReturnType<typeof frameQueue> | null = null;
     const columns = cover ? 350 : 148;
     const rows = cover ? 260 : 79;
     const dust = cover ? 4200 : 0;
@@ -131,7 +203,9 @@ export function ParticleWave({cover = false}: {cover?: boolean}) {
 
     function draw(now: number) {
       frame = requestAnimationFrame(draw);
-      if (!gl || !program || now - previous < 32) return;
+      if (!gl || !program) return;
+      queue?.present();
+      if (queue?.full || now - previous < 32) return;
       if (previous) elapsed += Math.min(now - previous, 100) / 1000;
       previous = now;
       const onWhite = !cover && !document.documentElement.classList.contains("dark");
@@ -148,20 +222,26 @@ export function ParticleWave({cover = false}: {cover?: boolean}) {
       gl.uniform1f(time, elapsed);
       gl.uniform1i(light, Number(onWhite));
       gl.drawArrays(gl.POINTS, 0, columns * rows + dust);
-      if (!canvas.hasAttribute("data-ready")) canvas.setAttribute("data-ready", "");
+      if (queue) queue.submit();
+      else if (!canvas.hasAttribute("data-ready")) canvas.setAttribute("data-ready", "");
     }
 
     function sync() {
       cancelAnimationFrame(frame);
       previous = 0;
-      if (motion.matches) canvas.removeAttribute("data-ready");
-      if (!visible || document.hidden || motion.matches || !canvas.clientWidth) return;
+      queue?.dispose();
+      queue = null;
+      if (motion.matches) (output?.canvas ?? canvas).removeAttribute("data-ready");
+      if (!visible || document.hidden || motion.matches || !host.clientWidth) return;
       if (!program) {
         gl = canvas.getContext("webgl2", {alpha: false, antialias: false, depth: false});
         if (!gl || gl.isContextLost()) return;
         program = makeProgram(gl);
         if (!program) return;
+        output = softwareOutput(gl);
+        host.replaceChildren(output?.canvas ?? canvas);
         gl.useProgram(program);
+        gl.uniform1i(gl.getUniformLocation(program, "flipY"), Number(output !== null));
         gl.enable(gl.BLEND);
         gl.uniform1i(gl.getUniformLocation(program, "cover"), Number(cover));
         gl.uniform2i(gl.getUniformLocation(program, "grid"), columns, rows);
@@ -173,9 +253,10 @@ export function ParticleWave({cover = false}: {cover?: boolean}) {
       const height = cover ? 2000 : 360;
       // Slight supersampling keeps subpixel dots stable on standard displays.
       const ratio = Math.max(cover ? 1.25 : 2, window.devicePixelRatio);
-      const scale = Math.min(1, ratio * Math.max(canvas.clientWidth / width, canvas.clientHeight / height));
+      const scale = Math.min(1, ratio * Math.max(host.clientWidth / width, host.clientHeight / height));
       if (canvas.width !== Math.round(width * scale)) canvas.width = Math.round(width * scale);
       if (canvas.height !== Math.round(height * scale)) canvas.height = Math.round(height * scale);
+      if (output) queue = frameQueue(gl, output);
       gl.viewport(0, 0, canvas.width, canvas.height);
       gl.uniform1f(gl.getUniformLocation(program, "scale"), scale);
       frame = requestAnimationFrame(draw);
@@ -185,7 +266,8 @@ export function ParticleWave({cover = false}: {cover?: boolean}) {
       event.preventDefault();
       cancelAnimationFrame(frame);
       program = null;
-      canvas.removeAttribute("data-ready");
+      queue = null;
+      (output?.canvas ?? canvas).removeAttribute("data-ready");
     }
 
     const intersection = new IntersectionObserver(([entry]) => {
@@ -193,8 +275,8 @@ export function ParticleWave({cover = false}: {cover?: boolean}) {
       sync();
     });
     const resize = new ResizeObserver(sync);
-    intersection.observe(canvas);
-    resize.observe(canvas);
+    intersection.observe(host);
+    resize.observe(host);
     motion.addEventListener("change", sync);
     document.addEventListener("visibilitychange", sync);
     canvas.addEventListener("webglcontextlost", lost);
@@ -207,13 +289,13 @@ export function ParticleWave({cover = false}: {cover?: boolean}) {
       document.removeEventListener("visibilitychange", sync);
       canvas.removeEventListener("webglcontextlost", lost);
       canvas.removeEventListener("webglcontextrestored", sync);
+      queue?.dispose();
       if (gl && program) gl.deleteProgram(program);
+      host.replaceChildren();
     };
   }, [cover]);
 
   return (
-    <div aria-hidden="true" className={cover ? "cortex-wave-cover" : "cortex-wave"}>
-      <canvas ref={ref} />
-    </div>
+    <div ref={ref} aria-hidden="true" className={cover ? "cortex-wave-cover" : "cortex-wave"} />
   );
 }
