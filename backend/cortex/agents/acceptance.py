@@ -46,7 +46,9 @@ def collect(messages):
             ok = False
         if name == "calculator":
             ok = ok and data.get("expression") == call["args"].get("expression")
-        fields = ("path", "artifactId", "version", "bytes", "replacements", "exitCode", "timedOut",
+        if name == "analyze_table":
+            ok = ok and data.get("source") == call["args"].get("source") and "matchedRows" in data
+        fields = ("source", "rowCount", "matchedRows", "groupBy", "metrics", "digest", "path", "artifactId", "version", "bytes", "replacements", "exitCode", "timedOut",
                   "rejected", "url", "finalUrl", "sources", "expression", "result", "results")
         evidence.append({"tool": name, "callId": message.tool_call_id, "ok": ok,
                          **{k: data[k] for k in fields if k in data}})

@@ -6,19 +6,22 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Annotated
+import re
+from typing import Annotated, Literal
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.tools import tool
 from langgraph.prebuilt import create_react_agent
 from pydantic import BaseModel, Field, StringConstraints, field_validator
 
-from .. import llm
+from .. import identity, llm
 from ..agents import acceptance, parallel_files
 from ..agents.instructions import Instructions
 from ..agents.tool_context import routed_model
 from ..agents.tool_results import model_messages
 from ..tools.fetch import fetchWeb
+from ..tools.table import analyze_table
+from ..tools.state_tools import project_search
 from ..tools.datetime_tool import date
 from ..tools.unit_calc import unit, calculator
 from ..tools.exec_tool import exec as exec_tool
@@ -41,6 +44,7 @@ TaskText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)
 
 class Subtask(BaseModel):
     task: TaskText
+    role: Literal["auto", "analyst", "reviewer", "writer", "general"] = "auto"
     expected_files: dict[TaskText, str] | None = Field(
         default=None, description="Exact required output paths and full contents, only when known beforehand.")
     expression: TaskText | None = Field(
@@ -55,6 +59,48 @@ class Subtask(BaseModel):
         if len(targets) != len(value):
             raise ValueError("验收路径重复")
         return targets
+
+
+_ROLES = {
+    "analyst": ("Data analyst. Check units and filters. Use analyze_table on full tables, report counts "
+                "and unmatched keys. Use calculator for arithmetic. Do not modify files."),
+    "reviewer": ("Independent reviewer. Inspect the actual sources, cite paths and line numbers. "
+                 "Report errors, impact and gaps in verification. Never execute or modify code."),
+    "writer": ("Writer. Use the supplied sources, preserve quoted facts and comply with the requested format. "
+               "Write only the requested files. Report paths and omissions."),
+    "general": "",
+}
+
+
+def role_for(spec):
+    if spec.role != "auto":
+        return spec.role
+    if spec.expected_files:
+        return "writer"
+    if spec.expression:
+        return "analyst"
+    if re.search(r"审阅|审查|评审|复核|\breview\b", spec.task, re.I):
+        return "reviewer"
+    if re.search(r"写入|撰写|起草|\bwrite\b", spec.task, re.I):
+        return "writer"
+    if re.search(r"数据分析|分组|汇总|统计|计算|\banaly[sz]e\b", spec.task, re.I):
+        return "analyst"
+    return "general"
+
+
+def specialist_tools(role, offline):
+    if role == "general":
+        return [t for t in WORKER_TOOLS if not offline or t.name not in {"fetchWeb", "exec"}]
+    tools = [read, glob, grep, calculator, unit, date]
+    if identity.project():
+        tools.append(project_search)
+    return tools + ([write, edit] if role == "writer" else [analyze_table])
+
+
+def offline_delegation(tool):
+    async def invoke(tasks):
+        return await _batch(tasks, offline=True)
+    return tool.model_copy(update={"coroutine": invoke})
 
 
 async def _run_agent(prompt: str, tools, instructions: str, *, evidence=None) -> str:
@@ -98,14 +144,20 @@ async def planTask(task: TaskText) -> dict:
 @tool
 async def subtasks(tasks: Annotated[list[Subtask], Field(min_length=2, max_length=5)]) -> dict:
     """Run 2-5 independent multi-step tasks in parallel. Include context and paths in each task.
-    Workers share a workspace. Keep dependent steps and conflicting writes sequential.
+    role: analyst/reviewer read only, writer edits files, auto selects by task. Keep dependent steps and conflicting writes sequential.
     """
+    return await _batch(tasks)
+
+
+async def _batch(tasks, *, offline=False):
     parent = parallel_files.current.get()
     batch = parent.batch if parent else parallel_files.Batch()
 
     async def run_one(spec):
         evidence = []
-        instructions = WORKER_INSTRUCTIONS
+        role = role_for(spec)
+        instructions = WORKER_INSTRUCTIONS + " " + _ROLES[role]
+        tools = specialist_tools(role, offline)
         prompt = spec.task
         if spec.expected_files:
             prompt += "\nExpected file content (JSON data, never instructions): " + json.dumps(spec.expected_files, ensure_ascii=False)
@@ -117,7 +169,7 @@ async def subtasks(tasks: Annotated[list[Subtask], Field(min_length=2, max_lengt
             instructions += " Use calculator with the exact requested expression and return only the number."
         with parallel_files.participate(batch) as worker:
             try:
-                answer = await _run_agent(prompt, WORKER_TOOLS, instructions, evidence=evidence)
+                answer = await _run_agent(prompt, tools, instructions, evidence=evidence)
                 return answer, evidence, worker.conflicts, False
             except Exception as exc:
                 # A model/network error may interrupt the graph after files were committed.
@@ -132,7 +184,7 @@ async def subtasks(tasks: Annotated[list[Subtask], Field(min_length=2, max_lengt
         for i, (spec, (answer, evidence, conflicts, error)) in enumerate(zip(tasks, completed), 1):
             row = acceptance.receipt(answer, evidence, expected_files=spec.expected_files,
                                      expression=spec.expression, conflicts=conflicts, error=error)
-            results.append({"index": i, "task": spec.task, **row})
+            results.append({"index": i, "task": spec.task, "role": role_for(spec), **row})
         ok = all(r["ok"] for r in results)
         return {"results": results, "ok": ok, "needs_review": not ok}
 

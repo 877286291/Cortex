@@ -673,7 +673,9 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
     # escaping the graph and killing the whole run mid-stream.
     available = scoped_tools(coordinator_tools(), check.read_only)
     if not search_enabled:
-        available = [t for t in available if t.name not in {"webSearch", "fetchWeb"}]
+        from ..tools.delegate import offline_delegation
+        available = [offline_delegation(t) if t.name == "subtasks" else t for t in available
+                     if t.name not in {"webSearch", "fetchWeb"}]
     if web_urls is not None:
         excluded = {"browser", "subtasks", "exec", "webSearch"}
         if not web_urls:

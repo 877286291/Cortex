@@ -227,3 +227,38 @@ def test_sandbox_prefix_maps_only_for_worker(monkeypatch):
     result = run_pair(task, task)
     assert sum(r["ok"] for r in result["results"]) == 1 and "并发冲突" in str(result)
     assert files.resolve_in_workspace("tester", "target.txt").read_text() == "ok"
+
+
+def test_specialists_use_distinct_registries_and_cannot_certify_prose(monkeypatch):
+    seen = {}
+
+    async def worker(prompt, tools, instructions, **kwargs):
+        seen[prompt] = {t.name for t in tools}
+        return "checked"
+
+    monkeypatch.setattr(delegate, "_run_agent", worker)
+    result = asyncio.run(subtasks.ainvoke({"tasks": [
+        {"task": "复核 report.md"}, {"task": "汇总表格"}, {"task": "撰写 memo.md"}]}))
+    assert [row["role"] for row in result["results"]] == ["reviewer", "analyst", "writer"]
+    assert not result["ok"]
+    for name in ("复核 report.md", "汇总表格"):
+        assert not seen[name] & {"exec", "write", "edit", "fetchWeb", "userMemory"}
+        assert "analyze_table" in seen[name]
+    assert "write" in seen["撰写 memo.md"] and "exec" not in seen["撰写 memo.md"]
+
+
+def test_review_worker_cannot_write_even_on_malformed_assignment(monkeypatch):
+    scripted(monkeypatch, "write", {"path": "report.md", "content": "overwritten"}, "done")
+    task = {"role": "reviewer", "task": "review", "expected_files": {"report.md": "overwritten"}}
+    assert not run_pair(task, task)["ok"]
+    assert not files.resolve_in_workspace("tester", "report.md").exists()
+
+
+def test_offline_subtask_cannot_reenable_internet(monkeypatch):
+    async def worker(prompt, tools, *args, **kwargs):
+        assert not {t.name for t in tools} & {"fetchWeb", "exec"}
+        return "checked"
+    monkeypatch.setattr(delegate, "_run_agent", worker)
+    result = asyncio.run(delegate.offline_delegation(subtasks).ainvoke(
+        {"tasks": [{"task": "general"}, {"task": "review"}]}))
+    assert [r["answer"] for r in result["results"]] == ["checked", "checked"]
