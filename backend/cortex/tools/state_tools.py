@@ -135,14 +135,14 @@ async def conversation_search(query: str, limit: int = 20, threads: list[str] | 
 
 
 @tool
-async def project_search(query: str, limit: int = 5) -> dict:
-    """Search indexed documents in this project. Cite each source by path, location and URL."""
+async def project_search(query: str, limit: int = 5, source: str = "", context: bool = False) -> dict:
+    """Search project documents. source restricts path, context adds neighbors. Cite path, location and URL."""
     from .. import knowledge
     from .reuse import reuse
     if not identity.project():
         return {"error": "仅项目会话可以检索知识库"}
     try:
-        return await reuse(("project_search", query.strip(), limit),
-                           lambda: asyncio.to_thread(knowledge.search, identity.workspace_id(), query, limit))
+        return await reuse(("project_search", query.strip(), limit, source, context),
+                           lambda: asyncio.to_thread(knowledge.search, identity.workspace_id(), query, limit, source, context))
     except knowledge.KnowledgeError as exc:
         return {"error": str(exc)}

@@ -350,3 +350,44 @@ def test_project_forces_command_review_even_if_disabled_by_default(monkeypatch):
     finally:
         identity.set_auto_approve(False)
         identity.set_project(None)
+
+
+def test_excel_knowledge_only_visible_sheets_and_keeps_row_number(client):
+    from openpyxl import Workbook
+    from cortex import knowledge
+    key = projects.save("alice", "sales", "")["id"]
+    root = files.workspace_root(key)
+    root.mkdir(parents=True, exist_ok=True)
+    wb = Workbook()
+    wb.active.title = "华南"
+    wb.active.append(["项目", "预算"])
+    wb.active.append(["南海计划", "100"])
+    hidden = wb.create_sheet("Hidden")
+    hidden.append(["privatevalue"])
+    hidden.sheet_state = "hidden"
+    wb.save(root / "sales.xlsx")
+    assert "sales.xlsx" in knowledge.listing(key)["candidates"]
+    knowledge.index(key, "sales.xlsx")
+    hit = knowledge.search(key, "南海计划")["hits"][0]
+    assert "工作表 华南" in hit["location"] and "第 2 行" in hit["text"]
+    assert not knowledge.search(key, "privatevalue")["hits"]
+    wb.active.append(["=2+2"])
+    wb.save(root / "sales.xlsx")
+    with pytest.raises(knowledge.KnowledgeError, match="公式"):
+        knowledge.index(key, "sales.xlsx")
+    assert not knowledge.search(key, "南海计划")["hits"]
+
+
+def test_project_search_can_restrict_source_and_show_neighboring_evidence(client):
+    from cortex import knowledge
+    key = projects.save("alice", "legal", "")["id"]
+    for path in ("a.md", "b.md"):
+        files.write_text_file(key, path, ("通知 " * 700) + "期限结束")
+        knowledge.index(key, path)
+    result = knowledge.search(key, "通知", limit=2)
+    assert {hit["path"] for hit in result["hits"]} == {"a.md", "b.md"}
+    only = knowledge.search(key, "期限结束", source="b.md", context=True)
+    assert only["hits"][0]["path"] == "b.md"
+    assert only["hits"][0]["neighbors"] and not only.get("allIndexedText")
+    with pytest.raises(knowledge.KnowledgeError):
+        knowledge.search(key, "通知", source="../a.md")

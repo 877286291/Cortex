@@ -3,10 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import io
 import json
 import operator
-import zipfile
 from decimal import Decimal, localcontext
 from pathlib import Path
 from typing import Annotated, Literal
@@ -16,6 +14,7 @@ from pydantic import BaseModel, Field
 
 from .. import files, identity, online_table
 from ..source_errors import SourceError
+from ..workbooks import open_workbook, sheet_rows
 
 Column = Annotated[str, Field(min_length=1, max_length=80)]
 _COMPARE = {"gt": operator.gt, "ge": operator.ge, "lt": operator.lt, "le": operator.le}
@@ -36,43 +35,25 @@ class Join(BaseModel, extra="forbid"):
 
 
 def _workbook(raw, sheet):
-    from openpyxl import load_workbook
-    from openpyxl.utils.exceptions import InvalidFileException
-
-    try:
-        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-            if len(archive.filelist) > 1000 or sum(f.file_size for f in archive.filelist) > 16 * 1024**2:
-                raise SourceError("Excel 解压后过大，请拆分工作簿")
-        workbook = load_workbook(io.BytesIO(raw), read_only=True, data_only=False, keep_links=False)
-        try:
-            sheets = [ws.title for ws in workbook.worksheets]
-            if not sheets or sheet and sheet not in sheets:
-                raise SourceError(f"请选择已有工作表 {sheets[:20]}")
-            selected = workbook[sheet or sheets[0]]
-            selected.reset_dimensions()
-            rows = []
-            header = None
-            for i, cells in enumerate(selected.iter_rows(), 1):
-                if i > online_table.MAX_ROWS + 1 or len(cells) > online_table.MAX_COLUMNS:
-                    raise SourceError("Excel 最多支持 10000 行数据、50 列")
-                if any(c.data_type in ("f", "e") for c in cells):
-                    raise SourceError("工作表含公式或错误单元格，请先核对并转为值")
-                values = ["" if c.value is None else str(c.value).strip() for c in cells]
-                if header is None:
-                    header = values
-                    if not header or len(set(header)) != len(header) or any(not v or len(v) > 80 for v in header):
-                        raise SourceError("Excel 首行需要非空且唯一的列名")
-                elif any(values):
-                    if len(values) > len(header):
-                        raise SourceError(f"Excel 第 {i} 行超出表头范围")
-                    rows.append(dict(zip(header, values)))
-            if not rows:
-                raise SourceError("工作表没有数据")
-            return rows, header, {"sheet": selected.title, "sheets": sheets[:20]}
-        finally:
-            workbook.close()
-    except (zipfile.BadZipFile, ValueError, KeyError, InvalidFileException, OSError, SyntaxError) as exc:
-        raise SourceError("无法读取工作簿，请检查 XLSX 文件") from exc
+    with open_workbook(raw) as workbook:
+        sheets = [ws.title for ws in workbook.worksheets]
+        if not sheets or sheet and sheet not in sheets:
+            raise SourceError(f"请选择已有工作表 {sheets[:20]}")
+        selected = workbook[sheet or sheets[0]]
+        rows = []
+        header = None
+        for i, values in sheet_rows(selected):
+            if header is None:
+                header = values
+                if not header or len(set(header)) != len(header) or any(not v or len(v) > 80 for v in header):
+                    raise SourceError("Excel 首行需要非空且唯一的列名")
+            elif any(values):
+                if len(values) > len(header):
+                    raise SourceError(f"Excel 第 {i} 行超出表头范围")
+                rows.append(dict(zip(header, values)))
+        if not rows:
+            raise SourceError("工作表没有数据")
+        return rows, header, {"sheet": selected.title, "sheets": sheets[:20]}
 
 
 def _load(source, sheet, snapshot):

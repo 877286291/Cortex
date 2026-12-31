@@ -15,8 +15,10 @@ from urllib.parse import urlencode
 import httpx
 
 from . import artifacts, config, files, projects
+from .source_errors import SourceError
+from .workbooks import open_workbook, sheet_rows
 
-FORMATS = {".md", ".txt", ".csv", ".json", ".pdf", ".docx"}
+FORMATS = {".md", ".txt", ".csv", ".json", ".pdf", ".docx", ".xlsx"}
 MAX_CHUNKS = 200
 
 
@@ -92,6 +94,26 @@ def _pages(data, ext):
             except (OSError, subprocess.SubprocessError, ValueError) as exc:
                 raise KnowledgeError("扫描页识别失败或超时，请检查 OCR 环境或拆分 PDF") from exc
         yield from pages.items()
+    elif ext == ".xlsx":
+        try:
+            with open_workbook(data) as workbook:
+                for sheet in workbook.worksheets:
+                    if sheet.sheet_state != "visible":
+                        continue
+                    lines = []
+                    size = 0
+                    for number, values in sheet_rows(sheet):
+                        if not any(values):
+                            continue
+                        line = f"第 {number} 行 " + " | ".join(values)
+                        size += len(line)
+                        if size > MAX_CHUNKS * 720:
+                            raise KnowledgeError("工作表过长，请拆分后添加")
+                        lines.append(line)
+                    if lines:
+                        yield sheet.title, "\n".join(lines)
+        except SourceError as exc:
+            raise KnowledgeError(str(exc)) from exc
     elif ext == ".docx":
         from docx import Document
         with zipfile.ZipFile(io.BytesIO(data)) as z:
@@ -246,10 +268,15 @@ def _terms(text):
             yield word
 
 
-def search(key, query, limit=5):
+def search(key, query, limit=5, source="", context=False):
     query = query.strip()[:500]
     if not query:
         raise KnowledgeError("请输入检索内容")
+    if source:
+        try:
+            _validate(source)
+        except artifacts.ArchiveError as exc:
+            raise KnowledgeError("文件路径无效") from exc
     failed = _refresh(key)
     terms = set(_terms(query))
     degraded = False
@@ -261,10 +288,12 @@ def search(key, query, limit=5):
             degraded = True
     hits = []
     documents = 0
-    complete = True
+    complete = not source
     with projects._db() as db:
         for row in db.execute("SELECT * FROM project_docs WHERE project=?", (key,)):
             path = row["path"]
+            if source and path != source:
+                continue
             documents += 1
             if not _matches_source(db, key, path, row["stamp"], _current(key, path)):
                 complete = False
@@ -272,7 +301,7 @@ def search(key, query, limit=5):
             chunks = json.loads(row["chunks"])
             if len(chunks) != 1 or Path(path).suffix.lower() not in {".md", ".txt", ".csv", ".json"}:
                 complete = False
-            for chunk in chunks:
+            for index, chunk in enumerate(chunks):
                 text = chunk["text"]
                 score = len(terms.intersection(_terms(text))) / max(len(terms), 1)
                 if query.casefold() in text.casefold():
@@ -284,11 +313,28 @@ def search(key, query, limit=5):
                         score += cosine
                 if score:
                     loc = f"第 {chunk['page']} 页 · " if chunk["page"] else ""
+                    if isinstance(chunk["page"], str):
+                        loc = f"工作表 {chunk['page']} · "
                     loc += f"片段 {chunk['section']}"
                     url = f"/workspace/{key}/file?" + urlencode({"path": path, "download": 1})
-                    hits.append(dict(path=path, location=loc, text=text, url=url, score=score))
-    hits.sort(key=lambda h: h["score"], reverse=True)
+                    hit = dict(path=path, location=loc, text=text, url=url, score=score)
+                    if context:
+                        hit["neighbors"] = [
+                            {"section": chunks[j]["section"], "text": chunks[j]["text"]}
+                            for j in (index-1, index+1) if 0 <= j < len(chunks) and chunks[j]["page"] == chunk["page"]
+                        ]
+                    hits.append(hit)
+    # Give equally strong matches from distinct documents a chance before a
+    # long document's many overlapping chunks fill the entire result window.
+    seen = set()
+    for hit in hits:
+        tie = hit["score"], hit["path"]
+        hit["_duplicate"] = tie in seen
+        seen.add(tie)
+    hits.sort(key=lambda h: (-h["score"], h["_duplicate"], h["path"]))
     selected = hits[:max(1, min(10, limit))]
+    for hit in selected:
+        hit.pop("_duplicate")
     result = dict(hits=selected, degraded=degraded)
     if failed:
         result["syncFailed"] = failed
