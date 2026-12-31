@@ -5,10 +5,8 @@ uvicorn
 python-dotenv
 langgraph
 langgraph-prebuilt
-langchain
 langchain-core
 langchain-openai
-ag-ui-protocol
 pydantic
 httpx
 python-multipart
