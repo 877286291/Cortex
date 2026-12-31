@@ -30,7 +30,7 @@ _READ_ONLY = re.compile(
     r"(?:不要|不准|不得|禁止|不可|无需|别|不)(?:再|做任何|进行任何|做|进行)?(?:改动|改写|动|改|修改|写入|写|编辑|覆盖|删除|更新|保存|生成|创建|新建)|"
     r"\b(?:read[- ]only|do not (?:edit|modify|write|change|touch)|without (?:editing|modifying|changing))\b", re.I)
 _DELIVERY = re.compile(r"交付|发给我|给我下载|提供下载|可下载|作为附件|文件卡片|\b(?:deliver|send me|attach)\b", re.I)
-_READ_TOOLS = frozenset(("analyze_table", "read", "glob", "grep", "present_files", "askUserQuestion", "calculator",
+_READ_TOOLS = frozenset(("compare_files", "analyze_table", "read", "glob", "grep", "present_files", "askUserQuestion", "calculator",
                          "date", "unit", "project_search", "conversation_search", "fetchWeb", "webSearch",
                          "list_skills", "get_skill"))
 
@@ -51,7 +51,8 @@ def read_only_turn(text):
 
 def scoped_tools(tools, read_only):
     # Filter the executor registry before dynamic loading, not just advertised schemas.
-    return [t for t in tools if t.name in _READ_TOOLS] if read_only else tools
+    return [t for t in tools if t.name in _READ_TOOLS or
+            (t.metadata or {}).get("presetOf") in _READ_TOOLS] if read_only else tools
 
 
 def recent_tools(uid, thread_id, text, last_files=None):

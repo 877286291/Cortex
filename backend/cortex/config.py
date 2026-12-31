@@ -40,6 +40,8 @@ MODEL_CHOICES = tuple(dict.fromkeys([DEFAULT_MODEL, *EXTRA_MODEL_CHOICES]))
 #   thinkingEffort "auto" is resolved locally. Only provider efforts reach the model.
 THINKING_EFFORT_CHOICES = ("auto", "low", "medium", "xhigh")
 
+TOOL_PRESETS = os.environ.get("CORTEX_TOOL_PRESETS", "")
+
 # ── Per-user workspace (host bind dir backing the Docker containers) ──────
 WORKSPACE_BASE = Path(
     os.environ.get("CORTEX_WORKSPACE_DIR", os.path.join(os.path.expanduser("~"), ".cortex", "workspaces"))

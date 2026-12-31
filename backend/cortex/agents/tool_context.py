@@ -16,7 +16,7 @@ from .tool_loop import finish_without_tools, stop_reason
 
 
 @tool
-def load_tools(group: Literal["files", "web", "state", "skills", "all"] = "all") -> str:
+def load_tools(group: Literal["files", "web", "state", "skills", "extensions", "all"] = "all") -> str:
     """Expose missing tools for this turn. Prefer a group. No action is executed."""
     return group
 
@@ -25,12 +25,14 @@ def load_tools(group: Literal["files", "web", "state", "skills", "all"] = "all")
 _FILES = "read glob grep"
 _EDIT = _FILES + " write edit present_files"
 _CATALOG = {
-    "files": set((_EDIT + " exec analyze_table").split()),
+    "files": set((_EDIT + " exec analyze_table compare_files").split()),
+    "extensions": {"compare_files"},
     "web": {"webSearch", "fetchWeb", "exec"},
     "state": {"todo", "conversation_search", "userMemory", "project_search"},
     "skills": {"list_skills", "get_skill", "save_skill"},
 }
 _GROUPS = (
+    ("compare_files", r"差异|对比|比较文件|\bdiff\b|compare files"),
     ("analyze_table", r"表格|分组|关联|透视表|工作表|数据分析|\b(?:csv|xlsx|excel|spreadsheet)\b"),
     (_FILES, r"@|[\w-]\.[a-z][a-z0-9]{0,9}(?![a-z0-9])|路径|文件|附件|目录|工作区|查找|读取|那份|表格|"
              r"\b(files?|workspace|folder|directory|read|find|search|attachments?)\b"),
@@ -147,6 +149,8 @@ def selected_names(text: str, tools, skill_note: str = "") -> set[str]:
         names.discard("webSearch")
     # Skill prose often describes alternative workflows. Include named tools without
     # treating every example, incidental file type or command as a user request.
+    if re.search(r"扩展工具|工具预设|tool presets|extensions", text, re.I):
+        names.update(n for n in available if n.startswith("ext_"))
     explicit = text + "\n" + skill_note
     names.update(n for n in available if re.search(rf"(?<![a-z_]){re.escape(n)}(?![a-z_])", explicit, re.I))
     if not names.intersection(available):
@@ -361,6 +365,8 @@ def routed_model(model, tools: list, text: str, skill_note: str = "", *, carry=(
                 group = str(message.content)
                 if group == "all" or group not in _CATALOG:
                     return bind(frozenset(available), budget)
+                if group == "extensions":
+                    visible.update(n for n in available if n.startswith("ext_"))
                 visible.update(available.intersection(_CATALOG[group]))
         return bind(frozenset(visible), budget)
 
