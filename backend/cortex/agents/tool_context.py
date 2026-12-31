@@ -49,7 +49,7 @@ _GROUPS = (
     ("planTask todo", r"路线图|规划|实施计划|\b(roadmap|plan)\b"),
     ("subtasks todo", r"并行|子任务|委派|分工|\b(parallel|delegat\w*|subtasks?)\b"),
     ("show_widget present_files", r"可视化|图表|绘图|画图|展示|卡片|\b(chart|visuali[sz]e|widget|diagram)\b"),
-    ("browser exec show_widget " + _EDIT, r"浏览器|截屏|截图|点击|填表|(?:制作|开发|创建|设计|搭建|预览).{0,8}(?:网页|网站|页面)|\b(browser|screenshot|html)\b"),
+    ("browser exec show_widget " + _EDIT, r"浏览器|截屏|截图|点击|填表|下拉框|下拉菜单|(?:制作|开发|创建|设计|搭建|预览).{0,8}(?:网页|网站|页面)|\b(browser|screenshot|html)\b"),
     ("exec", r"(?<![a-z_])curl(?![a-z_])"),
     ("exec todo " + _EDIT, r"命令(?!名)|终端|运行|执行|测试|脚本|代码|安装|重构|修复|开发|部署|删除|批量|"
                           r"\b(run|shell|test|script|code|install|debug|fix|build|deploy|git|python|delete)\b"),

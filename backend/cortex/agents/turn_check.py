@@ -148,6 +148,7 @@ class TurnCheck:
         self.test_requested = False
         self.browser_action = None
         self.verify_page = False
+        self.expected_text = ""
         self.interacted = False
         self.passed = set()
         self.attempted = False
@@ -178,10 +179,14 @@ class TurnCheck:
         if not self.read_only and not re.search(r"不用|无需|禁止|不要|do not|don't", text, re.I):
             if re.search(r"(?<!可)点击|单击|\bclick\b", text, re.I):
                 self.browser_action = "click"
+            elif re.search(r"下拉(?:框|菜单).*(?:选中|选择)|选择.*下拉(?:框|菜单)", text):
+                self.browser_action = "select"
             elif re.search(r"(?:浏览器|页面|表单).*(?:输入|填写)", text):
                 self.browser_action = "type"
             if self.browser_action:
                 self.verify_page = bool(re.search(r"验证|确认|核对|检查|\b(?:verify|check|confirm)\b", text, re.I))
+                if match := re.search(r'(?:验证|确认|检查|核对).{0,15}(?:出现|显示|包含|看到)\s*[“「"]([^”」"\n]{1,120})[”」"]', text):
+                    self.expected_text = match[1]
                 self.pending["browser"] = "确认页面操作命中目标元素" + ("，操作后用 snapshot 检查页面结果" if self.verify_page else "")
             self.commands = requested_checks(text)
             self.test_requested = not self.commands and bool(re.search(
@@ -283,7 +288,7 @@ class TurnCheck:
             self.attempted = True
         if name == "browser":
             action = data.get("action")
-            if action in {"click", "type", "eval"} or error or data.get("error"):
+            if action in {"click", "type", "select", "eval"} or error or data.get("error"):
                 self.attempted = True
             if self.browser_action and not self.rejected and not (error or data.get("error") or data.get("rejected")):
                 result = data.get("result")
@@ -296,7 +301,8 @@ class TurnCheck:
                         self.pending["browser"] = "操作后用 snapshot 检查页面结果"
                     else:
                         self.pending.pop("browser", None)
-                elif (self.interacted and action == "snapshot" and found and result.get("text")):
+                elif (self.interacted and action in {"snapshot", "wait"} and found and result.get("text")
+                      and self.expected_text in result["text"]):
                     self.pending.pop("browser", None)
         if name == "exec":
             command = data.get("command")

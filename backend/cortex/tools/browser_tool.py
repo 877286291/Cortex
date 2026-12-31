@@ -30,28 +30,74 @@ _SNAP_JS = """(() => {
           text: (el.innerText || "").slice(0, 8000)};
 })()"""
 
-_CLICK_JS = """(() => {
-  const el = document.querySelector(__SEL__);
-  if (!el) return {found: false};
-  el.scrollIntoView({block: "center"});
-  const r = {found: true, tag: el.tagName.toLowerCase(),
-             text: (el.textContent || "").trim().slice(0, 80),
-             href: el.href || null};
-  el.click();
-  return r;
+_ELEMENTS_JS = """(() => {
+  const els = [...document.querySelectorAll(
+    'a[href],button,input:not([type=hidden]),textarea,select,[role=button],[role=link],[contenteditable=true]')];
+  const visible = els.filter(el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible');
+  function selector(el) {
+    const path = [];
+    for (let e = el; e; e = e.parentElement) {
+      if (e.id && document.querySelectorAll('#' + CSS.escape(e.id)).length === 1) {
+        path.unshift('#' + CSS.escape(e.id));
+        break;
+      }
+      const n = e.parentElement ? Array.from(e.parentElement.children).indexOf(e)+1 : 1;
+      path.unshift(e.localName + ':nth-child(' + n + ')');
+    }
+    return path.join(' > ');
+  }
+  return {url:location.href, total:visible.length, elements:visible.slice(0, 60).map(el => ({
+    selector:selector(el), tag:el.localName, type:el.type || el.getAttribute('role'),
+    label:(el.getAttribute('aria-label') || el.labels?.[0]?.innerText || el.placeholder ||
+           el.innerText || el.title || '').trim().slice(0,100),
+    disabled:el.matches(':disabled,[aria-disabled=true]'),
+    options:el.options ? Array.from(el.options).slice(0,20).map(o=>o.text.slice(0,80)) : undefined
+  }))};
 })()"""
 
-_TYPE_JS = """(() => {
-  const el = document.querySelector(__SEL__);
-  if (!el) return {found: false};
-  const proto = el instanceof HTMLTextAreaElement
-    ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-  const desc = Object.getOwnPropertyDescriptor(proto, "value");
-  desc.set.call(el, __TEXT__);
-  el.dispatchEvent(new Event("input", {bubbles: true}));
-  el.dispatchEvent(new Event("change", {bubbles: true}));
-  return {found: true, value: el.value};
-})()"""
+_ACTION_JS = """(({action, selector, text}) => {
+  let matches;
+  try { matches = document.querySelectorAll(selector); }
+  catch { return {found:false, error:'无效的 CSS 选择器'}; }
+  if (matches.length !== 1) return {found:false, count:matches.length, error:'请用 elements 定位唯一元素'};
+  const el = matches[0];
+  if (!el.getClientRects().length || getComputedStyle(el).visibility !== 'visible' ||
+      el.matches(':disabled,[aria-disabled=true]')) return {found:false, error:'元素不可见或已禁用'};
+  el.scrollIntoView({block:'center'});
+  if (action === 'click') {
+    el.click();
+    return {found:true, tag:el.localName};
+  }
+  if (action === 'select') {
+    if (!(el instanceof HTMLSelectElement)) return {found:false, error:'目标不是下拉框'};
+    const opts = Array.from(el.options).filter(o => o.value === text || o.text.trim() === text);
+    if (opts.length !== 1 || opts[0].matches(':disabled')) return {found:false, error:'缺少唯一可用选项'};
+    el.selectedIndex = opts[0].index;
+  } else {
+    if (!(el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) || el.readOnly ||
+        ['button','submit','reset','file','checkbox','radio','image'].includes(el.type))
+      return {found:false, error:'目标不可输入'};
+    const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto,'value').set.call(el,text);
+  }
+  el.dispatchEvent(new Event('input',{bubbles:true}));
+  el.dispatchEvent(new Event('change',{bubbles:true}));
+  return {found:action === 'select' ? el.value === text || el.selectedOptions[0]?.text.trim() === text
+                                    : el.value === text, tag:el.localName};
+})(__ARGS__)"""
+
+_WAIT_JS = """(({selector, text}) => {
+  let el;
+  try { el = selector ? document.querySelector(selector) : document.body; }
+  catch { return {found:false, error:'无效的 CSS 选择器'}; }
+  if (!el || !el.getClientRects().length || getComputedStyle(el).visibility !== 'visible') return {found:false};
+  const body = el.innerText || '';
+  const pos = body.indexOf(text);
+  if (pos < 0) return {found:false};
+  return {found:true, url:location.href, text:body.slice(Math.max(pos-120,0),pos+text.length+240)};
+})(__ARGS__)"""
+
+_action_locks = {}
 
 
 def _js(s: str) -> str:
@@ -74,7 +120,7 @@ def _save_shot(uid: str, data: bytes) -> str:
 
 @tool
 async def browser(
-    action: Literal["open", "screenshot", "click", "type", "snapshot", "eval", "console", "close"],
+    action: Literal["open", "screenshot", "click", "type", "snapshot", "eval", "console", "close", "elements", "select", "wait"],
     url: str = "",
     selector: str = "",
     text: str = "",
@@ -86,15 +132,18 @@ async def browser(
     """Control one persistent browser page sequentially. Start local servers in the background
     via exec, then open an http(s) url (localhost for workspace servers). screenshot returns
     an image and a saved path, snapshot reads visible text. click/type use a CSS selector,
-    type takes text. eval runs a JS expression. Check console for page errors.
+    elements lists unique selectors. type/select take text. wait polls for visible selector or text
+    up to waitMs. eval runs JS. Check console for errors.
     """
     uid = identity.workspace_id()
     if not uid:
         return {"error": "no user identified for this request"}
     act = (action or "").strip().lower()
-    if act not in ("open", "screenshot", "click", "type", "snapshot", "eval", "console", "close"):
-        return {"error": f"unknown action: {action!r} (open|screenshot|click|type|snapshot|eval|console|close)"}
+    async with _action_locks.setdefault(uid, asyncio.Lock()):
+        return await _serialized(uid, act, url, selector, text, expression, fullPage, waitMs, tool_call_id)
 
+
+async def _serialized(uid, act, url, selector, text, expression, fullPage, waitMs, tool_call_id):
     if act == "close":
         s = browser_cdp._sessions.get(uid)  # noqa: SLF001 - no launch on close
         if s is not None:
@@ -160,22 +209,32 @@ async def _do_action(s, uid: str, act: str, url: str, selector: str, text: str,
                         "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(data).decode()}})
         return ToolMessage(content=content, tool_call_id=tool_call_id, name="browser")
 
-    if act == "click":
-        if not selector:
-            return {"error": "click 需要 CSS selector"}
-        before = page.url
-        r = await page.eval(_CLICK_JS.replace("__SEL__", _js(selector)))
-        await _settle(page, 800)
-        return {"action": "click", "result": r, "url": page.url, "title": page.title,
-                "navigated": page.url != before}
+    if act == "elements":
+        result = await page.eval(_ELEMENTS_JS)
+        return {"action": act, "result": result} if result else {"error": "无法枚举页面元素"}
 
-    if act == "type":
+    if act in {"click", "type", "select", "wait"}:
+        args = json.dumps(dict(action=act, selector=selector, text=text))
+        if act == "wait":
+            if not (selector or text):
+                return {"error": "wait 需要 selector 或 text"}
+            deadline = time.monotonic() + min(10000, max(waitMs, 0)) / 1000
+            while True:
+                result = await page.eval(_WAIT_JS.replace("__ARGS__", args)) or {"found": False}
+                if result.get("found") or result.get("error"):
+                    return {"action": act, "result": result}
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return {"action": act, "result": result, "timedOut": True}
+                await asyncio.sleep(min(.15, remaining))
         if not selector:
-            return {"error": "type 需要 CSS selector"}
-        r = await page.eval(_TYPE_JS.replace("__SEL__", _js(selector))
-                            .replace("__TEXT__", _js(text)))
-        await _settle(page, 400)
-        return {"action": "type", "result": r, "url": page.url, "title": page.title}
+            return {"error": f"{act} 需要 CSS selector"}
+        before = page.url
+        result = await page.eval(_ACTION_JS.replace("__ARGS__", args)) or {"found": False}
+        if result.get("found"):
+            await _settle(page, 800 if act == "click" else 400)
+        return {"action": act, "result": result, "url": page.url, "title": page.title,
+                "navigated": page.url != before}
 
     if act == "snapshot":
         r = await page.eval(_SNAP_JS.replace("__SEL__", _js(selector))) or {"found": False}
