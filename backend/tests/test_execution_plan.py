@@ -98,8 +98,17 @@ def test_join_with_composite_filters_and_duplicate_guard(root, how, matched):
     assert table("items.csv", filters=conditions, join=spec)["matchedRows"] == matched - 2
     assert table("items.csv", filters=conditions, join=spec, match_any=True)["matchedRows"] == matched
     (root / "teams.json").write_text('[{"id":1},{"id":1}]')
-    with pytest.raises(SourceError, match="唯一"):
+    with pytest.raises(SourceError, match="右表 teams.json.*id.*重复.*唯一"):
         table("items.csv", join=spec)
+
+
+def test_join_column_errors_identify_the_affected_source(root):
+    (root / "items.csv").write_text("team,amount\nA,2\n")
+    (root / "teams.csv").write_text("key,region\nA,North\n")
+    with pytest.raises(SourceError, match="右表 teams.csv 未找到列.*team.*key"):
+        table("items.csv", join=dict(source="teams.csv", left="team", right="team"))
+    with pytest.raises(SourceError, match="左表 items.csv 未找到列.*key.*team"):
+        table("items.csv", join=dict(source="teams.csv", left="key", right="key"))
 
 
 def test_bad_analytics_inputs_never_return_partial_totals(root):
@@ -131,6 +140,19 @@ def test_schema_error_adds_prerequisite_and_blocks_premature_write(root, monkeyp
     assert updates[-1]["remaining"] == 0
     assert meta["executionPlan"]["adjustments"][0]["reason"] == "数据不符合要求"
     assert answer == "已写入" and (root / "result.txt").read_text() == "A 3"
+
+
+def test_unresolved_join_conflict_survives_final_claim_guard(root, monkeypatch):
+    (root / "items.csv").write_text("team,amount\nA,2\n")
+    (root / "teams.csv").write_text("key,region\nA,East\nA,West\n")
+    md = {}
+    reply, _ = invoke(monkeypatch, [
+        call("analyze_table", source="items.csv", group_by=["region"], metrics=["sum:amount"],
+             join=dict(source="teams.csv", left="team", right="key")),
+        AIMessage(content="统计结果为 4"), AIMessage(content="统计结果为 4")],
+        "分析 items.csv 和 teams.csv，按 team 和 key 左关联，按 region 汇总 amount", metadata=md)
+    assert "teams.csv" in reply and "重复" in reply and "统计结果为 4" not in reply
+    assert md["acceptance"]["status"] == "incomplete"
 
 
 def test_independent_reads_and_unique_path_repair(root, monkeypatch):
@@ -213,3 +235,17 @@ def test_csv_summary_beyond_read_page(root, monkeypatch):
            "读取 data.csv，按 team 汇总 amount，写入 sum.csv，表头 team,amount。", results=results)
     assert json.loads(results[0])["groupSum"] == {"A": "3000"}
     assert (root / "sum.csv").read_text() == "team,amount\nA,3000\n"
+
+
+@pytest.mark.parametrize("summary", ["", " 总计 2,568.00。"])
+def test_missing_grand_total_uses_only_filtered_rows(root, monkeypatch, summary):
+    (root / "sales.csv").write_text("team,amount,status\nA,856,paid\nB,1712,paid\nC,100,void\n")
+    result, _ = invoke(monkeypatch, [
+        call("analyze_table", source="sales.csv", group_by=["team"], metrics=["count", "sum:amount"],
+             filters=[dict(column="status", op="eq", value="paid")]),
+        AIMessage(content="A 组 856，B 组 1712。" + summary)],
+        "分析 sales.csv，只统计 status 为 paid 的行，按 team 汇总 amount，并列出各组行数和总金额。")
+    assert result.replace(",", "").count("2568") == 1
+    assert "2668" not in result
+    if not summary:
+        assert "命中 2 行" in result

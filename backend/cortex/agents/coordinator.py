@@ -680,7 +680,8 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
     # gone mid-run, ...) returns the error to the model as its tool result so
     # the agent can fix the call and continue, instead of the exception
     # escaping the graph and killing the whole run mid-stream.
-    available = scoped_tools(coordinator_tools(), check.read_only)
+    registry = coordinator_tools()
+    available = scoped_tools(registry, check.read_only)
     if not search_enabled:
         from ..tools.delegate import offline_delegation
         available = [offline_delegation(t) if t.name == "subtasks" else t for t in available
@@ -690,6 +691,11 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
         if not web_urls:
             excluded.add("fetchWeb")
         available = [t for t in available if t.name not in excluded]
+    if check.read_only and re.search(r"并行|子任务|委派|subtasks|reviewer", request_text, re.I):
+        # Respect project-level delegation restrictions. This wrapper never
+        # exposes a general worker, writer, network or command runner.
+        from ..tools.delegate import readonly_delegation
+        available.extend(readonly_delegation(t) for t in registry if t.name == "subtasks")
     if snapshot:
         # Inject only into model context, never into the request journal or SSE input.
         compacted = list(compacted)
@@ -1143,6 +1149,13 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
                     if not check.pending:
                         state["recovered_deliveries"] = missing
                         text = "已交付 " + "、".join(sorted(check.targets["present_files"])) + "。"
+                if (final and calculation and calculation.write_receipt and not check.pending
+                        and not answer_format and not review.output.terms and not review.output.max_chars
+                        and str(calculation.target) in check.receipts["write"]):
+                    text = calculation.write_receipt
+                if (final and text and plan.analysis and not check.pending and not answer_format
+                        and not review.output.terms and not review.output.max_chars):
+                    text = plan.include_requested_total(text)
                 if check.pending and text:
                     if getattr(out, "tool_calls", None):
                         if not check.safe_plan(text):
@@ -1165,6 +1178,8 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
                         text = "未能核实所有请求的操作，不能确认已完成。缺少的结果：" + "；".join(check.pending.values()) + "。"
                         if "文件并发冲突" in check.pending.get("subtasks", ""):
                             text = check.pending["subtasks"] + "。"
+                        elif set(check.pending) == {"subtasks"} and not answer_format and check.reviewer_notes:
+                            text = check.reviewer_notes
                         if answer_format.json_only:
                             text = json.dumps({"error": text}, ensure_ascii=False)
                 if final and text and not check.pending and not review.issues.intersection({"format", "rounding"}):

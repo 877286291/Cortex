@@ -5,6 +5,7 @@ import asyncio
 import errno
 import re
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import PurePosixPath
 
 from .. import files, identity
@@ -193,6 +194,18 @@ class ExecutionPlan:
                 return False
         return True
 
+    def include_requested_total(self, text):
+        """Complete a missing grand total only for one unambiguous grouped sum."""
+        totals = (self.analysis or {}).get("totals", {})
+        if (len(totals) != 1 or not re.search(r"总金额|总计|总合计|(?:各|[一二三四五六七八九十\d]+)组合计|grand total", self.request, re.I)
+                or re.search(r"不要|不含|无需|不必|只(?:要|列|报|输出|返回)|仅(?:列|报|返回)|\bonly\b", self.request, re.I)):
+            return text
+        total = next(iter(totals.values()))
+        numbers = re.findall(r"[-+]?\d+(?:\.\d+)?(?:[Ee][-+]?\d{1,3})?", re.sub(r"(?<=\d),(?=\d{3}\b)", "", text))
+        if any(Decimal(n) == Decimal(total) for n in numbers if len(n) < 80):
+            return text
+        return f"{text.rstrip()}\n\n全表统计共命中 {self.analysis['matchedRows']} 行，合计 {total}。"
+
     def observe(self, name, data, error):
         if name == "todo":
             self.hidden = True
@@ -284,7 +297,10 @@ class ExecutionPlan:
                     self.failure(name, "暂时无法读取", "已自动重试一次，若仍失败需检查源文件。", path)
                     await asyncio.sleep(0.15)
                     result = {**await tool.coroutine(**args), "retried": True}
-                except SourceError:
+                except SourceError as exc:
+                    if name == "analyze_table" and name in self.check.pending:
+                        # Preserve the actionable cause if the final claim is rejected.
+                        self.check.pending[name] = "全表统计尚未通过，数据检查提示 " + str(exc)[:350]
                     self.failure(name, "数据不符合要求", "先用 analyze_table 只传 source 查看列名，再修正关联键、筛选或指标。")
                     raise
                 if name == "read" and "content" in result:

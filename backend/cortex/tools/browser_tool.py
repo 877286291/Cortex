@@ -133,7 +133,7 @@ async def browser(
     via exec, then open an http(s) url (localhost for workspace servers). screenshot returns
     an image and a saved path, snapshot reads visible text. click/type use a CSS selector,
     elements lists unique selectors. type/select take text. wait polls for visible selector or text
-    up to waitMs. eval runs JS. Check console for errors.
+    up to waitMs. For visible words set text, not selector. eval runs JS. Check console for errors.
     """
     uid = identity.workspace_id()
     if not uid:
@@ -214,6 +214,9 @@ async def _do_action(s, uid: str, act: str, url: str, selector: str, text: str,
         return {"action": act, "result": result} if result else {"error": "无法枚举页面元素"}
 
     if act in {"click", "type", "select", "wait"}:
+        # Models sometimes use Playwright's text locator instead of the text field.
+        if act == "wait" and not text and selector.startswith("text="):
+            text, selector = selector[5:].strip(), ""
         args = json.dumps(dict(action=act, selector=selector, text=text))
         if act == "wait":
             if not (selector or text):

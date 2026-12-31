@@ -272,3 +272,37 @@ def test_specialist_repairs_only_matching_numeric_markup(body, ok):
     result = acceptance.receipt(body, evidence, expression="41*23")
     assert result["ok"] is ok and (not ok or result["answer"] == "943")
     assert not acceptance.receipt(body, [], expression="41*23")["ok"]
+
+
+def test_mixed_verified_batch_records_only_checked_mutations():
+    from cortex.agents.turn_check import TurnCheck
+    files.write_text_file("tester", "out.txt", "QC")
+    calc = acceptance.receipt("943", [dict(ok=True, tool="calculator", result="943",
+                                           expression="41*23")], expression="41*23")
+    writer = acceptance.receipt("done", [dict(ok=True, tool="write", path="out.txt", artifactId=88)],
+                                expected_files={"out.txt": "QC"})
+    result = {"ok": True, "results": [dict(calc, index=1), dict(writer, index=2)]}
+    check = TurnCheck("计算 41*23，并写入 out.txt", set(), False)
+    check.observe("subtasks", result, False)
+    assert not check.pending and check.verified_paths == ["out.txt"]
+    assert check.versions == {"out.txt": 88}
+    check = TurnCheck("写入 different.txt", set(), False)
+    check.observe("subtasks", result, False)
+    assert "write" in check.pending
+
+
+def test_readonly_delegation_cannot_promote_or_write(monkeypatch):
+    seen = []
+    async def run(prompt, tools, *args, **kwargs):
+        seen.append({tool.name for tool in tools})
+        return "checked"
+    monkeypatch.setattr(delegate, "_run_agent", run)
+    tool = delegate.readonly_delegation(subtasks)
+    args = {"tasks": [{"task": "write file"}, {"task": "review"}]}
+    result = asyncio.run(tool.ainvoke(args))
+    assert [r["role"] for r in result["results"]] == ["reviewer", "reviewer"]
+    assert len(seen) == 2 and not set.union(*seen) & {"exec", "write", "edit", "fetchWeb"}
+    for spec in (dict(role="general"), dict(role="writer"), dict(expected_files={"a.txt": "ok"})):
+        with pytest.raises(ValueError, match="只读"):
+            asyncio.run(tool.ainvoke({"tasks": [dict(task="test", **spec), {"task": "review"}]}))
+    assert len(seen) == 2

@@ -161,6 +161,27 @@ def review_batch(data):
     return "" if valid else "子任务尚未核验完毕，" + "，".join(summaries)
 
 
+def reviewer_notes(data):
+    """Expose read-only observations as quoted notes, never as verified results."""
+    rows = data.get("results")
+    if not isinstance(rows, list) or not 2 <= len(rows) <= 5:
+        return ""
+    parts = ["以下是只读审阅意见，尚未独立核验。"]
+    for index, row in enumerate(rows, 1):
+        if (not isinstance(row, dict) or row.get("index") != index or row.get("role") != "reviewer"
+                or row.get("status") not in {"unverified", "blocked"} or row.get("checks") != []
+                or row.get("changed_files") != [] or not isinstance(row.get("answer"), str)
+                or not row["answer"].strip()):
+            return ""
+        evidence = row.get("evidence")
+        if (not isinstance(evidence, list) or not evidence
+                or not all(isinstance(e, dict) and e.get("ok") is True and e.get("tool") == "read"
+                           and e.get("path") for e in evidence)):
+            return ""
+        parts.append(f"第 {index} 项\n\n" + "\n".join("    " + line for line in row["answer"].splitlines()))
+    return "\n\n".join(parts)
+
+
 def recovered_files(messages):
     """Recheck only an unambiguous file batch after a subsequent coordinator repair."""
     batches = [call for m in messages if isinstance(m, AIMessage)

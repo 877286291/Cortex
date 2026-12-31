@@ -55,6 +55,7 @@ class GroupSum:
         self.key, self.value = key, value
         self.snapshots = {}
         self.checked = self.blocked = self.corrected = 0
+        self.write_receipt = ""
         self.explicit_header = explicit_header
         self.condition = condition
 
@@ -175,17 +176,28 @@ class GroupSum:
         async def write(path, content):
             if PurePosixPath(path.strip()) == self.target:
                 fixed = await asyncio.to_thread(self.validate, content, repair=True)
+                result = await original["write"](path=path, content=content if fixed is None else fixed)
+                # Even a correct write can be followed by invented counts or URLs.
+                # For an explicit two-column export, report the verified file itself.
+                if self.explicit_header:
+                    action = "重新核算并纠正" if fixed is not None else "核对"
+                    self.write_receipt = f"已按源表{action}分组合计，写入 {self.target}。"
+                    body = content if fixed is None else fixed
+                    if len(body) <= 2000:
+                        self.write_receipt += "\n\n" + "\n".join("    " + line for line in body.splitlines())
                 if fixed is not None:
-                    result = await original["write"](path=path, content=fixed)
                     self.corrected += 1
                     return {**result, "corrected": True, "verifiedCSV": fixed if len(fixed) <= 2000 else "已按源表纠正合计，请读取成品核对"}
+                return result
             return await original["write"](path=path, content=content)
 
         async def edit(path, **kwargs):
             if PurePosixPath(path.strip()) != self.target:
                 return await original["edit"](path=path, **kwargs)
-            return await asyncio.to_thread(files.edit_text_file, identity.workspace_id(), path,
-                                           **kwargs, validate=self.validate)
+            result = await asyncio.to_thread(files.edit_text_file, identity.workspace_id(), path,
+                                             **kwargs, validate=self.validate)
+            self.write_receipt = ""
+            return result
 
         wrappers = {"read": read, "write": write, "edit": edit}
         return [t.model_copy(update={"coroutine": wrappers[t.name]}) if t.name in wrappers else t for t in tools]

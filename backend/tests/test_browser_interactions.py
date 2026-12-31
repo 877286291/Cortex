@@ -40,6 +40,8 @@ def test_real_browser_locate_select_and_wait():
             assert typed["result"]["found"] and "private-example" not in str(typed)
             assert (await action("select", "#city", "上海"))["result"]["found"]
             assert (await action("wait", "#out", "已保存"))["result"]["found"]
+            assert (await action("wait", "text=更新已保存"))["result"]["found"]
+            assert (await action("wait", "text=其他结果", wait=20))["timedOut"]
             assert (await action("wait", "#missing", wait=20))["timedOut"]
         finally:
             await session.shutdown()

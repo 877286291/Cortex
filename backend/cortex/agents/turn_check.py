@@ -5,7 +5,7 @@ import json
 import re
 
 from .. import stores
-from .acceptance import review_batch
+from .acceptance import review_batch, reviewer_notes
 
 _SWITCH = re.compile(r"换个?话题|另一个问题|新问题|忽略前面|\b(new topic|start over|unrelated)\b", re.I)
 _FILE = re.compile(r"文件|目录|磁盘|源表|[\w-]\.[a-z][a-z0-9]{0,9}(?![a-z0-9])|\bfile\b", re.I)
@@ -136,6 +136,7 @@ class TurnCheck:
         self.delivery_failed = False
         self.receipts = {"write": set(), "present_files": set()}
         self.verified_paths = []
+        self.reviewer_notes = ""
         self.read_only = read_only_turn(text)
         self.used = set()
         self.read_paths = set()
@@ -147,6 +148,7 @@ class TurnCheck:
         self.attempted_commands = set()
         self.commands = set()
         self.test_requested = False
+        self.memory_action = None
         self.browser_action = None
         self.verify_page = False
         self.expected_text = ""
@@ -175,8 +177,14 @@ class TurnCheck:
             self.pending["read"] = "重新读取当前源数据，不能沿用先前数值"
         if named["present_files"] or re.search(r"用文件卡片交付|可下载的形式|提供下载|send (?:me )?the file", text, re.I):
             self.pending["present_files"] = "用 present_files 交付成果"
-        if re.search(r"请记住|帮我记住|永久设|记到长期记忆|\bremember (?:my|that)\b", text, re.I):
-            self.pending["userMemory"] = "使用 userMemory 保存明确要求长期保留的信息"
+        if not re.search(r"(?:不|不要|无需|禁止|别)(?:再)?(?:删除|修改|记住|保存)|do not|don't", text, re.I):
+            if re.search(r"(?:删除|移除|清除)(?:我的)?(?:长期)?记忆中|从(?:长期)?记忆中(?:删除|移除|清除)", text):
+                self.memory_action = "delete"
+                self.pending["userMemory"] = "使用 userMemory 删除指定的长期记忆"
+            elif re.search(r"请记住|帮我记住|永久设|记到长期记忆|长期记忆中的?.{1,30}(?:改为|改成|更新为)|"
+                           r"\bremember (?:my|that)\b", text, re.I):
+                self.memory_action = "save"
+                self.pending["userMemory"] = "使用 userMemory 保存明确要求长期保留的信息"
         if not self.read_only and not re.search(r"不用|无需|禁止|不要|do not|don't", text, re.I):
             if re.search(r"(?<!可)点击|单击|\bclick\b", text, re.I):
                 self.browser_action = "click"
@@ -279,11 +287,24 @@ class TurnCheck:
             issue = "子任务调用失败" if error else review_batch(data)
             if issue:
                 previous = self.pending.get("subtasks")
+                self.reviewer_notes = reviewer_notes(data) if self.read_only and not (previous or error) else ""
                 self.pending["subtasks"] = f"{previous}；{issue}" if previous else issue
                 return
-            if "read" not in self.pending and all(r.get("changed_files") for r in data["results"]):
-                self.verified_paths.extend(p for r in data["results"] for p in r["changed_files"])
-                self.record_files("write", self.verified_paths)
+            # A verified calculation can share a batch with a writer. Only count
+            # paths backed by both a successful mutation and an exact file check.
+            if "read" not in self.pending:
+                versions = {}
+                for row in data["results"]:
+                    checked = {item.get("path") for item in row["checks"] if item.get("verified")}
+                    for event in row["evidence"]:
+                        path = event.get("path")
+                        if (path and path in checked and path in row.get("changed_files", [])
+                                and event.get("tool") in {"write", "edit"}):
+                            versions[path] = event.get("artifactId")
+                if versions:
+                    self.versions.update(versions)
+                    self.verified_paths.extend(versions)
+                    self.record_files("write", versions)
         if name == "planTask" and (error or data.get("status") in {"failed", "blocked", "partial"}):
             self.pending[name] = "委派任务受阻或失败"
             self.attempted = True
@@ -328,8 +349,11 @@ class TurnCheck:
             return
         if name and name != "load_tools":
             self.used.add(name)
-        if name in {"todo", "userMemory"}:
-            if data.get("ok") and data.get("action") in {"create", "add", "update", "remove", "save", "delete"}:
+        if name == "userMemory":
+            if data.get("ok") and data.get("action") == self.memory_action:
+                self.pending.pop(name, None)
+        elif name == "todo":
+            if data.get("ok") and data.get("action") in {"create", "add", "update", "remove", "delete"}:
                 self.pending.pop(name, None)
         elif name in {"write", "edit"} and data.get("path") and "read" not in self.pending:
             self.versions[data["path"]] = data.get("artifactId")
@@ -371,6 +395,8 @@ class TurnCheck:
         if "browser" in self.pending and re.search(r"已(?:提交|点击|验证|输入|填写)|\b(?:clicked|submitted)\b", text, re.I):
             return True
         if "fileVersion" in self.pending or "文件并发冲突" in self.pending.get("subtasks", ""):
+            return True
+        if "userMemory" in self.pending and re.search(r"已(?:删除|移除|清除|更正|改好|改为|保存|记住)|记住了", text):
             return True
         if self.pending.keys() & {"subtasks", "exec", "browser", "planTask", "conflict"} and re.search(
                 r"全部完成|均已|(?<!未)(?<!没有)成功|(?<!未)(?<!未能)(?<!无法)完成(?!不了)|(?<!未)(?<!没有)通过|搞定|完毕|\b(?:success(?:ful(?:ly)?)?|passed|finished|verified)\b", text, re.I):

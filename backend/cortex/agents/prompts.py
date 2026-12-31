@@ -43,7 +43,9 @@ INSTRUCTIONS = f"""你是 Cortex 的协调器，直接帮助用户完成任务�
 def build_prompt(query="") -> str:
     """Keep the reusable prefix identical across users, projects and turns."""
     context = [
-        f"用户：{identity.user_name()}",
+        ("用户称呼仅依据明确指定的偏好，无记录时说明不知道，不推断账号名或项目名。"
+         if any(k in query for k in ("称呼", "昵称", "叫我", "我叫什么"))
+         else f"用户：{identity.user_name()}"),
         f"服务器时间：{_now_for_prompt()}",
     ]
     if identity.auto_approve():

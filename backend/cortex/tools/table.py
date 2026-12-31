@@ -28,8 +28,8 @@ class Condition(BaseModel, extra="forbid"):
 
 class Join(BaseModel, extra="forbid"):
     source: str
-    left: Column
-    right: Column
+    left: Column = Field(description="Key column of the main table (source)")
+    right: Column = Field(description="Unique key column of the right table (join.source), may differ from left")
     sheet: str = ""
     how: Literal["left", "inner"] = "left"
 
@@ -97,21 +97,22 @@ def sources_unchanged(analysis):
     return True
 
 
-def _columns(names, columns):
+def _columns(names, columns, source=""):
     missing = sorted(set(columns) - set(names))
     if missing:
-        raise SourceError(f"未找到列 {missing}。可用列 {names}")
+        raise SourceError(f"{source}未找到列 {missing}。可用列 {names}")
 
 
-def _join(rows, names, spec):
+def _join(source, rows, names, spec):
     other, fields, meta = _load(spec.source, spec.sheet, None)
-    _columns(names, [spec.left])
-    _columns(fields, [spec.right])
+    _columns(names, [spec.left], f"左表 {source} ")
+    _columns(fields, [spec.right], f"右表 {spec.source} ")
     index = {}
     for row in other:
         key = row.get(spec.right)
         if not key or key in index:
-            raise SourceError("右表关联键必须非空且唯一，防止重复计数")
+            reason = "存在空值" if not key else "存在重复值"
+            raise SourceError(f"右表 {spec.source} 关联键 {spec.right} {reason}，必须非空且唯一，防止重复计数")
         index[key] = row
     mapping = {k: "right." + k if k in names else k for k in fields if k != spec.right}
     if set(mapping.values()) & set(names) or len(set(mapping.values())) != len(mapping):
@@ -172,7 +173,7 @@ def aggregate(source, sheet, group_by, metrics, filters, match_any, join, snapsh
     if join:
         if snapshot is not None:
             raise SourceError("在线连接任务不支持关联本地文件")
-        rows, names, meta["join"] = _join(rows, names, join)
+        rows, names, meta["join"] = _join(source, rows, names, join)
     operations = {}
     for metric in metrics:
         op, _, column = metric.partition(":")
@@ -197,6 +198,11 @@ def aggregate(source, sheet, group_by, metrics, filters, match_any, join, snapsh
         result = [{"group": dict(zip(group_by, key)),
                    "metrics": {name: _metric(records, *args) for name, args in operations.items()}}
                   for key, records in groups.items()]
+        if group_by and result:
+            sums = {name: str(sum(Decimal(row["metrics"][name]) for row in result))
+                    for name, (op, _) in operations.items() if op == "sum"}
+            if sums:
+                meta["totals"] = sums
     output = dict(meta, ok=True, columns=names, matchedRows=matched, groups=result, groupBy=group_by, metrics=metrics,
                   filters=[c.model_dump() for c in filters], matchAny=match_any)
     if len(json.dumps(output, ensure_ascii=False)) > 24000:
@@ -212,7 +218,8 @@ async def analyze_table(source: str, sheet: str = "",
                         match_any: bool = False, join: Join | None = None) -> dict:
     """Aggregate ALL rows of CSV, JSON, XLSX (sheet) or connected. Omit options to see columns.
     Metrics: count or sum:amount, avg:col, min:col, max:col, distinct:col, missing:col.
-    Filters use AND unless match_any. Join a unique right key; duplicate names get right. prefix.
+    Filters use AND unless match_any. For joins, left is a column in source, right is a
+    unique key in join.source. Duplicate column names get right. prefix.
     """
     from ..background_runs import connected_data
     return await asyncio.to_thread(aggregate, source, sheet, group_by, metrics, filters,

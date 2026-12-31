@@ -1150,7 +1150,8 @@ def test_filtered_csv_repaired_against_full_input(monkeypatch, tmp_path):
         call("read", path="one.csv"), call("write", path="total.csv", content="team,amount\nA,999\nB,0"),
         AIMessage(content="已保存")],
         "读取 one.csv，筛选 status 为 paid 的行，按 team 汇总 amount，写入 total.csv，表头 team,amount", metadata=md)
-    assert reply == "已保存" and md["calculationCorrections"] == 1
+    assert "total.csv" in reply and "A,2" in reply and "B,0.03" in reply and "999" not in reply
+    assert md["calculationCorrections"] == 1
     assert (root / "total.csv").read_text() == "team,amount\nA,2\nB,0.03"
 
 
@@ -1304,3 +1305,66 @@ def test_corrected_answer_is_only_visible_and_persisted_answer(monkeypatch, tmp_
             assert "".join(e["delta"] for e in events if e["type"] == "TEXT_MESSAGE_CONTENT"
                            and e["messageId"] in assistants) == final
     assert stores.thread_turns("tester", "corrected")[-1]["text"] == final
+
+
+def test_corrected_csv_is_also_the_published_and_persisted_answer(monkeypatch):
+    root = config.WORKSPACE_BASE / "tester"
+    root.mkdir()
+    (root / "source.csv").write_text("team,amount,status\nA,1,paid\nB,720,paid\nB,282,void\n")
+    answer, _ = invoke(monkeypatch, [
+        call("read", path="source.csv"),
+        call("write", path="out.csv", content="team,amount\nA,1\nB,1002\n"),
+        AIMessage(content="已写入 out.csv，B 合计 1002。")],
+        "读取 source.csv，筛选 status 为 paid 的行，按 team 汇总 amount，写入 out.csv，表头 team,amount")
+    assert "1002" not in answer and "B,720" in answer
+    assert (root / "out.csv").read_text() == "team,amount\nA,1\nB,720\n"
+
+
+def test_memory_update_and_deletion_require_the_corresponding_action():
+    for request, expected, wrong in [
+            ("请把长期记忆中的称呼改为小栩。", "save", "delete"),
+            ("删除长期记忆中的称呼，再列出当前记忆。", "delete", "save")]:
+        check = TurnCheck(request, set(), False)
+        for action in ("list", wrong):
+            check.observe("userMemory", {"action": action, "ok": True}, False)
+            assert check.unsupported("已删除") and "userMemory" in check.pending
+        check.observe("userMemory", {"action": expected, "ok": True}, False)
+        assert not check.pending
+
+
+def test_nickname_query_does_not_substitute_account_display_name(monkeypatch):
+    from cortex.agents.prompts import build_prompt
+    monkeypatch.setattr(identity, "user_name", lambda: "display-name")
+    assert "display-name" not in build_prompt("我的称呼是什么？")
+    assert "display-name" in build_prompt("我登录的账号叫什么？")
+
+
+@pytest.mark.parametrize("failed", [True, False])
+def test_readonly_reviewer_notes_do_not_certify_batch(monkeypatch, failed):
+    async def review(prompt, tools, instructions, *, evidence):
+        evidence.append(dict(tool="read", path=prompt, ok=not failed))
+        return f"{prompt} 第 2 行配送=3天，无法与外部数据核对"
+
+    monkeypatch.setattr(delegate, "_run_agent", review)
+    md = {}
+    reply, _ = invoke(monkeypatch, [
+        call("subtasks", tasks=[dict(task=path, role="reviewer") for path in ("old.txt", "new.txt")]),
+        AIMessage(content="全部完成")], "请用 subtasks 只读审阅 old.txt 和 new.txt", metadata=md)
+    assert md["acceptance"]["status"] == "incomplete" and "全部完成" not in reply
+    if failed:
+        assert "配送=3天" not in reply
+    else:
+        assert "尚未独立核验" in reply and "old.txt 第 2 行" in reply and "new.txt 第 2 行" in reply
+
+
+def test_verified_csv_receipt_excludes_invented_counts_and_links(monkeypatch):
+    root = config.WORKSPACE_BASE / "tester"
+    root.mkdir()
+    (root / "source.csv").write_text("team,amount\nA,12\nA,8\n")
+    reply, _ = invoke(monkeypatch, [
+        call("read", path="source.csv"),
+        call("write", path="out.csv", content="team,amount\nA,20\n"),
+        AIMessage(content="每组 40 行，已写入 [out.csv](https://workspace/out.csv)")],
+        "读取 source.csv，按 team 汇总 amount，写入 out.csv，表头 team,amount")
+    assert "A,20" in reply and "out.csv" in reply
+    assert "40" not in reply and "https:" not in reply and "纠正" not in reply

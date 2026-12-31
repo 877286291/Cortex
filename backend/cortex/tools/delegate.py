@@ -97,6 +97,17 @@ def specialist_tools(role, offline):
     return tools + ([write, edit] if role == "writer" else [analyze_table])
 
 
+def readonly_delegation(tool):
+    async def invoke(tasks):
+        if any(spec.expected_files or spec.role in {"writer", "general"} for spec in tasks):
+            raise ValueError("只读委派仅支持 analyst 和 reviewer，不可指定写入目标")
+        scoped = [spec.model_copy(update={"role": "analyst" if role_for(spec) == "analyst" else "reviewer"})
+                  for spec in tasks]
+        return await _batch(scoped, offline=True)
+    return tool.model_copy(update={"coroutine": invoke, "description":
+        "Run 2-5 independent read-only tasks. Only reviewer and analyst. No file outputs."})
+
+
 def offline_delegation(tool):
     async def invoke(tasks):
         return await _batch(tasks, offline=True)
@@ -124,9 +135,10 @@ async def _run_agent(prompt: str, tools, instructions: str, *, evidence=None) ->
         evidence.extend(acceptance.collect(messages))
     final = messages[-1] if messages else None
     if (isinstance(final, AIMessage) and not final.tool_calls and not final.invalid_tool_calls
-            and final.response_metadata.get("finish_reason") not in {"length", "max_tokens", "content_filter"}
-            and final.text().strip()):
-        return final.text().strip()
+            and final.response_metadata.get("finish_reason") not in {"length", "max_tokens", "content_filter"}):
+        body = final.text if isinstance(final.text, str) else final.text()
+        if body.strip():
+            return body.strip()
     raise ValueError("子任务未返回最终答复")
 
 
