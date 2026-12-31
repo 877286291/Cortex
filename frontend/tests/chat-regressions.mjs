@@ -243,3 +243,51 @@ test("rejected and timed-out commands are not successful steps", () => {
   assert.equal(row.runEndedAt, 450);
   assert.equal(answer.runStartedAt, undefined);
 });
+
+test("web activity groups adjacent calls without exposing queries, credentials or URLs", async () => {
+  const {executionGroups, executionSteps} = await import("../src/lib/execution-steps.ts");
+  const search = {name: "webSearch", state: "output-available", input: {query: "private"},
+    output: JSON.stringify([{url: "https://www.example.org/private?token=private", snippet: "private"}])};
+  const read = {name: "fetchWeb", input: {url: "https://user:private@example.net/private"}, state: "input-available"};
+  const steps = executionSteps([search, search, read, read, {...read, state: "output-error"},
+    {...read, state: "output-error"}, search].map((step, i) => ({...step, id: String(i)})), true);
+  assert.deepEqual(executionGroups(steps).map(group => group.length), [2, 2, 1, 1, 1]);
+  assert.equal(steps[0].detail, "example.org");
+  assert.equal(steps[2].detail, "example.net");
+  assert.doesNotMatch(JSON.stringify(steps), /private|https:|token=/);
+});
+
+test("web failures show safe reasons while successful truncated pages remain successful", async () => {
+  const {executionSteps} = await import("../src/lib/execution-steps.ts");
+  const notes = ["HTTP 403", "HTTP 404", "HTTP 504", "fetch failed: timed out: private",
+    "page unreachable or blocked (too small / no readable text)", "private details", "content truncated to 100 chars"];
+  const steps = executionSteps(notes.map((note, i) => ({
+    id: String(i), name: "fetchWeb", state: "output-available",
+    output: JSON.stringify({note, ok: i === 6, content: "private page"}),
+  })), false);
+  assert.deepEqual(steps.map(step => step.reason), ["访问受限", "网页不存在", "访问超时", "访问超时",
+    "未获取到可读内容", "读取失败", undefined]);
+  assert.equal(steps[6].state, "returned");
+  assert.doesNotMatch(JSON.stringify(steps), /private/);
+});
+
+test("source cards include only cited, fetched originals", () => {
+  resetRunState();
+  const row = reply("activity", null, "", true);
+  const url = "https://agency.example.org/notice";
+  const archive = "https://example.org/archive";
+  const hits = "https://example.org/hits";
+  row.tools.push(
+    {id: "search", name: "webSearch", output: JSON.stringify([{url: hits}])},
+    {id: "unrelated", name: "fetchWeb", output: JSON.stringify({ok: true, url: hits + "/other", content: "irrelevant"})},
+    {id: "page", name: "fetchWeb", output: JSON.stringify({ok: true, finalUrl: url, content: "original"})},
+    {id: "multi", name: "domain_search", output: JSON.stringify({sources: [
+      {source: "web", fetched: true, url: archive, evidence: "full text"},
+      {source: "offline", fetched: false, url: hits, snippet: "offline"},
+    ]})},
+  );
+  const rejected = toUiMessages([row, reply("no", null, "无法核实")]);
+  assert.ok(rejected.every(m => !m.sourceGroup));
+  const rows = toUiMessages([row, reply("ok", null, `[A](${url}) [B](${archive}) [C](${hits})`)]);
+  assert.deepEqual(rows.flatMap(m => m.sourceGroup?.sources.map(s => s.url) ?? []), [url, archive]);
+});

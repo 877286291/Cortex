@@ -191,3 +191,48 @@ def test_provider_denies_access_before_model(app, monkeypatch):
     record = task_store.history("alice", True)[0]
     assert record["status"] == "failed" and "无法访问仓库" in record["timeline"][-1]["label"]
     assert TOKEN not in json.dumps(record)
+
+
+def test_table_fresh_reads_project_authorization_and_provenance(app, monkeypatch):
+    from cortex import online_table
+
+    api, client, _ = app
+    project = projects.save("alice", "项目", "")["id"]
+    calls = []
+
+    async def download(url, token):
+        assert str(url) == "https://example.com/table?page=1"
+        assert token == TOKEN
+        calls.append(True)
+        return json.dumps({"data": [{"label": "private-cell", "value": len(calls)}]}).encode()
+
+    monkeypatch.setattr(online_table, "download", download)
+    payload = dict(name="销售", projectId=project, token=TOKEN, url="https://example.com/table?page=1",
+                   kind="json", path="data")
+    result = client.post(ROOT + "/table", json=payload)
+    assert result.status_code == 200 and TOKEN not in result.text
+    key = result.json()["id"]
+    assert result.json()["preview"]["rows"] == [["private-cell", "1"]]
+    assert client.post(ROOT + "/" + key + "/preview").json()["rows"][0][1] == "2"
+    assert client.get(ROOT).json()[0]["kind"] == "json"
+    with task_store.connection() as db:
+        secret, settings = db.execute("SELECT secret,dataset FROM connectors").fetchone()
+        assert TOKEN.encode() not in secret and TOKEN not in settings
+    with pytest.raises(HTTPException):
+        schedules.create(schedules.Schedule(**PLAN, connectorId=key), OWNER)
+    plan = schedules.create(schedules.Schedule(**PLAN, connectorId=key, projectId=project), OWNER)
+    assert plan["connectorKind"] == "json" and plan["connectorName"] == "销售"
+    schedules.control(plan["id"], "run", OWNER)
+    queued = schedules.claim_due()
+    assert TOKEN not in json.dumps(queued) and "private-cell" not in json.dumps(queued)
+    assert execute(queued)[0]["columns"][1]["sum"] == "3"
+    record = task_store.history("alice")[0]
+    assert record["source"]["url"] == "https://example.com/table"
+    assert record["source"]["columnCount"] == 2
+    assert "private-cell" not in json.dumps(record) and "rows" not in record["source"]
+    api.dependency_overrides[connectors.owner] = lambda: "bob"
+    assert client.post(ROOT + "/" + key + "/preview").status_code == 404
+    assert client.post(ROOT + "/table", json=payload).status_code == 404
+    connectors.revoke(key, "alice")
+    assert not schedules.listing(OWNER)[0]["enabled"]
+    assert len(calls) == 3

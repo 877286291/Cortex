@@ -148,6 +148,10 @@ async def _do_action(s, uid: str, act: str, url: str, selector: str, text: str,
         if errs:
             lines.append("页面 console 报错：")
             lines.extend(f"- {e}" for e in errs)
+        from ..llm import run_options
+        options = run_options()
+        if options and not options.images:
+            return {"action": "screenshot", "path": path, "note": "当前模型已关闭图片输入"}
         if len(data) > MAX_SHOT_BYTES:
             return {"action": "screenshot", "path": path,
                     "note": f"截图 {len(data)} 字节过大，本次未附图"}

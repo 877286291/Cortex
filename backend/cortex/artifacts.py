@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import io
+import zipfile
+import zlib
 import logging
 import os
 import secrets
@@ -187,10 +190,72 @@ def _save(db, uid, path, data, source, restored=None):
     return _associate(db, uid, _latest(db, uid, path), source)
 
 
+_OFFICE_PARTS = {
+    ".xlsx": ("xl/workbook.xml", "xl/worksheets/"),
+    ".pptx": ("ppt/presentation.xml", "ppt/slides/"),
+    ".docx": ("word/document.xml", "word/"),
+}
+
+
+def office_targets(paths):
+    return sorted(path for path in paths if Path(path).suffix.lower() in _OFFICE_PARTS)
+
+
+def initial_digests(uid, paths):
+    """Missing is a known starting state. Inaccessible files cannot prove a change."""
+    result = {}
+    for raw in paths[:12]:
+        try:
+            with _parent(uid, _path(raw, explicit=True)) as (fd, name):
+                data, _ = _read(fd, name)
+                result[raw] = hashlib.sha256(data).hexdigest()
+        except FileNotFoundError:
+            result[raw] = None
+        except (ArchiveError, OSError):
+            continue
+    return result
+
+
+def changed_deliveries(uid, items, before):
+    changed = []
+    with _db(uid) as db:
+        for item in items:
+            path = item.get("target")
+            if path not in before or item.get("archiveError") or not item.get("artifactId"):
+                continue
+            row = db.execute("SELECT digest FROM versions WHERE uid=? AND path=? AND id=?",
+                             (uid, path, item["artifactId"])).fetchone()
+            if row and row["digest"] != before[path]:
+                changed.append(path)
+    return changed
+
+
+def _check_office(path, data):
+    """Check the exact archive being presented, without extracting any files."""
+    parts = _OFFICE_PARTS.get(Path(path).suffix.lower())
+    if not parts:
+        return
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as package:
+            members = package.infolist()
+            if len(members) > 10000 or sum(m.file_size for m in members) > 128 * 1024 * 1024:
+                raise ValueError("Office 文件超出结构检查范围，无法确认完整性")
+            main, folder = parts
+            names = {m.filename for m in members if m.file_size}
+            if (not {"[Content_Types].xml", main} <= names
+                    or not any(n.startswith(folder) and n.endswith(".xml") for n in names)
+                    or package.testzip() is not None):
+                raise ValueError("Office 文件缺少必要组件或校验失败，请重新生成")
+    except (zipfile.BadZipFile, RuntimeError, zlib.error, EOFError) as exc:
+        raise ValueError("Office 文件损坏或加密，无法确认完整性，请检查后重新交付") from exc
+
+
 def capture_with_id(uid, raw, source="manual") -> dict:
     path = _path(raw, explicit=True)
     with _db(uid, write=True) as db, _parent(uid, path) as (fd, name):
         data, _ = _read(fd, name)
+        if source == "present":
+            _check_office(path, data)
         return _save(db, uid, path, data, source)
 
 

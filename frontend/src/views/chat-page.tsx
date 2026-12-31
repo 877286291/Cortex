@@ -61,15 +61,6 @@ export function ChatPage({threadId}: ChatPageProps) {
   const uiMessages = useMemo(() => toUiMessages(messages), [messages]);
   const tightSet = useMemo(() => tightIds(uiMessages), [uiMessages]);
   const stoppedBeforeAnswer = messages.at(-1)?.stoppedBeforeAnswer;
-  // Regenerate lives only on the thread's LAST assistant reply — re-running
-  // an earlier one would fork the conversation. The id is stable, so the
-  // button keeps its identity across re-renders while that reply is newest.
-  const lastAssistantId = useMemo(() => {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].role === "assistant") return messages[i].id;
-    }
-    return null;
-  }, [messages]);
   // The thread's current task list (newest run's TODO_UPDATE), docked above
   // the composer — no longer rendered inside the conversation.
   const taskInfo = useMemo(() => latestTodosInfo(messages), [messages]);
@@ -116,8 +107,8 @@ export function ChatPage({threadId}: ChatPageProps) {
     });
     return () => controller.abort();
   }, [retryId, threadId, handleEdit]);
-  const handleRegenerate = useCallback(() => {
-    void regenerate();
+  const handleRegenerate = useCallback((answerId?: string) => {
+    void regenerate(answerId);
   }, [regenerate]);
 
   return (
@@ -159,7 +150,7 @@ export function ChatPage({threadId}: ChatPageProps) {
                 message={message}
                 tight={tightSet.has(message.id)}
                 onRegenerate={
-                  !stoppedBeforeAnswer && message.id === lastAssistantId && status === "ready"
+                  message.actions === "full" && !replaying && status === "ready"
                     ? handleRegenerate
                     : undefined
                 }
@@ -173,7 +164,7 @@ export function ChatPage({threadId}: ChatPageProps) {
             {stoppedBeforeAnswer && !replaying && status === "ready" && (
               <div className="text-muted flex items-center gap-3 text-sm">
                 已停止生成
-                <button type="button" className="text-foreground cursor-pointer underline underline-offset-4" onClick={handleRegenerate}>
+                <button type="button" className="text-foreground cursor-pointer underline underline-offset-4" onClick={() => handleRegenerate()}>
                   {chatStrings.actions.regenerate}
                 </button>
               </div>

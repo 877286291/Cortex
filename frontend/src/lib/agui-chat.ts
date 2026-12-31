@@ -653,12 +653,8 @@ export function clearStaleApprovals(msgs: LiveMessage[]): LiveMessage[] {
   return changed ? next : msgs;
 }
 
-/**
- * Pull real citation URLs out of web-tool results (the model's `webSearch`
- * hits and pages it `fetchWeb`-ed), so replies that used the live web get a
- * template-style "N 个来源" group (showcase-9c) beneath the answer.
- */
-const SOURCE_TOOLS = new Set(["webSearch", "fetchWeb"]);
+// Search hits belong in the timeline. Only fetched documents can support an answer.
+const SOURCE_TOOLS = new Set(["fetchWeb", "domain_search"]);
 
 // toolCallId -> sources parsed from that tool's output (null when the output
 // is not parseable JSON). A tool's output is written ONCE (TOOL_CALL_RESULT)
@@ -675,35 +671,21 @@ function parseToolSources(output: string): ChatMessageSource[] | null {
     return null;
   }
   const out: ChatMessageSource[] = [];
-  if (Array.isArray(data)) {
-    // webSearch -> [{title, url, snippet, source}]
-    for (const item of data) {
-      if (!item || typeof item !== "object") continue;
-      const url = (item as {url?: unknown}).url;
-      if (typeof url !== "string" || !/^https?:\/\//i.test(url)) continue;
-      const it = item as {url: string; title?: unknown; snippet?: unknown};
-      out.push({
-        sourceType: "url",
-        url,
-        title: typeof it.title === "string" && it.title ? it.title : undefined,
-        description: typeof it.snippet === "string" && it.snippet ? it.snippet : undefined,
-      });
-    }
-  } else if (data && typeof data === "object") {
-    // fetchWeb -> {url, finalUrl, ok, content}
-    const d = data as {url?: unknown; finalUrl?: unknown; ok?: unknown};
-    if (d.ok !== true) return out;
-    const url = typeof d.finalUrl === "string" && d.finalUrl
-      ? d.finalUrl
-      : typeof d.url === "string" ? d.url : "";
-    if (!/^https?:\/\//i.test(url)) return out;
-    let title = url;
+  if (!data || typeof data !== "object") return out;
+  const record = data as Record<string, unknown>;
+  const grouped = Array.isArray(record.sources);
+  const pages: unknown[] = Array.isArray(record.sources) ? record.sources : [record];
+  for (const item of pages) {
+    if (!item || typeof item !== "object") continue;
+    const page = item as Record<string, unknown>;
+    if (grouped ? page.fetched !== true || page.source !== "web" || !page.evidence : page.ok !== true || !page.content) continue;
+    const url = page.finalUrl || page.url;
+    if (typeof url !== "string" || !/^https?:\/\//i.test(url)) continue;
     try {
-      title = new URL(url).host;
+      out.push({sourceType: "url", url, title: new URL(url).host});
     } catch {
-      /* keep raw url */
+      // Ignore malformed tool output.
     }
-    out.push({sourceType: "url", url, title});
   }
   return out;
 }
@@ -822,8 +804,12 @@ function segmentSourceGroups(
   let links: ChatMessageSource[] = [];
   let activityId: string | null = null;
   let answerId: string | null = null;
+  let answerText = "";
   const flush = () => {
-    const shown = [...links, ...sources.slice(0, MAX_SOURCES)].filter((source, index, all) =>
+    const cited = new Set(Array.from(answerText.matchAll(/\]\((https?:\/\/[^\s)]+)\)/gi), match => match[1]));
+    const referenced = sources.filter(s => s.sourceType === "url" && cited.has(s.url));
+    answerText = "";
+    const shown = [...links, ...referenced.slice(0, MAX_SOURCES)].filter((source, index, all) =>
       source.sourceType !== "url" || all.findIndex((s) => s.sourceType === "url" && s.url === source.url) === index,
     );
     links = [];
@@ -862,7 +848,10 @@ function segmentSourceGroups(
     if (activityId === null && (m.text.trim() || m.tools.length > 0 || hasThinking(m))) {
       activityId = m.id;
     }
-    if (!m.preamble && m.text.trim()) answerId = m.id;
+    if (!m.preamble && m.text.trim()) {
+      answerId = m.id;
+      answerText = m.text;
+    }
   }
   flush();
   return groups;

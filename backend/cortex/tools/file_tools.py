@@ -6,6 +6,9 @@ import asyncio
 from langchain_core.tools import tool
 
 from .. import identity, files
+from ..agents import parallel_files
+from ..agents.instructions import before_write, needs_json_validation
+from ..agents.output_format import validate_json_file
 from .reuse import reuse
 
 
@@ -29,14 +32,18 @@ async def read(path: str, offset: int = 1, limit: int = 2000) -> dict:
     # files.* are synchronous disk I/O — off the event loop (a run streams
     # over SSE on the same loop). to_thread propagates the contextvars, so
     # _uid() may read the acting user.
+    path = parallel_files.tool_path(path)
     uid = _uid()
 
     def version():
-        try:
-            stat = files.resolve_in_workspace(uid, path).stat()
-        except OSError:
-            raise FileNotFoundError("not found (not a file)") from None
-        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+        target = files.resolve_in_workspace(uid, path)
+        stamp = parallel_files.version(target)
+        if stamp is None:
+            raise FileNotFoundError("not found (not a file)")
+        worker = parallel_files.current.get()
+        if worker:
+            worker.remember(target, stamp)
+        return stamp
 
     key = ("read", path, offset, limit, await asyncio.to_thread(version))
     return await reuse(key, lambda: asyncio.to_thread(files.read_text_file, uid, path, offset, limit),
@@ -51,7 +58,15 @@ async def write(path: str, content: str) -> dict:
         path: Workspace-relative file path (no leading "/").
         content: Full file content to write.
     """
-    return await asyncio.to_thread(files.write_text_file, _uid(), path, content)
+    path = parallel_files.tool_path(path)
+    await asyncio.to_thread(before_write, path)
+    if path.lower().endswith((".xlsx", ".pptx", ".docx")):
+        raise ValueError("未写入，Office 文档必须使用对应格式的生成工具，不能直接写入纯文本")
+    checked = await asyncio.to_thread(validate_json_file, content, unwrap=True) if needs_json_validation(path) else content
+    result = await asyncio.to_thread(parallel_files.commit, files.write_text_file, _uid(), path, checked)
+    if checked != content:
+        result["corrected"] = True
+    return result
 
 
 @tool
@@ -65,7 +80,11 @@ async def edit(path: str, old_string: str, new_string: str, replace_all: bool = 
         new_string: Text to replace it with.
         replace_all: Replace every occurrence (default false).
     """
-    return await asyncio.to_thread(files.edit_text_file, _uid(), path, old_string, new_string, replace_all)
+    path = parallel_files.tool_path(path)
+    await asyncio.to_thread(before_write, path)
+    validate = validate_json_file if needs_json_validation(path) else None
+    return await asyncio.to_thread(parallel_files.commit, files.edit_text_file, _uid(), path,
+                                   old_string, new_string, replace_all, validate=validate)
 
 
 @tool

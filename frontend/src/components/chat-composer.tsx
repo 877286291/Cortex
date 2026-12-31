@@ -23,8 +23,10 @@ import {CHAT_THINKING_MODES, type ThinkingMode} from "../data/chat";
 import {chatStrings} from "../i18n/strings";
 import {usePathname} from "next/navigation";
 import {accessNames, projectAt, projectsApi, type Project} from "../lib/projects";
+import {getWebSearch, setWebSearch} from "../lib/web-search";
 import {getAutoApprove, setAutoApprove} from "../lib/auto-approve";
-import {getModelChoice, loadModels, setModelChoice} from "../lib/model-choice";
+import {ModelManager} from "./model-manager";
+import {allowedEfforts, efforts, saveEffort, type Effort, getModelChoice, loadModels, modelName, profileFor, setModelChoice} from "../lib/model-choice";
 import {getThinkingMode, setThinkingMode} from "../lib/thinking-choice";
 import {
   WORKSPACE_REF_MIME,
@@ -231,6 +233,7 @@ export function ChatComposer({
   }, [projectId, path]);
   const policy = project?.id === projectId ? project?.settings : undefined;
   const restrict = policy && policy.access !== "standard";
+  const webSearch = useSyncExternalStore(subscribePreferences, getWebSearch, () => true);
   const autoApprove = useSyncExternalStore(subscribePreferences, getAutoApprove, () => false);
   const toggleAutoApprove = useCallback(() => {
     setAutoApprove(!getAutoApprove());
@@ -239,6 +242,7 @@ export function ChatComposer({
   // Model picker: the selected model id rides along with every run — the chat
   // hook reads the same store at send time (see lib/model-choice). Hydrated
   // after mount (SSR-safe), like the auto-approve toggle.
+  const [managing, setManaging] = useState(false);
   const [models, setModels] = useState<readonly string[]>([]);
   const [model, setModel] = useState<string | null>(null);
   useEffect(() => {
@@ -258,7 +262,25 @@ export function ChatComposer({
   // (the chat hook reads the same store at send time, see lib/thinking-choice).
   // Hydrated after mount (SSR-safe), like the model picker.
   const preference = useSyncExternalStore<ThinkingMode>(subscribePreferences, getThinkingMode, () => "auto");
-  const thinking = policy?.thinking || preference;
+  const profile = profileFor(policy?.model || model || "");
+  const [updatingEffort, setUpdatingEffort] = useState(false);
+  const modes = profile ? allowedEfforts(profile.options).map(id => ({
+    id, label: efforts[id], description: "",
+  })) : CHAT_THINKING_MODES;
+  const pinnedThinking = policy?.thinking && modes.some(mode => mode.id === policy.thinking) ? policy.thinking : null;
+  const thinking = pinnedThinking || (profile ? profile.options?.thinking || "provider" : preference);
+  async function updateEffort(mode: Effort) {
+    if (!profile) return;
+    setUpdatingEffort(true);
+    try {
+      await saveEffort(profile.id, mode);
+      setModels(list => [...list]);
+    } catch {
+      window.alert("思考力度保存失败，请重试");
+    } finally {
+      setUpdatingEffort(false);
+    }
+  }
   const changeThinking = useCallback((mode: ThinkingMode) => {
     setThinkingMode(mode);
     window.dispatchEvent(new Event(PREFERENCE_CHANGED));
@@ -406,6 +428,8 @@ export function ChatComposer({
     [],
   );
 
+  const canSearch = policy?.access !== "files" && profile?.options?.tools !== false;
+  const searchOn = canSearch && webSearch;
   const isGenerating = status === "submitted" || status === "streaming";
   const canSend = (Boolean(value.trim() || attachments.length) && status === "ready") || isGenerating;
   const sendLabel = isGenerating ? chatStrings.composer.stop : chatStrings.composer.send;
@@ -546,6 +570,16 @@ export function ChatComposer({
     ]);
   };
 
+  // Some clipboards include a text path alongside the files. Handle files
+  // before the token editor can insert that text into the draft.
+  const handleFilePaste = (event: ClipboardEvent<HTMLDivElement>) => {
+    const pasted = Array.from(event.clipboardData.files);
+    if (!pasted.length) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!isGenerating && !disabled) handleFilesSelected(pasted);
+  };
+
   const handleFileInputChange = (event: ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(event.currentTarget.files ?? []);
 
@@ -652,7 +686,7 @@ export function ChatComposer({
             {/* display:contents wrapper — layout-neutral, exists only to
                 intercept paste (the token field's prop types don't expose
                 DOM handlers) and turn pasted commands into chips. */}
-            <div className="contents" onPaste={handleTokenPaste}>
+            <div className="contents" onPasteCapture={handleFilePaste} onPaste={handleTokenPaste}>
             <PromptInput.Tokens>
               <PromptInput.TokenInput
                 className={starters ? "min-h-20" : "min-h-14"}
@@ -758,13 +792,13 @@ export function ChatComposer({
                 <Select
                   aria-label={chatStrings.composer.model}
                   selectedKey={policy?.model || model}
-                  onSelectionChange={(key) => changeModel(String(key))}
+                  onSelectionChange={(key) => key === "__manage__" ? setManaging(true) : changeModel(String(key))}
                   isDisabled={isGenerating || disabled || !models.length || !!policy?.model}
                   placeholder="默认模型"
                   variant="secondary"
                 >
                   <Select.Trigger className="flex items-center gap-2 @max-[32rem]:size-10 @max-[32rem]:justify-center @max-[32rem]:p-0">
-                    <Globe className="hidden size-4 shrink-0 @max-[32rem]:block" />
+                    <Layers className="hidden size-4 shrink-0 @max-[32rem]:block" />
                     {!starters && <Layers aria-hidden className="text-accent size-4 shrink-0 @max-[32rem]:hidden" />}
                     <Select.Value className="max-w-40 truncate @max-[32rem]:hidden" />
                     <Select.Indicator className="@max-[32rem]:hidden" />
@@ -772,38 +806,41 @@ export function ChatComposer({
                   <Select.Popover>
                     <ListBox>
                       {models.map((model) => (
-                        <ListBox.Item key={model} id={model} textValue={model}>
-                          {model}
+                        <ListBox.Item key={model} id={model} textValue={modelName(model)}>
+                          <span className="max-w-56 truncate">{modelName(model)}</span>
                           <ListBox.ItemIndicator />
                         </ListBox.Item>
                       ))}
+                      <ListBox.Item id="__manage__" textValue="管理模型" className="text-accent">
+                        管理模型
+                      </ListBox.Item>
                     </ListBox>
                   </Select.Popover>
                 </Select>
+                {managing && <ModelManager models={models} current={model} close={() => setManaging(false)}
+                  refresh={(list, id) => { setModels(list); changeModel(id); }} />}
                 <div className="flex">
                   <Select
                     aria-label={chatStrings.composer.thinking}
                     selectedKey={thinking}
-                    onSelectionChange={(key) => changeThinking(String(key) as ThinkingMode)}
-                    isDisabled={isGenerating || disabled || !!policy?.thinking}
+                    onSelectionChange={(key) => profile ? void updateEffort(String(key) as Effort) : changeThinking(String(key) as ThinkingMode)}
+                    isDisabled={isGenerating || disabled || !!pinnedThinking || modes.length === 1 || updatingEffort}
                     variant="secondary"
                   >
                     <Select.Trigger className="flex items-center gap-2 @max-[32rem]:size-10 @max-[32rem]:justify-center @max-[32rem]:p-0">
                       <Bulb className="size-4 shrink-0" />
                       <Select.Value className="@max-[32rem]:hidden">
-                        思考 · {CHAT_THINKING_MODES.find((mode) => mode.id === thinking)?.label}
+                        思考 · {modes.find((mode) => mode.id === thinking)?.label}
                       </Select.Value>
-                      <Select.Indicator className="@max-[32rem]:hidden" />
+                      {modes.length > 1 && <Select.Indicator className="@max-[32rem]:hidden" />}
                     </Select.Trigger>
-                    {/* min-w-64: the trigger is narrow (icon + value); the
-                        popover must be wide enough for the option descriptions. */}
-                    <Select.Popover className="min-w-64">
+                    <Select.Popover className={profile ? "min-w-36" : "min-w-64"}>
                       <ListBox>
-                        {CHAT_THINKING_MODES.map((mode) => (
+                        {modes.map((mode) => (
                           <ListBox.Item key={mode.id} id={mode.id} textValue={mode.label}>
                             <span className="min-w-0 flex-1">
                               <span className="block">{mode.label}</span>
-                              <span className="text-muted block truncate text-xs">{mode.description}</span>
+                              {mode.description && <span className="text-muted block truncate text-xs">{mode.description}</span>}
                             </span>
                             <ListBox.ItemIndicator />
                           </ListBox.Item>
@@ -813,6 +850,21 @@ export function ChatComposer({
                   </Select>
                 </div>
               </div>
+              <button
+                type="button"
+                aria-label={chatStrings.composer.webSearch}
+                aria-pressed={searchOn}
+                title={!canSearch ? "当前项目或模型不支持联网搜索" : searchOn ? "关闭联网搜索" : "开启联网搜索"}
+                disabled={!canSearch || disabled || isGenerating}
+                className="flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-full px-3 text-sm text-muted transition-colors hover:bg-default focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-50 aria-pressed:bg-blue-500/10 aria-pressed:text-blue-700 dark:aria-pressed:text-blue-300 @max-[36rem]:w-9 @max-[36rem]:px-0"
+                onClick={() => {
+                  setWebSearch(!webSearch);
+                  window.dispatchEvent(new Event(PREFERENCE_CHANGED));
+                }}
+              >
+                <Globe aria-hidden className="size-4" />
+                <span className="@max-[36rem]:hidden">{chatStrings.composer.webSearch}</span>
+              </button>
               {restrict ? <span className="text-muted min-w-0 text-xs leading-tight" title={accessNames[policy.access]}>{accessNames[policy.access]}</span> : <PromptInput.Action
                 aria-label={autoApprove ? chatStrings.composer.autoApproveOn : chatStrings.composer.autoApprove}
                 // Red while ON: auto-approve lets side-effect commands run

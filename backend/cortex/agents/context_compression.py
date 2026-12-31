@@ -100,6 +100,11 @@ async def _detect_context_window() -> int:
 
 
 async def compaction_threshold() -> int:
+    from ..llm import run_options
+    options = run_options()
+    if options and options.contextWindow:
+        threshold = max(1, options.contextWindow * 4 // 5)
+        return min(threshold, config.COMPACT_AT) if config.COMPACT_AT > 0 else threshold
     if config.COMPACT_AT > 0:
         return config.COMPACT_AT
     return int(await _detect_context_window() * 0.8)
@@ -386,7 +391,8 @@ async def record_turn(user_id: str | None, thread_id: str | None, user_text: str
                       reasoning_started_at: int | None = None,
                       reasoning_ended_at: int | None = None,
                       reasoning_segments: list[dict] | None = None, *, replace=False,
-                      deliveries=None, message_id=None, question_number=1, used_tools=None) -> None:
+                      deliveries=None, message_id=None, question_number=1, used_tools=None,
+                      regenerate_before=None) -> None:
     if not user_id:
         return
     # Dispatching the write is the commit point. Cancellation cannot stop an
@@ -397,6 +403,7 @@ async def record_turn(user_id: str | None, thread_id: str | None, user_text: str
         reasoning, reasoning_started_at, reasoning_ended_at,
         reasoning_segments=reasoning_segments, replace=replace,
         deliveries=deliveries, message_id=message_id, question_number=question_number, used_tools=used_tools,
+        regenerate_before=regenerate_before,
     ))
     try:
         while not commit.done():

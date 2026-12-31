@@ -15,6 +15,7 @@
 
 services:
   cortex-backend:
+    init: true  # Reap orphaned Chromium descendants between short-lived render sessions.
     build:
       context: .
       dockerfile: Dockerfile

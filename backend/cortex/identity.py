@@ -106,3 +106,7 @@ def set_run_id(value: str) -> None:
 
 def run_id() -> str:
     return _run_id.get()
+
+
+def authenticated() -> bool:
+    return _current.get().authenticated

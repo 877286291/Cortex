@@ -28,14 +28,17 @@ class AgentSettings(BaseModel):
 def _settings(db, key):
     row = db.execute("SELECT settings FROM project_settings WHERE project=?", (key,)).fetchone()
     settings = AgentSettings.model_validate_json(row[0]) if row else AgentSettings()
-    if settings.model not in config.MODEL_CHOICES:
+    if settings.model and settings.model not in config.MODEL_CHOICES and not db.execute(
+        "SELECT 1 FROM custom_models m JOIN projects p ON p.owner=m.uid WHERE p.id=? AND m.id=?",
+        (key, settings.model),
+    ).fetchone():
         settings.model = ""
     return settings.model_dump(exclude_none=True)
 
 
 def apply_settings(body, settings):
     options = dict(body)
-    if settings.get("model") in config.MODEL_CHOICES:
+    if settings.get("model"):
         options["model"] = settings["model"]
     if mode := settings.get("thinking"):
         options["enableThinking"] = mode != "off"
@@ -72,6 +75,11 @@ def _db():
     db.row_factory = sqlite3.Row
     try:
         db.executescript("""
+            CREATE TABLE IF NOT EXISTS custom_models(
+              id TEXT PRIMARY KEY, uid TEXT NOT NULL, name TEXT NOT NULL, model TEXT NOT NULL,
+              endpoint TEXT NOT NULL, secret BLOB, UNIQUE(uid,name));
+            CREATE TABLE IF NOT EXISTS custom_model_options(
+              id TEXT PRIMARY KEY, options TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS projects(
               id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL,
               notes TEXT NOT NULL, archived INTEGER DEFAULT 0, updatedAt INTEGER);

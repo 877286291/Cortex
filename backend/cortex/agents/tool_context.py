@@ -26,7 +26,7 @@ _FILES = "read glob grep"
 _EDIT = _FILES + " write edit present_files"
 _CATALOG = {
     "files": set((_EDIT + " exec").split()),
-    "web": {"webSearch", "fetchWeb", "browser", "domain_search", "researchTask"},
+    "web": {"webSearch", "fetchWeb", "exec"},
     "state": {"todo", "conversation_search", "userMemory", "project_search"},
     "skills": {"list_skills", "get_skill", "save_skill"},
 }
@@ -39,16 +39,17 @@ _GROUPS = (
                    r"\b(calculate|sum|average|total|how many|how much)\b"),
     ("unit calculator", r"单位|换算|转换成|英里|公里|摄氏|华氏|\b(units?|convert|miles?)\b"),
     ("date", r"日期|时间|时区|星期|周几|[今昨明后前]天|[上本下]周|\d+\s*[天日周年月]|\b(date|time|timezone|days?|weeks?|months?|years?)\b"),
-    ("webSearch fetchWeb domain_search researchTask", r"https?://|最新|新闻|天气|行情|联网|网上|搜索|调研|研究|来源|"
-                                                    r"\b(web|online|latest|weather|news|research|sources?|search)\b"),
+    ("webSearch fetchWeb", r"search[-_ ]?pro|https?://|最新|新闻|天气|行情|网页|网站|页面|联网|网上|搜索|查一下|帮我查|查证|调研|研究|来源|官网|收费|免费|价格|版本|"
+                 r"\b(web|website|online|latest|weather|news|research|sources?|search)\b"),
     ("conversation_search", r"历史|上次|之前|聊过|对话|刚才|聊天窗口|聊天记录|其他会话|\b(history|previous|conversation|earlier)\b"),
     ("userMemory", r"记忆|记住|忘掉|忘记|偏好|永久设|以后都|常用称呼|每次聊天|新会话|\b(remember|forget|memory|preferences?)\b"),
     ("todo", r"清单|待办|进度|多阶段|标[为成记].{0,8}(?:完成|进行中|待办)|\b(todo|checklist|tasks?)\b"),
     ("list_skills get_skill save_skill", r"技能|斜杠命令|斜杠指令|\b(skills?|slash commands?)\b"),
     ("planTask todo", r"路线图|规划|实施计划|\b(roadmap|plan)\b"),
-    ("subtasks researchTask todo", r"并行|子任务|委派|分工|\b(parallel|delegat\w*|subtasks?)\b"),
+    ("subtasks todo", r"并行|子任务|委派|分工|\b(parallel|delegat\w*|subtasks?)\b"),
     ("show_widget present_files", r"可视化|图表|绘图|画图|展示|卡片|\b(chart|visuali[sz]e|widget|diagram)\b"),
-    ("browser exec show_widget " + _EDIT, r"浏览器|网页|网站|截屏|截图|页面|\b(browser|website|screenshot|html)\b"),
+    ("browser exec show_widget " + _EDIT, r"浏览器|截屏|截图|点击|填表|(?:制作|开发|创建|设计|搭建|预览).{0,8}(?:网页|网站|页面)|\b(browser|screenshot|html)\b"),
+    ("exec", r"(?<![a-z_])curl(?![a-z_])"),
     ("exec todo " + _EDIT, r"命令(?!名)|终端|运行|执行|测试|脚本|代码|安装|重构|修复|开发|部署|删除|批量|"
                           r"\b(run|shell|test|script|code|install|debug|fix|build|deploy|git|python|delete)\b"),
     ("fetchWeb read", r"书签|打开.{0,14}原文|网址|链接|\b(bookmarks?|links?|urls?)\b"),
@@ -63,6 +64,26 @@ _RESEARCH = re.compile(r"原文|核实|核查|调研|项目资料|知识库|书�
 _OPEN_SEARCH = re.compile(r"搜索|全网|另找|其他来源|最新消息|\b(?:search|browse)\b", re.I)
 _NO_MUTATION = re.compile(r"(?:不可|不要|禁止|不得|不准|无需|不能)(?:使用|用)?(?:修改|改动|并行(?:或用脚本)?|脚本|写入|执行)")
 _WRITE = re.compile(r"写入|保存|导出|修改|创建|新建|更新|替换|交付|下载|生成|编辑|备份|另存|\b(?:save|write|edit)\b", re.I)
+
+
+_DISABLED = re.compile(r"(?:不要|不许|不准|禁止|不能|无需|勿|别|不得|不)(?:再|去|使用|进行)?(?:联网|上网|访问外网|网络搜索|搜索网络|查网)|"
+                       r"离线回答|仅用本地|只用本地|\b(?:offline|no (?:web|internet)|(?:don't|do not|never) (?:browse|search|use the web))\b", re.I)
+_ONLY = re.compile(
+    r"(?:仅|只)(?:能|可|允许)?(?:查|用|根据|依据|限|参考|看|读|打开|从|访问|使用)|不得另|不要.{0,8}(?:追溯|访问|打开|搜索)|"
+    r"\b(?:only (?:use|read|open|consult|check|this|these|the supplied)|(?:use|read|open|consult|check) only|do not follow|solely|exclusively)\b", re.I)
+
+
+def web_scope(text):
+    """None permits public URLs, an empty set means no web access."""
+    if _DISABLED.search(text):
+        return frozenset()
+    # "Use only curl" limits the method, not the source.
+    scope = re.sub(r"(?:(?:只|仅)(?:能|可|允许)?(?:使用|用)|only use|use only)\s*curl(?![a-z_])", "", text, flags=re.I)
+    if _ONLY.search(_URL.sub("", scope)):
+        urls = _URL.findall(text)
+        if urls:
+            return frozenset(u.rstrip(").,）") for u in urls)
+    return None
 
 
 def _named_sources(text):
@@ -117,17 +138,18 @@ def selected_names(text: str, tools, skill_note: str = "") -> set[str]:
         if urls or local or project:
             if "清单" in text and not re.search(r"待办|进度|任务|标记", text):
                 names.discard("todo")
-            names.difference_update({"researchTask", "domain_search", "webSearch"})
             if not urls and not re.search(r"网页|联网|网址|书签|打开.{0,12}原文", text):
-                names.discard("fetchWeb")
+                names.difference_update({"webSearch", "fetchWeb"})
             if "日期" in text and not re.search(r"相差|天数|推算|换算|几天", text):
                 names.discard("date")
+    if urls and not _OPEN_SEARCH.search(text):
+        names.discard("webSearch")
     # Skill prose often describes alternative workflows. Include named tools without
     # treating every example, incidental file type or command as a user request.
     explicit = text + "\n" + skill_note
     names.update(n for n in available if re.search(rf"(?<![a-z_]){re.escape(n)}(?![a-z_])", explicit, re.I))
     if not names.intersection(available):
-        names.update(("read", "calculator", "webSearch"))
+        names.update(("read", "calculator", "webSearch", "fetchWeb"))
     return names & available
 
 

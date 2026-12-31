@@ -18,6 +18,7 @@ _pages = OrderedDict()
 class ReadCache:
     def __init__(self, thread_id=None):
         self.thread_id = thread_id
+        self.web_urls: frozenset[str] | None = None
         self.cross_turn_hits = 0
         self.hits = 0
         self.pending: dict[tuple, asyncio.Task] = {}
@@ -84,7 +85,7 @@ async def reuse(key: tuple, fetch: Callable[[], Awaitable], *, ttl: float = 0):
 
 def _successful(result: dict | list) -> bool:
     if isinstance(result, list):
-        return all(item.get("source") != "offline" for item in result)
+        return bool(result)
     return result.get("ok", True) and not result.get("error") and bool(result.get("content"))
 
 
@@ -152,3 +153,9 @@ def previous_output(uid, outputs, request, *, delivery=False):
     except (OSError, ValueError, artifacts.ArchiveError):
         pass
     return {}
+
+
+def web_allowed(url: str | None):
+    """A keyword search (no URL) requires unrestricted web access."""
+    cache = _current.get()
+    return cache is None or cache.web_urls is None or url in cache.web_urls

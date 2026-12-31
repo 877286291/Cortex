@@ -31,8 +31,8 @@ import {MessageActions} from "./message-actions";
 
 export interface ThreadMessageProps {
   message: ChatMessage;
-  /** Regenerate the reply — offered only on the thread's last assistant turn. */
-  onRegenerate?: () => void;
+  /** Regenerate the turn containing this answer. */
+  onRegenerate?: (answerId: string) => void;
   /** Edit the user message (re-fills the composer) — user bubbles only.
    *  Must be a STABLE reference (see the memo below). */
   onEdit?: (text: string) => void;
@@ -483,7 +483,7 @@ function ThreadMessageInner({message, onRegenerate, onEdit, tight}: ThreadMessag
                 </Reasoning.Content>
               </Reasoning>
             )}
-            {message.execution && <ExecutionTimeline steps={message.execution} />}
+            {message.execution && <ExecutionTimeline steps={message.execution} streaming={message.status === "streaming"} />}
           </div>
         )}
 
@@ -539,7 +539,7 @@ function ThreadMessageInner({message, onRegenerate, onEdit, tight}: ThreadMessag
           <MessageActions
             text={message.markdown ?? message.text ?? ""}
             variant={message.actions}
-            onRegenerate={onRegenerate}
+            onRegenerate={onRegenerate ? () => onRegenerate(message.id) : undefined}
           />
         )}
       </ChatMessagePrimitive.Body>

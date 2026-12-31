@@ -5,9 +5,7 @@ import json
 
 import httpx
 
-
-class SourceError(Exception):
-    """Safe to show to the owner."""
+from .source_errors import SourceError
 
 
 async def page(client, repo, since, number):

@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import AsyncIterator, Callable
 
 from . import config, connectors, identity, projects, schedules, task_store
-from .agui_replay import HISTORY, _run_prefix, _seed_history_from_store, history_key
+from .agui_replay import HISTORY, _run_history, _seed_history_from_store, history_key
 
 active: dict[tuple[str, str], Run] = {}
 slots = asyncio.Semaphore(config.TASK_CONCURRENCY)
@@ -47,6 +47,7 @@ class Run:
     step: str = ""
     ended: int | None = None
     prefix: list[dict] = field(default_factory=list)
+    suffix: list[dict] = field(default_factory=list)
     chunks: list[str] = field(default_factory=list)
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     changed: asyncio.Event = field(default_factory=asyncio.Event)
@@ -121,10 +122,7 @@ class Run:
         self.timeline = self.timeline[-100:]
 
     def summary(self):
-        provenance = {}
-        if self.snapshot:
-            provenance = {k: v for k, v in self.snapshot.items() if k != "issues"}
-            provenance["issueNumbers"] = [item["number"] for item in self.snapshot["issues"]]
+        provenance = connectors.provenance(self.snapshot) if self.snapshot else {}
         return dict(threadId=self.thread, runId=self.run_id, title=self.title, status=self.status,
                     step=self.step, startedAt=self.started, endedAt=self.ended, timeline=list(self.timeline),
                     **({"scheduleId": self.schedule_id} if self.schedule_id else {}),
@@ -175,7 +173,7 @@ class Run:
                 identity.set_project(scope)
             await _seed_history_from_store(self.thread)
             self.replacing = bool(body.get("regenerate"))
-            self.prefix = _run_prefix(HISTORY.get(history_key(self.thread)), body)
+            self.prefix, self.suffix = _run_history(HISTORY.get(history_key(self.thread)), body)
             self.ready.set()
             if self.stopping:
                 raise asyncio.CancelledError
@@ -192,9 +190,12 @@ class Run:
             task_store.save(self.uid, self.summary())
             if self.connector_id:
                 project = (identity.project() or {}).get("id")
-                self.mark("读取 GitHub Issues")
+                self.mark("读取外部数据源")
                 self.snapshot = await connectors.read(self.uid, self.connector_id, project)
-                self.mark(f"已读取 {self.snapshot['repository']} 最近更新的 {self.snapshot['updated']} 条议题")
+                if "rowCount" in self.snapshot:
+                    self.mark(f"已读取 {self.snapshot['name']}，共 {self.snapshot['rowCount']} 行")
+                else:
+                    self.mark(f"已读取 {self.snapshot['repository']} 最近更新的 {self.snapshot['updated']} 条议题")
                 await self.checkpoint()
                 await asyncio.to_thread(connectors.lookup, self.uid, self.connector_id, project)
                 task_store.save(self.uid, self.summary())
@@ -237,6 +238,9 @@ class Run:
                 cursor += 1
                 yield self.chunks[cursor - 1]
             if self.ended is not None:
+                if replay and self.status == "completed":
+                    for data in self.suffix:
+                        yield event(data)
                 return
             self.changed.clear()
             try:

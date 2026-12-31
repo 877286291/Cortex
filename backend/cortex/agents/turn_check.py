@@ -5,6 +5,7 @@ import json
 import re
 
 from .. import stores
+from .acceptance import review_batch
 
 _SWITCH = re.compile(r"换个?话题|另一个问题|新问题|忽略前面|\b(new topic|start over|unrelated)\b", re.I)
 _FILE = re.compile(r"文件|目录|磁盘|源表|[\w-]\.[a-z][a-z0-9]{0,9}(?![a-z0-9])|\bfile\b", re.I)
@@ -30,8 +31,8 @@ _READ_ONLY = re.compile(
     r"\b(?:read[- ]only|do not (?:edit|modify|write|change|touch)|without (?:editing|modifying|changing))\b", re.I)
 _DELIVERY = re.compile(r"交付|发给我|给我下载|提供下载|可下载|作为附件|文件卡片|\b(?:deliver|send me|attach)\b", re.I)
 _READ_TOOLS = frozenset(("read", "glob", "grep", "present_files", "askUserQuestion", "calculator",
-                         "date", "unit", "project_search", "conversation_search", "fetchWeb",
-                         "webSearch", "domain_search", "list_skills", "get_skill"))
+                         "date", "unit", "project_search", "conversation_search", "fetchWeb", "webSearch",
+                         "list_skills", "get_skill"))
 
 
 def read_only_turn(text):
@@ -78,10 +79,50 @@ def recent_tools(uid, thread_id, text, last_files=None):
     return names - {"load_tools", "askUserQuestion", "exec"}
 
 
+# Only bind explicit verb + path lists. A source file elsewhere in the
+# sentence is not evidence of an output requirement.
+_PATH = r"(?:[\w-]+/)*[\w.-]+?\.[a-zA-Z][a-zA-Z0-9]{0,9}(?![a-zA-Z0-9_.-])"
+_TARGETS = re.compile(
+    r"(?P<verb>创建|新建|生成|另存为|写入|修改|更新|保存为?|导出|交付|提供下载|\b(?:create|generate|write|update|edit|deliver)\b)"
+    r"\s*(?:文件|到|为|to\b)?\s*"
+    rf"(?P<paths>[`「\"]?{_PATH}[`」\"]?(?:\s*(?:和|与|及|、|,|，|and\b)\s*[`「\"]?{_PATH}[`」\"]?)*)",
+    re.I,
+)
+
+
+def named_targets(text):
+    targets = {"write": set(), "present_files": set()}
+    for match in _TARGETS.finditer(text):
+        if re.search(r"(?:不要|禁止|不|勿|无需|do not)\s*$", text[:match.start()], re.I):
+            continue
+        key = "present_files" if match["verb"].lower() in {"交付", "提供下载", "deliver"} else "write"
+        paths = match["paths"]
+        for path in re.finditer(r"(?:^|和|与|及|、|,|，|and\b)\s*[`「\"]?(" + _PATH + ")", paths, re.I):
+            targets[key].add(path[1])
+    return targets
+
+
+def requested_checks(text):
+    commands = set()
+    for group in re.finditer(
+            r"(?<!不)(?<!不要)(?<!禁止)(?:运行|执行|\brun\b)\s*"
+            r"(`[^`\n]+`(?:\s*(?:和|与|、|,|and\b)\s*`[^`\n]+`)*)", text, re.I):
+        for command in re.findall(r"`([^`]+)`", group[1]):
+            if re.fullmatch(r"(?:(?:python3? -m )?pytest|npm (?:test|run (?:test|build|lint))|"
+                            r"go test|cargo (?:test|build|check))(?: [\w./:-]+)*", command):
+                commands.add(command)
+    return commands
+
+
 class TurnCheck:
     """A successful tool result is required before reporting an action as complete."""
 
     def __init__(self, text: str, recent: set[str], compressed: bool):
+        self.targets = {}
+        self.versions = {}
+        self.delivery_failed = False
+        self.receipts = {"write": set(), "present_files": set()}
+        self.verified_paths = []
         self.read_only = read_only_turn(text)
         self.used = set()
         self.read_paths = set()
@@ -89,6 +130,12 @@ class TurnCheck:
         self.carry = set(recent)
         self.pending = {}
         self.plan_allowed = not re.search(r"只(?:列|给|报|答|要|回复|输出)|仅(?:返回|给|答)|不解释|只回答|\bonly\b", text, re.I)
+        self.failed_commands = set()
+        self.commands = set()
+        self.browser_action = None
+        self.verify_page = False
+        self.interacted = False
+        self.passed = set()
         self.attempted = False
         self.rejected = False
         if compressed or _HISTORY.search(text):
@@ -98,27 +145,75 @@ class TurnCheck:
         if _EXPLAIN.search(text.strip()):
             return
         if _WEB.search(text):
-            self.pending["fetchWeb"] = "从当前原文核实，若地址来自索引或书签，先重新读取索引以确定正确地址"
+            self.carry.add("fetchWeb")
         if _HISTORY.search(text):
             self.pending["conversation_search"] = "检索相关聊天记录，优先使用引号内的短语"
         todo = _TODO.search(text) or ("todo" in recent and _STATUS.search(text))
         if todo and (_STATUS.search(text) or _CHANGE.search(text)):
             self.pending["todo"] = "用 todo 实际改变清单状态，不要执行清单里的任务"
-        elif _CHANGE.search(re.sub(r"(?:不得|不准|勿|不)(?:修改|改动|编辑|写入|更新|保存)", "", text)) and (_FILE.search(text) or (
-                recent & {"read", "edit", "write"} and "fetchWeb" not in self.pending)):
+        named = named_targets(text)
+        if named["write"] or _CHANGE.search(re.sub(r"(?:不得|不准|勿|不)(?:修改|改动|编辑|写入|更新|保存)", "", text)) and (_FILE.search(text) or (
+                recent & {"read", "edit", "write"} and not _WEB.search(text))):
             self.pending["write"] = "按要求使用 write 或 edit 修改目标文件"
         if _FRESH.search(text) and ("write" in self.pending or _FILE.search(text)):
             self.pending["read"] = "重新读取当前源数据，不能沿用先前数值"
-        if re.search(r"用文件卡片交付|可下载的形式|提供下载|send (?:me )?the file", text, re.I):
+        if named["present_files"] or re.search(r"用文件卡片交付|可下载的形式|提供下载|send (?:me )?the file", text, re.I):
             self.pending["present_files"] = "用 present_files 交付成果"
         if re.search(r"请记住|帮我记住|永久设|记到长期记忆|\bremember (?:my|that)\b", text, re.I):
             self.pending["userMemory"] = "使用 userMemory 保存明确要求长期保留的信息"
+        if not self.read_only and not re.search(r"不用|无需|禁止|不要|do not|don't", text, re.I):
+            if re.search(r"(?<!可)点击|单击|\bclick\b", text, re.I):
+                self.browser_action = "click"
+            elif re.search(r"(?:浏览器|页面|表单).*(?:输入|填写)", text):
+                self.browser_action = "type"
+            if self.browser_action:
+                self.verify_page = bool(re.search(r"验证|确认|核对|检查|\b(?:verify|check|confirm)\b", text, re.I))
+                self.pending["browser"] = "确认页面操作命中目标元素" + ("，操作后用 snapshot 检查页面结果" if self.verify_page else "")
+            self.commands = requested_checks(text)
+            self.check_commands()
         if self.read_only:
             self.carry.intersection_update(_READ_TOOLS)
             self.pending = {k: v for k, v in self.pending.items() if k in _READ_TOOLS}
+        self.targets = {k: v for k, v in named.items() if k in self.pending and v}
+        if "todo" in self.pending and "write" not in self.targets:
+            self.pending.pop("write", None)
         self.carry.update(self.pending)
         if "write" in self.pending:
             self.carry.update(("read", "edit"))
+
+    def check_commands(self):
+        missing = self.commands - self.passed
+        if self.failed_commands:
+            self.pending["exec"] = "命令未成功执行"
+        elif missing:
+            self.pending["exec"] = "核对以下命令的成功退出记录：" + "、".join(sorted(missing))
+        else:
+            self.pending.pop("exec", None)
+
+    def record_files(self, operation, paths):
+        self.receipts[operation].update(paths)
+        if operation == "write":
+            self.receipts["present_files"].difference_update(paths)
+            if self.commands:
+                self.passed.clear()
+                self.check_commands()
+        for key, expected in self.targets.items():
+            missing = expected - self.receipts[key]
+            if missing:
+                label = "写入" if key == "write" else "用 present_files 交付"
+                self.pending[key] = label + "、".join(sorted(missing))
+            else:
+                self.pending.pop(key, None)
+        if not self.targets.get(operation):
+            self.pending.pop(operation, None)
+
+    def missing_cards(self):
+        if self.rejected or self.delivery_failed or set(self.pending) != {"present_files"}:
+            return []
+        missing = self.targets.get("present_files", set()) - self.receipts["present_files"]
+        if len(missing) <= 12 and all(self.versions.get(path) for path in missing):
+            return sorted(missing)
+        return []
 
     def safe_plan(self, text):
         # Only show a short future action alongside its actual tool call.
@@ -137,9 +232,53 @@ class TurnCheck:
 
     def observe(self, name, data, error):
         # Never replay an attempted mutation or bypass an approval denial.
-        if name in {"write", "edit", "exec", "subtasks", "save_skill", "askUserQuestion"} or (
+        if name in {"write", "edit", "exec", "subtasks", "save_skill", "askUserQuestion", "present_files"} or (
                 name in {"todo", "userMemory"} and data.get("action") != "list"):
             self.attempted = True
+        if name == "subtasks":
+            issue = "子任务调用失败" if error else review_batch(data)
+            if issue:
+                previous = self.pending.get("subtasks")
+                self.pending["subtasks"] = f"{previous}；{issue}" if previous else issue
+                return
+            if "read" not in self.pending and all(r.get("changed_files") for r in data["results"]):
+                self.verified_paths.extend(p for r in data["results"] for p in r["changed_files"])
+                self.record_files("write", self.verified_paths)
+        if name == "planTask" and (error or data.get("status") in {"failed", "blocked", "partial"}):
+            self.pending[name] = "委派任务受阻或失败"
+            self.attempted = True
+        if name == "browser":
+            action = data.get("action")
+            if action in {"click", "type", "eval"} or error or data.get("error"):
+                self.attempted = True
+            if self.browser_action and not self.rejected and not (error or data.get("error") or data.get("rejected")):
+                result = data.get("result")
+                found = isinstance(result, dict) and result.get("found") is True
+                if action == self.browser_action:
+                    self.interacted = found
+                    if not found:
+                        self.pending["browser"] = "未命中目标元素"
+                    elif self.verify_page:
+                        self.pending["browser"] = "操作后用 snapshot 检查页面结果"
+                    else:
+                        self.pending.pop("browser", None)
+                elif (self.interacted and action == "snapshot" and found and result.get("text")):
+                    self.pending.pop("browser", None)
+        if name == "exec":
+            command = data.get("command")
+            if (error or data.get("error") or data.get("ok") is False or data.get("rejected")
+                    or data.get("timedOut") or not command or data.get("exitCode") != 0):
+                self.failed_commands.add(command)
+                self.passed.discard(command)
+            else:
+                self.failed_commands.discard(command)
+                self.passed.add(command)
+            self.check_commands()
+        if name == "present_files" and (error or not data.get("items") or any(
+                item.get("archiveError") for item in data["items"])):
+            self.delivery_failed = True
+            self.attempted = True
+            self.pending["present_files"] = "未能验证文件或归档失败，请检查交付物"
         if data.get("rejected"):
             self.rejected = True
         if error or data.get("error") or data.get("ok") is False or self.rejected:
@@ -150,24 +289,54 @@ class TurnCheck:
             if data.get("ok") and data.get("action") in {"create", "add", "update", "remove", "save", "delete"}:
                 self.pending.pop(name, None)
         elif name in {"write", "edit"} and data.get("path") and "read" not in self.pending:
-            self.pending.pop("write", None)
+            self.versions[data["path"]] = data.get("artifactId")
+            self.record_files("write", [data["path"]])
         elif name == "present_files" and data.get("items") and not any(
                 item.get("archiveError") for item in data["items"]):
-            self.pending.pop(name, None)
+            delivered = []
+            for item in data["items"]:
+                path, version = item.get("target"), item.get("artifactId")
+                if item.get("kind") != "file" or not path:
+                    continue
+                if not version or self.versions.get(path, version) != version:
+                    self.delivery_failed = True
+                    continue
+                delivered.append(path)
+            self.record_files(name, delivered)
         elif name == "read" and "content" in data and data.get("path"):
             self.read_paths.add(data["path"])
             if len(self.read_paths) >= self.min_reads:
                 self.pending.pop(name, None)
-        elif name == "fetchWeb" and data.get("ok") and data.get("content"):
-            self.pending.pop(name, None)
         elif name == "conversation_search" and "hits" in data:
             self.pending.pop(name, None)
 
     def unsupported(self, text):
         if not self.pending or not text.strip():
             return False
+        if text.lstrip().startswith("{"):
+            try:
+                payload = json.loads(text)
+            except (ValueError, RecursionError):
+                payload = {}
+            if isinstance(payload, dict) and (
+                    any(payload.get(key) is True for key in ("success", "ok", "completed", "verified", "passed"))
+                    or payload.get("status") in ("success", "completed", "done", "passed", "ok")):
+                return True
+        if self.pending.keys() & (self.targets.keys() | {"exec", "browser"}) and re.fullmatch(
+                r"\s*(?:OK|成功|搞定|完成|通过|PASS|SUCCESS)[.。!！\s]*", text, re.I):
+            return True
+        if "browser" in self.pending and re.search(r"已(?:提交|点击|验证|输入|填写)|\b(?:clicked|submitted)\b", text, re.I):
+            return True
+        if "文件并发冲突" in self.pending.get("subtasks", ""):
+            return True
+        if self.pending.keys() & {"subtasks", "exec", "browser", "planTask", "conflict"} and re.search(
+                r"全部完成|均已|(?<!未)(?<!没有)成功|(?<!未)(?<!未能)(?<!无法)完成(?!不了)|(?<!未)(?<!没有)通过|搞定|完毕|\b(?:success(?:ful(?:ly)?)?|passed|finished|verified)\b", text, re.I):
+            return True
+        if self.pending.keys() & (self.targets.keys() | {"present_files"}) and re.search(
+                r"全部完成|已交付|已生成|已保存|已修改|已创建|已更新|已写入|已导出|已完成|\b(?:done|created|saved|delivered|completed)\b", text, re.I):
+            return True
         if _CLAIM.search(text):
             return True
         if re.search(r"[?？]|无法|失败|缺少|不能|未能|未找到|请提供|需要确认|cannot|failed|unable", text, re.I):
             return False
-        return bool(self.pending.keys() & {"fetchWeb", "conversation_search", "todo", "read"})
+        return bool(self.pending.keys() & {"conversation_search", "todo", "read"})

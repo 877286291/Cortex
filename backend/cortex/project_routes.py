@@ -3,7 +3,7 @@ import asyncio
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
-from . import config, knowledge, projects, stores
+from . import model_registry, knowledge, projects, stores
 from .acting import resolve_identity
 
 router = APIRouter(prefix="/agent/projects")
@@ -39,7 +39,7 @@ async def listing(uid=Depends(owner)):
 
 
 async def persist(uid, body, key=None):
-    if body.settings and body.settings.model and body.settings.model not in config.MODEL_CHOICES:
+    if body.settings and body.settings.model and not await call(model_registry.available, uid, body.settings.model):
         raise HTTPException(400, "所选模型不可用，请重新选择")
     if not body.name.strip():
         raise HTTPException(400, "请输入项目名称")

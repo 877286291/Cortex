@@ -1,4 +1,4 @@
-import type {IssueSource} from "./connectors";
+import type {IssueSource, TableSource} from "./connectors";
 
 export const taskLabels = {
   queued: "排队中", pausing: "暂停中", paused: "已暂停", running: "执行中", waiting: "待确认", completed: "已完成",
@@ -10,7 +10,7 @@ export type Task = {
   runId: string;
   title: string;
   scheduleId?: string;
-  source?: IssueSource;
+  source?: IssueSource | TableSource;
   connectorId?: string;
   canRetry?: boolean;
   step: string;

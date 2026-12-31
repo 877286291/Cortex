@@ -16,7 +16,7 @@ from typing import AsyncIterator
 from fastapi import APIRouter, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from . import approval, background_runs, config, identity, projects, skills, stores, task_store
+from . import approval, background_runs, config, identity, model_registry, projects, skills, stores, task_store
 from .acting import resolve_identity
 from .agents.coordinator import frame, run as run_agent
 from .thread_history import ThreadHistory  # noqa: F401 (re-exported for tests)
@@ -28,7 +28,7 @@ from .agui_replay import (  # noqa: F401
     _bucket_intact,
     _materialize_recorded,
     _record_frame,
-    _run_prefix,
+    _run_history,
     _seed_history_from_store,
     _stored_frames,
     _user_turn_frames,
@@ -98,7 +98,7 @@ async def _run_stream(thread_id: str, run_id: str, run_input: dict) -> AsyncIter
     await _seed_history_from_store(thread_id)
     regenerate = bool(run_input.get("regenerate"))
     key = history_key(thread_id)
-    prefix = _run_prefix(HISTORY.get(key), run_input)
+    prefix, suffix = _run_history(HISTORY.get(key), run_input)
     recorded: list[dict] = []
     async for chunk in run_agent(thread_id, run_id, run_input):
         raw = chunk[len("data: "):].strip()
@@ -113,7 +113,7 @@ async def _run_stream(thread_id: str, run_id: str, run_input: dict) -> AsyncIter
         if last.get("type") != "RUN_FINISHED" or (last.get("outcome") or {}).get("type") == "cancelled":
             return
     _materialize_recorded(recorded)
-    HISTORY.replace(key, prefix + recorded)
+    HISTORY.replace(key, prefix + recorded + suffix)
 
 
 async def _connect_stream(thread_id: str, _run_id: str) -> AsyncIterator[str]:
@@ -175,12 +175,17 @@ async def copilotkit(request: Request):
         run_id = run_input.get("runId") or ""
         model = run_input.get("model")
         if model is not None and (
-            not isinstance(model, str) or model not in config.MODEL_CHOICES
+            not isinstance(model, str) or not await asyncio.to_thread(model_registry.available, uid, model)
         ):
             # Reject before streaming — an SSE stream can't carry a clean HTTP
             # error. The frontend surfaces the message as a run error.
             return JSONResponse(
                 {"error": "invalid_model", "message": f"未知模型：{model}"},
+                status_code=400,
+            )
+        if "webSearch" in run_input and not isinstance(run_input["webSearch"], bool):
+            return JSONResponse(
+                {"error": "invalid_param", "message": "webSearch 必须是布尔值"},
                 status_code=400,
             )
         enable_thinking = run_input.get("enableThinking")
@@ -370,9 +375,10 @@ async def mark_task_read(request: Request):
 @router.get("/agent/models")
 async def models_list(request: Request):
     """The first model is the deployment default."""
-    if await resolve_identity(request) is None:
+    ident = await resolve_identity(request)
+    if not ident:
         return _unauthorized()
-    return {"models": config.MODEL_CHOICES}
+    return await asyncio.to_thread(model_registry.listing, ident[0])
 
 
 @router.get("/agent/skills")

@@ -40,7 +40,8 @@ def test_wire_schemas_preserve_tool_contract(monkeypatch):
     ("读取 changelog.md 并导出到新文件", {"read", "glob", "write", "present_files"}),
     ("汇总两个文件，分别计算金额后交付", {"calculator", "read", "write", "present_files"}),
     ("把 todo 各项更新为完成", {"todo"}),
-    ("Search the web for current rainfall", {"webSearch", "fetchWeb"}),
+    ("Search the web for current rainfall", {"fetchWeb"}),
+    ("请用 curl 读取 https://example.org/", {"exec"}),
     ("打开网页并截图", {"browser", "exec"}),
     ("请帮我记住我的偏好", {"userMemory"}),
     ("有哪些技能？", {"list_skills"}),
@@ -55,7 +56,7 @@ def test_related_tool_groups(text, needed):
 
 def test_expansion_is_limited_to_current_run_and_registry(monkeypatch):
     monkeypatch.setattr(identity, "project", lambda: None)
-    for tools in (coordinator_tools(), delegate.RESEARCH_TOOLS):
+    for tools in (coordinator_tools(), delegate.WORKER_BASE_TOOLS):
         model = Mock()
         model.bind_tools.side_effect = lambda schemas: {s["function"]["name"] for s in schemas}
         select, registry = routed_model(model, tools, "read notes.txt")
@@ -157,7 +158,7 @@ def test_source_url_and_date_template_do_not_request_browser_or_writes():
     assert "fetchWeb" in names
     assert not names & {"browser", "exec", "todo", "write", "edit", "date", "webSearch", "researchTask"}
     assert {"read", "fetchWeb"} <= selected_names("核查本地 a.txt 和原文 https://example.org/", tools)
-    assert "webSearch" in selected_names("请联网搜索其他来源，核实 https://example.org/", tools)
+    assert "fetchWeb" in selected_names("请联网搜索其他来源，核实 https://example.org/", tools)
     assert "browser" in selected_names("打开网页并截图 https://example.org/", tools)
     assert "write" in selected_names("调研本地 a.txt，写入 report.md", tools)
 

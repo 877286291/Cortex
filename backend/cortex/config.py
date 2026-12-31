@@ -44,6 +44,7 @@ THINKING_EFFORT_CHOICES = ("auto", "low", "medium", "xhigh")
 WORKSPACE_BASE = Path(
     os.environ.get("CORTEX_WORKSPACE_DIR", os.path.join(os.path.expanduser("~"), ".cortex", "workspaces"))
 )
+SYSTEM_RULES = Path(os.environ.get("CORTEX_SYSTEM_RULES", str(WORKSPACE_BASE.parent / "SYSTEM.md")))
 # Deployment-wide shared skill library (skills any user published from the
 # Explore page; see cortex/skills.py). Sibling of the workspaces dir.
 SHARED_SKILLS_DIR = Path(
@@ -123,7 +124,7 @@ MAX_SUMMARY_INPUT = _int("CORTEX_MAX_SUMMARY_INPUT", 150_000)
 # time-of-day habit suggestions on the new-chat page.
 USER_TZ = os.environ.get("CORTEX_USER_TZ", "Asia/Shanghai")
 ADMIN_TOKEN = os.environ.get("CORTEX_ADMIN_TOKEN", "")
-WEB_SEARCH_OFFLINE = os.environ.get("CORTEX_WEB_SEARCH") == "offline"
+ZHIPU_API_KEY = os.getenv("ZHIPU_API_KEY", "").strip()
 SERVER_PORT = _int("PORT", 4111)
 HOST = os.environ.get("MASTRA_HOST", "0.0.0.0")  # legacy name, keep parity
 

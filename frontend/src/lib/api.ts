@@ -110,6 +110,7 @@ export interface RunInput {
   /** Composer "自动授权" toggle: when true the backend runs gated tools
    *  (exec) without the in-chat approval card for this run. */
   autoApprove?: boolean;
+  webSearch?: boolean;
   /** Model pinned by the composer's picker (backend registry id); the backend
    *  uses it for the whole run and falls back to the deployment default when
    *  absent. */
@@ -126,6 +127,8 @@ export interface RunInput {
    * user turn.
    */
   regenerate?: boolean;
+  /** First user message after the answer being replaced. */
+  regenerateBefore?: string;
 }
 
 // ── Low-level envelope + SSE ───────────────────────────────────────────────

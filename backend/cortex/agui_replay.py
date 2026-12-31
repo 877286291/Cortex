@@ -165,6 +165,27 @@ def _user_turn_frames(run_input: dict) -> list[dict]:
     return _question_frames(mid, text, "user-" + (run_input.get("runId") or str(number)))
 
 
+def _run_history(events: list[dict], run_input: dict) -> tuple[list[dict], list[dict]]:
+    """Split at both boundaries of a historical turn, before running any tools."""
+    before = run_input.get("regenerateBefore")
+    if before is None:
+        return _run_prefix(events, run_input), []
+    mid, text, _ = user_turn(run_input)
+    if run_input.get("regenerate") is not True or not mid or not text:
+        raise ValueError("缺少重新生成的目标消息")
+    start = None
+    for i, ev in enumerate(events):
+        if ev.get("type") != "TEXT_MESSAGE_START" or ev.get("role") != "user":
+            continue
+        if start is not None:
+            if ev.get("messageId") == before and events[start + 1].get("delta") == text:
+                return events[:start + 3], events[i:]
+            break
+        if ev.get("messageId") == mid:
+            start = i
+    raise ValueError("对话已变化，请刷新后重试")
+
+
 def _run_prefix(events: list[dict], run_input: dict) -> list[dict]:
     """Build the same question history for a live attachment and a completed run."""
     mid, text, number = user_turn(run_input)

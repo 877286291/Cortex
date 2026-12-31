@@ -122,7 +122,7 @@ def _memory_sync(uid: str, action: str, key: str | None, value: str | None,
 @tool
 async def conversation_search(query: str, limit: int = 20, threads: list[str] | None = None) -> dict:
     """Search the user's OWN past conversations to recall something discussed before.
-    Returns matching past messages with timestamps. NOT for general knowledge (use webSearch).
+    Returns matching past messages with timestamps. NOT for general knowledge.
 
     Args:
         query: Keywords to search for.

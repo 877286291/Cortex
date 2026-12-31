@@ -40,6 +40,8 @@ def initialize():
                 uid TEXT, thread TEXT, run TEXT, prompt TEXT, PRIMARY KEY(uid,thread,run));
             CREATE INDEX IF NOT EXISTS by_owner ON jobs(uid,submitted DESC);
         """)
+        if "dataset" not in {row[1] for row in db.execute("PRAGMA table_info(connectors)")}:
+            db.execute("ALTER TABLE connectors ADD COLUMN dataset TEXT")
         queued = []
         for uid, thread, run, summary, request in db.execute(
                 "SELECT uid,thread,run,summary,request FROM jobs WHERE finished IS NULL ORDER BY submitted").fetchall():

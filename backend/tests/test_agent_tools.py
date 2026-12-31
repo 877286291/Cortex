@@ -68,7 +68,10 @@ def test_delegation_and_delivery_schemas(monkeypatch):
             asyncio.run(subtasks.ainvoke({"tasks": batch}))
     worker.assert_not_awaited()
     result = asyncio.run(subtasks.ainvoke({"tasks": [{"task": "a"}, {"task": "b"}]}))
-    assert [row["task"] for row in result["results"] if row["ok"]] == ["a", "b"]
+    assert [row["task"] for row in result["results"]] == ["a", "b"]
+    # Plain "done" is a response, but cannot prove either task succeeded.
+    assert not result["ok"]
+    assert all(not row["ok"] and row["status"] == "unverified" for row in result["results"])
     with pytest.raises(ValidationError):
         asyncio.run(present_files.ainvoke({"items": [{"target": "  "}]}))
 
@@ -219,3 +222,34 @@ def test_todo_batch_produces_one_snapshot(monkeypatch):
     update, = [e for e in events if e["type"] == "TODO_UPDATE"]
     assert [t["status"] for t in update["todos"]] == ["done", "in_progress", "pending"]
     assert update["remaining"] == 2
+
+
+def test_coordinator_holds_unverified_delegation(monkeypatch):
+    calls = [{"task": "check A"}, {"task": "check B"}]
+    main = ScriptedModel(responses=[
+        AIMessage(content="", tool_calls=[{"id": "batch", "name": "subtasks", "args": {"tasks": calls}}]),
+        AIMessage(content="全部完成"),
+    ])
+    models = iter([main] + [ScriptedModel(responses=[AIMessage(content="无法完成，缺少文件")]) for _ in calls])
+    monkeypatch.setattr(coordinator.llm, "main_model", lambda: next(models))
+
+    async def collect():
+        payload = {"messages": [{"role": "user", "content": "并行检查两个子任务"}]}
+        return [json.loads(chunk[6:]) async for chunk in coordinator.run("thread", "run", payload)
+                if chunk.startswith("data: ")]
+
+    events = asyncio.run(asyncio.wait_for(collect(), 5))
+    assert events[-1]["type"] == "RUN_FINISHED", events[-1]
+    text = "".join(e["delta"] for e in events if e["type"] == "TEXT_MESSAGE_CONTENT")
+    assert "全部完成" not in text and "缺少文件" not in text and "尚未核验" in text, text
+    results = [json.loads(e["content"]) for e in events if e["type"] == "TOOL_CALL_RESULT"]
+    assert len(results) == 1 and all(r["status"] == "blocked" for r in results[0]["results"])
+
+
+def test_same_step_coordinator_writes_do_not_clobber(monkeypatch):
+    _, results = run_calls(monkeypatch, [
+        ("write", {"path": "a.txt", "content": "first"}),
+        ("write", {"path": "./a.txt", "content": "second"}),
+    ])
+    assert sum("artifactId" in r for r in results.values()) == 1, results
+    assert sum("冲突" in r for r in results.values()) == 1

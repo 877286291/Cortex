@@ -67,3 +67,16 @@ class AnswerFormat:
             return text
         self.changed |= body != text.strip()
         return body
+
+
+def validate_json_file(content, *, unwrap=False):
+    """Validate without reserializing numbers, whitespace or key order."""
+    if unwrap:
+        fenced = re.fullmatch(r"\s*```(?:json)?\s*(.*?)\s*```\s*", content, re.I | re.S)
+        if fenced:
+            content = fenced[1]
+    try:
+        json.loads(content, object_pairs_hook=_unique, parse_float=str, parse_constant=_invalid_constant)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"未写入，JSON 校验失败，请修正后再提交：{str(exc)[:150]}") from exc
+    return content

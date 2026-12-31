@@ -342,6 +342,9 @@ def same_question(old_text, old_id, text, message_id, number, earlier_questions)
     return any(i >= number - 1 for i, _ in enumerate(earlier_questions, 1))
 
 
+_REPLAY_LIMIT = 400
+
+
 def _thread_rows(rows, thread_id):
     for i in range(len(rows) - 1, -1, -1):
         try:
@@ -355,7 +358,7 @@ def _thread_rows(rows, thread_id):
 def record_conversation(user_id: str, thread_id=None, user_text=None, assistant_text=None,
                         reasoning=None, reasoning_started_at=None, reasoning_ended_at=None,
                         reasoning_segments=None, *, replace=False, deliveries=None,
-                        message_id=None, question_number=1, used_tools=None) -> None:
+                        message_id=None, question_number=1, used_tools=None, regenerate_before=None) -> None:
     user_text = _clamp(user_text or "")
     assistant_text = _clamp(assistant_text or "")
     reasoning = (reasoning or "").strip()
@@ -399,6 +402,36 @@ def record_conversation(user_id: str, thread_id=None, user_text=None, assistant_
             # A failed first attempt has no durable turn. Never replace
             # an unrelated earlier answer when retrying that question.
             rows = p.read_text(encoding="utf8").split("\n") if p.exists() else []
+            if regenerate_before is not None:
+                # Match the selected question, never fall back to appending or
+                # replacing the last reply. Legacy replay IDs count JSONL turns
+                # within the same 400-row window as thread_turns.
+                thread = list(_thread_rows(rows, thread_id))
+                window = min(len(thread), _REPLAY_LIMIT)
+                following = None
+                for pos, (idx, old) in enumerate(thread):
+                    if old.get("role") != "user":
+                        continue
+                    mid = old.get("messageId") or f"hist-{window - pos}"
+                    if mid == regenerate_before:
+                        following = idx
+                    if mid != message_id:
+                        continue
+                    if old.get("text") != user_text:
+                        raise ValueError("历史消息内容已变化")
+                    if pos and thread[pos - 1][1].get("role") == "assistant":
+                        rows[thread[pos - 1][0]] = lines[-1]
+                    else:
+                        rows.insert(idx + 1, lines[-1])
+                    _atomic_write_text(p, "\n".join(rows).rstrip("\n") + "\n")
+                    return
+                # Failed runs can exist only in the frame cache. The bridge
+                # validated their position against the next question.
+                if following is not None:
+                    rows[following:following] = [json.dumps(question, ensure_ascii=False), lines[-1]]
+                    _atomic_write_text(p, "\n".join(rows).rstrip("\n") + "\n")
+                    return
+                raise ValueError("找不到要重新生成的历史消息")
             answer = None
             history = _thread_rows(rows, thread_id)
             for i, old in history:
@@ -426,7 +459,7 @@ def record_conversation(user_id: str, thread_id=None, user_text=None, assistant_
                 _dedupe.popitem(last=False)
 
 
-def thread_turns(user_id: str, thread_id: str, limit: int = 400) -> list[dict]:
+def thread_turns(user_id: str, thread_id: str, limit: int = _REPLAY_LIMIT) -> list[dict]:
     """Recorded user/assistant turns for one thread, in time order.
 
     Used by ``agent/connect`` to replay a thread's history after the in-memory
@@ -616,6 +649,8 @@ def search_conversation(user_id: str, query: str, limit: int = 20, threads=None)
     # matching multiple terms, without another scan or a model round trip.
     terms = list(dict.fromkeys(t for t in q.split() if len(t) >= 2))[:8]
     relaxed = []
+    unquoted = []
+    phrase = q[1:-1].strip() if q[0] + q[-1] in ('""', "''", "“”", "「」", "『』") else ""
     truncated = False
     for line in raw.split("\n"):
         if not line:
@@ -637,8 +672,11 @@ def search_conversation(user_id: str, query: str, limit: int = 20, threads=None)
         body = text.lower()
         occ = body.count(q)
         candidates = scored
-        if not occ:
-            if scored or len(terms) < 2:
+        if not occ and not scored and phrase and phrase in body:
+            occ = body.count(phrase)
+            candidates = unquoted
+        elif not occ:
+            if scored or unquoted or len(terms) < 2:
                 continue
             occ = sum(word in body for word in terms)
             if occ < 2:
@@ -649,9 +687,9 @@ def search_conversation(user_id: str, query: str, limit: int = 20, threads=None)
             continue
         candidates.append({"score": occ, "hit": {"threadId": tid, "time": e.get("t") or 0,
                                              "role": e.get("role"), "text": text}})
-    partial = not scored and bool(relaxed)
-    scored = scored or relaxed
+    mode = None if scored else "unquoted" if unquoted else "keywords" if relaxed else None
+    scored = scored or unquoted or relaxed
     scored.sort(key=lambda s: (-s["score"], -s["hit"]["time"]))
     hits = [s["hit"] for s in scored[:limit]]
     return {"query": query, "count": len(hits), "truncated": truncated, "hits": hits,
-            **({"matchMode": "keywords"} if partial else {})}
+            **({"matchMode": mode} if mode else {})}

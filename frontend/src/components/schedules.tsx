@@ -2,7 +2,7 @@ import {Clock, Plus} from "@gravity-ui/icons";
 import {useEffect, useRef, useState} from "react";
 
 import {LIBRARY_ITEMS} from "../data/chat";
-import {connectorsApi, type Connector} from "../lib/connectors";
+import {connectorsApi, sourceLabels, type ConnectorKind, type Connector} from "../lib/connectors";
 import {projectsApi, type Project} from "../lib/projects";
 import {taskLabels, type Task} from "../lib/tasks";
 import {ScheduleRuns} from "./schedule-runs";
@@ -23,7 +23,8 @@ type Spec = {
 type Plan = {
   id: string;
   spec: Spec;
-  repository: string | null;
+  connectorName: string | null;
+  connectorKind: ConnectorKind;
   enabled: boolean;
   pending: boolean;
   busy: boolean;
@@ -49,15 +50,18 @@ function Editor({plan, projects, connections, weekly, close}: {
   connections: Connector[]; weekly?: Connector;
   plan: Plan | null; projects: Project[]; close: (saved: boolean) => void;
 }) {
+  const table = weekly && weekly.kind !== "github";
   const [spec, set] = useState<Spec>(() => plan?.spec ?? {
-    name: weekly ? (weekly.repository + " 研发周报").slice(0, 80) : "",
-    prompt: weekly ? "根据已提供的 GitHub Issues 数据生成中文研发周报。列出统计周期、新建与关闭数量、关键进展、仍开放的重点议题和建议跟进事项，附议题原始链接。区分事实与建议，说明数据覆盖范围。议题关闭不代表已修复，不要推断解决原因。" : "",
+    name: weekly ? (weekly.name + (table ? " 数据报表" : " 研发周报")).slice(0, 80) : "",
+    prompt: table ? "请根据在线表格生成中文业务报表。列出数据来源、读取时间、行列数、缺失情况和关键数值指标。区分全表统计与样本观察，标识符不作合计，缺少依据时不要推断趋势。"
+      : weekly ? "根据已提供的 GitHub Issues 数据生成中文研发周报。列出统计周期、新建与关闭数量、关键进展、仍开放的重点议题和建议跟进事项，附议题原始链接。区分事实与建议，说明数据覆盖范围。议题关闭不代表已修复，不要推断解决原因。" : "",
     projectId: weekly?.projectId ?? null, connectorId: weekly?.id ?? null,
     frequency: weekly ? "weekly" : "daily", dayOfWeek: weekly ? 4 : 0, date: null, at: weekly ? "17:00" : "09:00",
     timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
   });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const connection = connections.find(item => item.id === spec.connectorId);
   return <form className="cortex-panel grid gap-4 p-5 text-sm @lg:grid-cols-2" onSubmit={async e => {
     e.preventDefault();
     setSaving(true);
@@ -86,10 +90,11 @@ function Editor({plan, projects, connections, weekly, close}: {
         {spec.connectorId && !connections.some(item => item.id === spec.connectorId) &&
           <option value={spec.connectorId} disabled>原连接不可用，请重新选择</option>}
         {connections.filter(item => item.projectId === spec.projectId).map(item =>
-          <option key={item.id} value={item.id}>GitHub · {item.repository}</option>)}
+          <option key={item.id} value={item.id}>{sourceLabels[item.kind]} · {item.name}</option>)}
       </select>
     </label>
-    {spec.connectorId && <p className="text-muted col-span-full">每次运行会将最近 7 天的议题统计和最多 50 条明细发送给模型。仅允许计算、日期和新建文件工具，受项目权限限制。</p>}
+    {spec.connectorId && <p className="text-muted col-span-full">{connection?.kind === "github" ? "每次运行会将最近 7 天的议题统计和最多 50 条明细发送给模型。" :
+        "每次运行重新读取数据，将来源、全表统计和最多 20 行样本发送给模型。"}仅允许计算、日期和新建文件工具，受项目权限限制。</p>}
     <label className="col-span-full">提示词模板（可选）
       <select className={field} value="" onChange={e => {
         const template = LIBRARY_ITEMS.find(item => item.id === e.target.value);
@@ -205,7 +210,7 @@ export function Schedules({weekly, openSources}: {weekly?: Connector; openSource
       <ul className="cortex-panel divide-separator divide-y empty:hidden">
         {plans?.map(plan => {
           const s = plan.spec;
-          const revoked = !!s.connectorId && !plan.repository;
+          const revoked = !!s.connectorId && !plan.connectorName;
           const project = projects.find(p => p.id === s.projectId);
           return <li key={plan.id} className="space-y-2 p-5 text-sm">
             <div className="flex flex-wrap items-center gap-2">
@@ -215,7 +220,7 @@ export function Schedules({weekly, openSources}: {weekly?: Connector; openSource
               <button className="text-muted hover:text-danger ml-auto px-2 py-1.5" disabled={busy}
                 onClick={() => act(plan, "delete")}>删除</button>
             </div>
-            {plan.repository && <p className="text-muted wrap-anywhere">GitHub · {plan.repository}</p>}
+            {plan.connectorName && <p className="text-muted wrap-anywhere">{sourceLabels[plan.connectorKind]} · {plan.connectorName}</p>}
             {revoked && <p className="text-danger">数据源已撤销，请编辑计划重新绑定。</p>}
             <p className="line-clamp-2 wrap-anywhere">{s.prompt}</p>
             <p>{frequencies[s.frequency]} {s.frequency === "weekly" ? days[s.dayOfWeek] : s.frequency === "once" ? s.date : ""} {s.at} · {s.timezone}</p>

@@ -14,7 +14,7 @@ import {SectionPage} from "../components/section-page";
 import {workspaceApi, skillsApi, type SkillInfo} from "../lib/api";
 import {FILE_RESTORED} from "../lib/artifacts";
 import {CHAT_THINKING_MODES} from "../data/chat";
-import {loadModels} from "../lib/model-choice";
+import {loadModels, modelName} from "../lib/model-choice";
 import {defaultAgent, accessNames, type AgentSettings, artifactPage, currentProject, knowledgeApi, type Knowledge, type SearchResult, projectsApi, type Project} from "../lib/projects";
 import {relativeTime} from "../lib/threads";
 
@@ -147,7 +147,7 @@ function ProjectForm({item, close, saved}: {item?: Project; close: () => void; s
           <label className="grid min-w-0 gap-2 text-sm">项目模型
             <select className={field} value={settings.model} onChange={e => setSettings({...settings, model: e.target.value})}>
               <option value="">跟随会话选择</option>
-              {models.map(m => <option key={m}>{m}</option>)}
+              {models.map(m => <option key={m} value={m}>{modelName(m)}</option>)}
             </select>
           </label>
           <label className="grid min-w-0 gap-2 text-sm">思考模式

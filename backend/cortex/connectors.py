@@ -1,16 +1,18 @@
 """Private, workspace-bound connections. Only the worker can unwrap credentials."""
 import asyncio
+import json
 import os
 import re
+from typing import Literal
 from uuid import uuid4
 
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field, SecretStr, ValidationError
 
-from . import github_issues, projects, task_store
+from . import github_issues, online_table, projects, task_store
 from .acting import resolve_identity
-from .github_issues import SourceError
+from .source_errors import SourceError
 
 router = APIRouter(prefix="/agent/connectors")
 REVOKED = "数据源已撤销或不属于此工作空间，请编辑计划重新绑定"
@@ -22,11 +24,20 @@ class GitHubInput(BaseModel, extra="forbid", str_strip_whitespace=True):
     token: SecretStr | None = None
 
 
+class TableInput(BaseModel, extra="forbid", str_strip_whitespace=True):
+    name: str = Field(min_length=1, max_length=80)
+    kind: Literal["csv", "json"]
+    url: str = Field(min_length=1, max_length=2048)
+    path: str = Field(default="", max_length=200)
+    projectId: str | None = None
+    token: SecretStr | None = None
+
+
 def cipher():
     try:
         return Fernet(os.environ.get("CORTEX_CONNECTOR_KEY", "").encode())
     except ValueError:
-        raise SourceError("服务尚未配置有效的 CORTEX_CONNECTOR_KEY，暂时只能连接公开仓库") from None
+        raise SourceError("服务尚未配置有效的 CORTEX_CONNECTOR_KEY，暂时只能连接公开数据源") from None
 
 
 async def owner(request: Request, response: Response):
@@ -45,7 +56,7 @@ def require(db, uid, key, project):
 
 def lookup(uid, key, project):
     with task_store.connection() as db:
-        row = db.execute("SELECT repo,secret FROM connectors WHERE id=? AND uid=? AND project IS ?",
+        row = db.execute("SELECT repo,secret,dataset FROM connectors WHERE id=? AND uid=? AND project IS ?",
                          (key, uid, project)).fetchone()
     if not row:
         raise SourceError(REVOKED)
@@ -53,25 +64,29 @@ def lookup(uid, key, project):
 
 
 async def read(uid, key, project):
-    repo, secret = await asyncio.to_thread(lookup, uid, key, project)
+    name, secret, dataset = await asyncio.to_thread(lookup, uid, key, project)
     try:
         token = cipher().decrypt(secret).decode() if secret else None
     except InvalidToken:
-        raise SourceError("无法解密凭据，请重新连接仓库") from None
+        raise SourceError("无法解密凭据，请重新连接数据源") from None
 
     async def check():
         await asyncio.to_thread(lookup, uid, key, project)
 
-    return await github_issues.read(repo, token, check)
+    if dataset:
+        return await online_table.read(name, json.loads(dataset), token, check)
+    return await github_issues.read(name, token, check)
 
 
 @router.get("")
 def listing(uid=Depends(owner)):
     with task_store.connection() as db:
-        rows = db.execute("""SELECT c.id,c.repo,c.project,c.secret IS NOT NULL,
+        rows = db.execute("""SELECT c.id,c.repo,c.project,c.secret IS NOT NULL, json_extract(c.dataset,'$.kind'),
             (SELECT count(*) FROM schedules s WHERE s.uid=c.uid AND json_extract(s.spec,'$.connectorId')=c.id)
             FROM connectors c WHERE c.uid=? ORDER BY c.rowid DESC""", (uid,))
-        return [dict(id=k, repository=r, projectId=p, authenticated=bool(a), plans=n) for k, r, p, a, n in rows]
+        return [dict(id=k, name=name, kind=kind or "github", repository=None if kind else name,
+                     projectId=p, authenticated=bool(a), plans=n)
+                for k, name, p, a, kind, n in rows]
 
 
 @router.post("/github")
@@ -83,27 +98,56 @@ async def create(request: Request, uid=Depends(owner)):
         raise HTTPException(422, "请使用 owner/repository 格式填写仓库") from None
     if spec.repository.split("/")[1] in (".", ".."):
         raise HTTPException(422, "仓库名称无效")
-    if spec.projectId is not None:
-        try:
-            await asyncio.to_thread(projects.get, uid, spec.projectId)
-        except projects.MissingProject:
-            raise HTTPException(404, "项目不存在") from None
     token = spec.token.get_secret_value().strip() if spec.token else ""
     if token and not re.fullmatch(r"[A-Za-z0-9_]{10,512}", token):
         raise HTTPException(422, "请检查令牌格式")
+    return await persist(uid, spec.repository, spec.projectId, token)
+
+
+@router.post("/table")
+async def create_table(request: Request, uid=Depends(owner)):
+    try:
+        spec = TableInput.model_validate_json(await request.body())
+    except ValidationError:
+        raise HTTPException(422, "请检查名称、文件格式和数据源地址") from None
+    if spec.kind == "csv" and spec.path:
+        raise HTTPException(422, "CSV 不需要数组路径")
+    token = spec.token.get_secret_value().strip() if spec.token else ""
+    if len(token) > 4096 or (token and not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token)):
+        raise HTTPException(422, "请检查 Bearer 令牌格式")
+    settings = spec.model_dump(include={"kind", "url", "path"})
+    return await persist(uid, spec.name, spec.projectId, token, settings)
+
+
+async def persist(uid, name, project, token, settings=None):
+    if project is not None:
+        try:
+            await asyncio.to_thread(projects.get, uid, project)
+        except projects.MissingProject:
+            raise HTTPException(404, "项目不存在") from None
     try:
         secret = cipher().encrypt(token.encode()) if token else None
-        snapshot = await github_issues.read(spec.repository, token)
+        snapshot = (await online_table.read(name, settings, token) if settings
+                    else await github_issues.read(name, token))
     except SourceError as exc:
         raise HTTPException(400, str(exc)) from None
     key = uuid4().hex
 
     def save():
         with task_store.connection() as db:
-            db.execute("INSERT INTO connectors(id,uid,project,repo,secret) VALUES(?,?,?,?,?)",
-                       (key, uid, spec.projectId, spec.repository, secret))
+            db.execute("INSERT INTO connectors(id,uid,project,repo,secret,dataset) VALUES(?,?,?,?,?,?)",
+                       (key, uid, project, name, secret, json.dumps(settings) if settings else None))
     await asyncio.to_thread(save)
     return {"id": key, "preview": snapshot}
+
+
+def provenance(snapshot):
+    if "issues" in snapshot:
+        return {**{k: v for k, v in snapshot.items() if k != "issues"},
+                "issueNumbers": [item["number"] for item in snapshot["issues"]]}
+    return {**{k: snapshot[k] for k in ("kind", "name", "url", "path", "rowCount", "sampleCount",
+                                        "digest", "clipped", "fetchedAt")},
+            "columnCount": len(snapshot["columns"])}
 
 
 @router.post("/{key}/preview")

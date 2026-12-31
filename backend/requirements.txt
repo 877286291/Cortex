@@ -20,3 +20,4 @@ pypdfium2>=5.0
 Pillow>=10
 tzdata
 cryptography>=43
+aiohttp>=3.13.5,<4

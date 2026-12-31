@@ -14,6 +14,7 @@ from langchain_core.tools import InjectedToolCallId, tool
 from pydantic import Field
 
 from .. import approval, command_safety, identity
+from ..agents.parallel_files import current
 from ..workspace_sandbox import WorkspaceError, exec_in_workspace
 
 
@@ -27,6 +28,9 @@ async def exec(command: Annotated[str, Field(pattern=r"\S")], timeoutMs: int = 2
     uid = identity.user_id()
     if not uid:
         raise WorkspaceError("no user identified for this request")
+    worker = current.get()
+    if worker and worker.delegated and command_safety.classify(command)[0]:
+        return {"exitCode": None, "rejected": True, "error": "并行子任务中的变更命令需由协调器串行执行"}
     if (approval.requires_review("exec")
             and command_safety.is_gated("exec", {"command": command})):
         approved = await approval.wait_decision(uid, identity.thread_id(), tool_call_id, command)

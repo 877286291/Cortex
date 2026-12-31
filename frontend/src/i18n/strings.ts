@@ -14,6 +14,7 @@ export const chatStrings = {
   },
   composer: {
     attach: "添加文件",
+    webSearch: "联网搜索",
     autoApprove: "自动授权命令",
     autoApproveOn: "已开启自动授权",
     dropFiles: "松开以添加文件",

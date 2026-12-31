@@ -54,9 +54,9 @@ def chat(monkeypatch):
     monkeypatch.setattr(coordinator, "create_react_agent", lambda *args, **kwargs: Model())
     bridge.HISTORY.forget("alice")
 
-    def start(run_id, messages, regenerate=False):
+    def start(run_id, messages, regenerate=False, **fields):
         identity.set_identity("alice", "Alice", True)
-        return runs.start("alice", "chat", run_id, {"messages": messages, "regenerate": regenerate},
+        return runs.start("alice", "chat", run_id, {"messages": messages, "regenerate": regenerate, **fields},
                           bridge._run_stream)
 
     yield start
@@ -453,3 +453,24 @@ def test_task_controls_check_owner_and_run_id(monkeypatch):
             assert json.loads((await post("alice", "retry")).body)["prompt"] == "draft"
 
     asyncio.run(asyncio.wait_for(scenario(), 5))
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_regenerate_middle_answer_keeps_later_turns_on_attach_and_restart(chat, legacy):
+    async def scenario():
+        questions = []
+        for i in range(3):
+            mid = f"hist-{2*i+1}" if legacy else f"u{i}"
+            questions.append({"role": "user", "content": "继续", "id": mid})
+            stores.record_conversation("alice", "chat", "继续", f"A{i}", message_id=None if legacy else mid)
+        job = chat("new", questions[:2], regenerate=True, regenerateBefore=questions[2]["id"])
+        expected = ["继续", "A0", "继续", "new", "继续", "A2"]
+        assert await replay_text(job.stream(replay=True)) == expected
+        assert await replay_text() == expected
+        bridge.HISTORY.forget("alice")
+        assert await replay_text() == expected
+        stale = chat("wrong", questions[:1], regenerate=True, regenerateBefore=questions[2]["id"])
+        await stale.worker
+        assert stale.status == "failed"
+        assert await replay_text() == expected
+
+    asyncio.run(asyncio.wait_for(scenario(), 6))

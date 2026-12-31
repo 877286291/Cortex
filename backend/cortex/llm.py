@@ -1,7 +1,10 @@
 """OpenAI-compatible model access (mirrors src/llm.ts)."""
 from __future__ import annotations
 
+import asyncio
 import contextvars
+
+import httpx
 from functools import lru_cache
 from typing import Any, Mapping
 
@@ -9,7 +12,7 @@ from langchain_core.messages import AIMessageChunk
 from langchain_openai import ChatOpenAI
 from langchain_openai.chat_models import base as _lco_base
 
-from . import config
+from . import config, identity, model_registry
 
 # vLLM streams the model's chain-of-thought in a non-standard
 # ``reasoning_content`` delta field; LangChain's delta converter silently drops
@@ -65,7 +68,41 @@ _run_model: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 
 
 def set_run_model(name: str | None) -> None:
+    _custom.set(None)
+    _options.set(None)
+    if name and name not in config.MODEL_CHOICES:
+        name, endpoint, token, options = model_registry.resolve(identity.user_id(), name)
+        if endpoint:
+            _options.set(options)
+            _custom.set(_external_model(name, endpoint, token))
     _run_model.set(name)
+
+
+_options: contextvars.ContextVar[model_registry.Options | None] = contextvars.ContextVar(
+    "cortex_model_options", default=None)
+
+
+def run_options():
+    return _options.get()
+
+
+_custom: contextvars.ContextVar[ChatOpenAI | None] = contextvars.ContextVar(
+    "cortex_external_model", default=None)
+
+
+def _external_model(name, endpoint, token):
+    async def pin(request):
+        await asyncio.to_thread(model_registry.pin_destination, request)
+
+    # Independent providers need standard Chat Completions parameters only.
+    return ChatOpenAI(
+        base_url=endpoint, api_key=token or "no-key", model=name,
+        timeout=120.0, max_retries=1, use_responses_api=False,
+        http_client=httpx.Client(trust_env=False, follow_redirects=False,
+                                 event_hooks={"request": [model_registry.pin_destination]}),
+        http_async_client=httpx.AsyncClient(trust_env=False, follow_redirects=False,
+                                            event_hooks={"request": [pin]}),
+    )
 
 
 # Per-run thinking config (composer picker): {"enable": bool|None,
@@ -78,9 +115,20 @@ _run_thinking: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
 
 def set_run_thinking(enable: bool | None, effort: str | None) -> None:
     _run_thinking.set({"enable": enable, "effort": effort})
+    if (custom := _custom.get()) is not None:
+        # Send no reasoning parameters unless the user or provider selected an effort.
+        extra = None
+        if enable is False:
+            if "qwen" in custom.model_name.lower():
+                extra = {"chat_template_kwargs": {"enable_thinking": False}}
+            else:
+                effort = "none"
+        _custom.set(custom.model_copy(update={"reasoning_effort": effort, "extra_body": extra}))
 
 
 def main_model() -> ChatOpenAI:
+    if (custom := _custom.get()) is not None:
+        return custom
     thinking = _run_thinking.get() or {}
     return _model(_run_model.get() or config.DEFAULT_MODEL,
                   thinking.get("enable"), thinking.get("effort"))

@@ -12,8 +12,7 @@ interface MessageActionsProps {
   variant: "full" | "minimal";
   /** The message text the Copy button writes to the clipboard. */
   text: string;
-  /** Regenerate the reply — omit to hide the button (offered only on the
-   *  thread's last assistant turn). */
+  /** Regenerate the reply — omit to hide the button. */
   onRegenerate?: () => void;
   /** Edit the user message (re-fills the composer) — user bubbles only.
    *  Receives the message text (callers pass a STABLE callback; a fresh

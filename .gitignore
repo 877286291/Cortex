@@ -17,3 +17,35 @@ __pycache__/
 .venv/
 .pytest_cache/
 .playwright-cli/
+
+# Local benchmark results and snapshots. Specs and issue files stay visible.
+/.scratch/agent-*/**/*.jsonl
+/.scratch/agent-*/**/*.csv
+/.scratch/agent-*/**/*.json
+/.scratch/agent-*/**/*.patch
+/.scratch/agent-*/**/metrics.txt
+/.scratch/agent-*/**/report.html
+/.scratch/agent-*/**/results.md
+/.scratch/agent-*/README.md
+/.scratch/*-20261230/
+
+# Archived experiments and deployment workspaces for the retired search pipeline.
+/.scratch/agent-audit/
+/.scratch/agent-depth/
+/.scratch/agent-discover/
+/.scratch/agent-grade/
+/.scratch/agent-open/
+/.scratch/agent-p12/
+/.scratch/agent-proof/
+/.scratch/agent-record/
+/.scratch/agent-reliable/
+/.scratch/agent-stable/
+/.scratch/agent-weather/
+/.scratch/agent-web/
+/.scratch/search-agent/
+/.scratch/search-answer/
+/.scratch/search-policy/
+/.scratch/web-agent/
+/.scratch/simple-web/
+/.scratch/prompt-only/
+/.scratch/glm-search/

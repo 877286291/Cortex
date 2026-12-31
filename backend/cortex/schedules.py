@@ -65,7 +65,7 @@ async def owner(request: Request, response: Response):
     return ident
 
 
-_QUERY = """SELECT s.*, j.summary, c.repo AS repository,
+_QUERY = """SELECT s.*, j.summary, c.repo AS connector_name, json_extract(c.dataset,'$.kind') AS kind,
             (j.run IS NOT NULL AND j.finished IS NULL) AS busy
             FROM schedules s LEFT JOIN jobs j
             ON j.uid=s.uid AND j.thread=s.last_thread AND j.run=s.last_run
@@ -74,7 +74,9 @@ _QUERY = """SELECT s.*, j.summary, c.repo AS repository,
 
 def describe(row):
     last = json.loads(row["summary"]) if row["summary"] else {}
-    return dict(id=row["id"], spec=json.loads(row["spec"]), enabled=bool(row["enabled"]), repository=row["repository"],
+    return dict(id=row["id"], spec=json.loads(row["spec"]), enabled=bool(row["enabled"]),
+                repository=None if row["kind"] else row["connector_name"],
+                connectorName=row["connector_name"], connectorKind=row["kind"] or "github",
                 nextAt=row["next_at"] if row["enabled"] else None,
                 pending=bool(row["requested"]), busy=bool(row["busy"]),
                 lastStatus=last.get("status"), lastAt=last.get("startedAt"))

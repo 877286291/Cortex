@@ -15,6 +15,7 @@ import {
   toAguiHistory,
 } from "../lib/agui-chat";
 import {threadProject} from "../lib/projects";
+import {getWebSearch} from "../lib/web-search";
 import {getAutoApprove} from "../lib/auto-approve";
 import {getModelChoice} from "../lib/model-choice";
 import {thinkingRunFields} from "../lib/thinking-choice";
@@ -40,8 +41,8 @@ export interface UseCortexChatResult {
   /** True while the thread history is being replayed from the backend. */
   replaying: boolean;
   send: (text: string, files: File[]) => Promise<void>;
-  /** Re-run the last turn, replacing the trailing assistant reply. */
-  regenerate: () => Promise<void>;
+  /** Omit the answer ID to retry a stopped last turn. */
+  regenerate: (answerId?: string) => Promise<void>;
   stop: () => void;
   /** Approve/reject a pending tool call (Approve/Reject card on a tool row). */
   decideApproval: (toolCallId: string, approved: boolean) => void;
@@ -207,7 +208,7 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
 
   // ── Stream one run into the working buffer (shared by send/regenerate) ───
   const startRun = useCallback(
-    (history: AguiMessage[], opts: {previous?: LiveMessage[]} = {}) => {
+    (history: AguiMessage[], opts: {previous?: LiveMessage[]; suffix?: LiveMessage[]} = {}) => {
       const controller = new AbortController();
       runAbortRef.current = controller;
       let started = false;
@@ -231,6 +232,7 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
           runId: newId("run"),
           messages: history,
           autoApprove: getAutoApprove(),
+          webSearch: getWebSearch(),
           // Model pinned by the composer's picker at send time.
           model: getModelChoice(),
           // Thinking controls from the composer's picker at send time: "off"
@@ -238,6 +240,7 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
           // that strength (the effort is only sent when thinking is on).
           ...thinkingRunFields(),
           regenerate: Boolean(opts.previous),
+          regenerateBefore: opts.suffix?.[0]?.id,
         },
         (ev) => {
           // A stale stream (user navigated away) must not write into the
@@ -250,7 +253,13 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
             started = true;
             setStatus("streaming");
           }
-          update(applyAguiEvent(messagesRef.current, ev));
+          // The reducer appends to the active turn. Keep later turns visible
+          // but outside its search for placeholders, tools and run timing.
+          const suffix = opts.suffix;
+          const current = messagesRef.current;
+          const active = suffix?.length ? current.slice(0, -suffix.length) : current;
+          const next = applyAguiEvent(active, ev);
+          update(suffix?.length ? next.concat(suffix) : next);
         },
         controller.signal,
       ).then(
@@ -348,28 +357,17 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
     [status, threadId, update, startRun],
   );
 
-  // Regenerate: re-run the thread's last turn, replacing the trailing
-  // assistant reply in place. A turn's reply spans MULTIPLE assistant
-  // messages — the reasoning "activity" block, any tool preambles, and the
-  // answer bubble — so the cut is made AFTER THE LAST USER MESSAGE:
-  // truncating at the last assistant would orphan the turn's earlier
-  // activity blocks, stacking one "思考了 N 秒" card per regenerate click.
-  // The history sent ends at the user's message (the reply being replaced
-  // is left out, so the model answers it fresh); `regenerate: true` tells
-  // the backend to drop that reply's frames from the replay history instead
-  // of appending a duplicate user turn.
-  const regenerate = useCallback(async () => {
-    if (status !== "ready") return;
+  // A turn can include reasoning, several tool blocks and the final answer.
+  // Replace that whole range, sending only the context through its question.
+  const regenerate = useCallback(async (answerId?: string) => {
+    if (status !== "ready" || replaying || runAbortRef.current) return;
     const all = messagesRef.current;
-    let userIdx = -1;
-    for (let i = all.length - 1; i >= 0; i--) {
-      if (all[i].role === "user") {
-        userIdx = i;
-        break;
-      }
-    }
-    // An early stop can leave just the question, with no assistant token.
-    if (userIdx === -1 || (userIdx === all.length - 1 && !all[userIdx].stoppedBeforeAnswer)) return;
+    let userIdx = answerId === undefined ? all.length - 1 :
+      all.findIndex(m => m.role === "assistant" && m.id === answerId);
+    while (userIdx >= 0 && all[userIdx].role !== "user") userIdx--;
+    if (userIdx < 0 || (userIdx === all.length - 1 && !all[userIdx].stoppedBeforeAnswer)) return;
+    const nextUser = all.findIndex((m, i) => i > userIdx && m.role === "user");
+    const suffix = nextUser < 0 ? [] : all.slice(nextUser);
     const base = all.slice(0, userIdx + 1);
     const history = toAguiHistory(base);
     const thinking: LiveMessage = {
@@ -380,11 +378,11 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
       reasoningPhases: [],
       status: "streaming",
     };
-    update([...base, thinking]);
+    update([...base, thinking, ...suffix]);
     setStatus("submitted");
     setError(null);
-    await startRun(history, {previous: all});
-  }, [status, update, startRun]);
+    await startRun(history, {previous: all, suffix});
+  }, [status, replaying, update, startRun]);
 
   useEffect(() => {
     sendRef.current = send;
