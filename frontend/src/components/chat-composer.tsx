@@ -9,6 +9,7 @@ import {
   File as FileIcon,
   Folder as FolderIcon,
   Globe,
+  Gear,
   Layers,
   MagicWand,
   Paperclip,
@@ -25,6 +26,8 @@ import {usePathname} from "next/navigation";
 import {accessNames, projectAt, projectsApi, type Project} from "../lib/projects";
 import {getWebSearch, setWebSearch} from "../lib/web-search";
 import {getAutoApprove, setAutoApprove} from "../lib/auto-approve";
+import type {TaskOptions} from "../lib/tasks";
+import {TaskSettings} from "./task-settings";
 import {ModelManager} from "./model-manager";
 import {allowedEfforts, efforts, saveEffort, type Effort, getModelChoice, loadModels, modelName, profileFor, setModelChoice} from "../lib/model-choice";
 import {getThinkingMode, setThinkingMode} from "../lib/thinking-choice";
@@ -198,7 +201,7 @@ export interface ChatComposerProps {
   /** Bumped with every prefill request so the SAME text re-applies (edit clicked again after a send). */
   prefillSeq?: number;
   disabled?: boolean;
-  onSubmit: (text: string, files: File[]) => void;
+  onSubmit: (text: string, files: File[], options?: TaskOptions) => void;
   onStop: () => void;
 }
 
@@ -242,6 +245,8 @@ export function ChatComposer({
   // Model picker: the selected model id rides along with every run — the chat
   // hook reads the same store at send time (see lib/model-choice). Hydrated
   // after mount (SSR-safe), like the auto-approve toggle.
+  const [taskSettings, setTaskSettings] = useState(false);
+  const [options, setOptions] = useState<TaskOptions>({});
   const [managing, setManaging] = useState(false);
   const [models, setModels] = useState<readonly string[]>([]);
   const [model, setModel] = useState<string | null>(null);
@@ -548,7 +553,8 @@ export function ChatComposer({
     if (!value.trim() && !attachments.length) return;
 
     const files = attachments.map((a) => a.file);
-    onSubmit(value, files);
+    onSubmit(value, files, options);
+    setOptions({});
     revokeAttachmentUrls(attachments);
     setValue("");
     setAttachments([]);
@@ -657,6 +663,11 @@ export function ChatComposer({
 
   return (
     <div className="relative">
+      {taskSettings && <TaskSettings thread={projectId ? path.slice(1) : ""} value={options}
+        close={() => setTaskSettings(false)} save={next => {setOptions(next); setTaskSettings(false);}} />}
+      {(options.budget || options.learning === false) && <button type="button" className="text-accent mb-2 text-xs" onClick={() => setTaskSettings(true)}>
+        下次发送{options.budget ? " · 已设置预算" : ""}{options.learning === false ? " · 不使用任务经验" : ""}
+      </button>}
       <PromptInput
         className={className}
         status={status}
@@ -865,6 +876,9 @@ export function ChatComposer({
                 <Globe aria-hidden className="size-4" />
                 <span className="@max-[36rem]:hidden">{chatStrings.composer.webSearch}</span>
               </button>
+              <PromptInput.Action aria-label="任务设置" tooltip="任务设置" onPress={() => setTaskSettings(true)}>
+                <Gear className="size-4" />
+              </PromptInput.Action>
               {restrict ? <span className="text-muted min-w-0 text-xs leading-tight" title={accessNames[policy.access]}>{accessNames[policy.access]}</span> : <PromptInput.Action
                 aria-label={autoApprove ? chatStrings.composer.autoApproveOn : chatStrings.composer.autoApprove}
                 // Red while ON: auto-approve lets side-effect commands run

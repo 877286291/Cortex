@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import AsyncIterator, Callable
 
-from . import config, connectors, identity, projects, schedules, task_store
+from . import budget, config, connectors, identity, projects, schedules, task_store
 from .agui_replay import HISTORY, _run_history, _seed_history_from_store, history_key
 
 active: dict[tuple[str, str], Run] = {}
@@ -70,6 +70,9 @@ class Run:
 
     schedule_id: str | None = None
     connector_id: str | None = None
+    meter: budget.Meter | None = None
+    trigger: str | None = None
+    watch_path: str | None = None
     snapshot: dict | None = field(default=None, repr=False)
 
     recovery: dict | None = field(default=None, repr=False)
@@ -152,6 +155,8 @@ class Run:
         provenance = connectors.provenance(self.snapshot) if self.snapshot else {}
         return dict(threadId=self.thread, runId=self.run_id, title=self.title, status=self.status,
                     step=self.step, startedAt=self.started, endedAt=self.ended, timeline=list(self.timeline),
+                    **({"usage": self.meter.summary()} if self.meter else {}),
+                    **({"trigger": self.trigger, "watchPath": self.watch_path} if self.trigger else {}),
                     **({"scheduleId": self.schedule_id} if self.schedule_id else {}),
                     **({"connectorId": self.connector_id} if self.connector_id else {}),
                     **({"source": provenance} if provenance else {}))
@@ -160,6 +165,9 @@ class Run:
         if chunk.startswith("data: "):
             data = json.loads(chunk[6:])
             kind = data["type"]
+            if self.meter and kind in ("RUN_FINISHED", "RUN_ERROR"):
+                data.setdefault("metadata", {})["usage"] = self.meter.summary()
+                chunk = event(data)
             if kind == "RUN_FINISHED":
                 self.status = "cancelled" if (data.get("outcome") or {}).get("type") == "cancelled" else "completed"
             elif kind == "RUN_ERROR":
@@ -215,24 +223,18 @@ class Run:
             if not self.schedule_id and not self.replacing:
                 self.original = body
             self.persist()
-            if self.connector_id:
-                project = (identity.project() or {}).get("id")
-                self.mark("读取外部数据源")
-                self.snapshot = await connectors.read(self.uid, self.connector_id, project)
-                if "rowCount" in self.snapshot:
-                    self.mark(f"已读取 {self.snapshot['name']}，共 {self.snapshot['rowCount']} 行")
-                else:
-                    self.mark(f"已读取 {self.snapshot['repository']} 最近更新的 {self.snapshot['updated']} 条议题")
-                await self.checkpoint()
-                await asyncio.to_thread(connectors.lookup, self.uid, self.connector_id, project)
-                self.persist()
-            async for chunk in source(self.thread, self.run_id, body):
-                last = self.timeline[-1]
-                self.publish(chunk)
-                if self.timeline[-1] is not last:
-                    self.persist()
-            if self.status not in ("completed", "failed", "cancelled"):
-                raise RuntimeError("missing terminal event")
+            if self.meter:
+                self.meter.start = time.monotonic()
+            if self.meter and self.meter.limits.timeoutSeconds:
+                remaining = self.meter.limits.timeoutSeconds - self.meter.elapsed / 1000
+                try:
+                    await asyncio.wait_for(self.execute(body, source), timeout=remaining)
+                except asyncio.TimeoutError:
+                    self.meter.reject("时间")
+            else:
+                await self.execute(body, source)
+        except budget.BudgetExceeded as exc:
+            self.publish(event({"type": "RUN_ERROR", "message": str(exc)}))
         except connectors.SourceError as exc:
             self.publish(event({"type": "RUN_ERROR", "message": str(exc)}))
         except asyncio.CancelledError:
@@ -247,6 +249,9 @@ class Run:
             if self.snapshot is not None:
                 # Release private records even when a slow SSE consumer retains this Run.
                 self.snapshot = dict(self.snapshot)
+            if self.meter:
+                self.meter.elapsed = self.meter.summary()["elapsedMs"]
+                self.meter.start = None
             self.ended = int(time.time() * 1000)
             if not self.shutting_down or self.status in ("completed", "failed"):
                 try:
@@ -256,6 +261,26 @@ class Run:
             active.pop((self.uid, self.thread), None)
             self.ready.set()
             self.changed.set()
+
+    async def execute(self, body, source):
+        if self.connector_id:
+            project = (identity.project() or {}).get("id")
+            self.mark("读取外部数据源")
+            self.snapshot = await connectors.read(self.uid, self.connector_id, project)
+            if "rowCount" in self.snapshot:
+                self.mark(f"已读取 {self.snapshot['name']}，共 {self.snapshot['rowCount']} 行")
+            else:
+                self.mark(f"已读取 {self.snapshot['repository']} 最近更新的 {self.snapshot['updated']} 条议题")
+            await self.checkpoint()
+            await asyncio.to_thread(connectors.lookup, self.uid, self.connector_id, project)
+            self.persist()
+        async for chunk in source(self.thread, self.run_id, body):
+            last = self.timeline[-1]
+            self.publish(chunk)
+            if self.timeline[-1] is not last:
+                self.persist()
+        if self.status not in ("completed", "failed", "cancelled"):
+            raise RuntimeError("missing terminal event")
 
     async def stream(self, replay=False):
         if replay:
@@ -287,10 +312,14 @@ def start(uid: str, thread: str, run_id: str, body: dict, source, restored=None,
     title = next((str(m.get("content") or "")[:100] for m in reversed(body.get("messages") or [])
                   if m.get("role") == "user"), "")
     run = Run(uid, thread, run_id, title or "未命名任务")
+    if body.get("budget") is not None:
+        run.meter = budget.Meter(budget.Limits.model_validate(body["budget"]), (restored or {}).get("usage"))
     if restored:
         run.schedule_id = restored.get("scheduleId")
         if run.schedule_id:
             run.connector_id = restored.get("connectorId")
+            run.trigger = restored.get("trigger")
+            run.watch_path = restored.get("watchPath")
         run.title = restored["title"]
         run.started = restored["startedAt"]
         run.timeline = restored["timeline"]
@@ -334,10 +363,11 @@ def dispatch(queued, source, fresh=False):
                     request["body"], source, summary, fresh, request if request.get("progress") else None)
 
 
-async def poll_schedules(source):
+async def poll_schedules(source, *, changes=False):
     while True:
         try:
-            dispatch(await asyncio.to_thread(schedules.claim_due), source, fresh=True)
+            queued = await schedules.claim_changes() if changes else await asyncio.to_thread(schedules.claim_due)
+            dispatch(queued, source, fresh=True)
         except Exception:
             logging.exception("定时任务调度失败")
         await asyncio.sleep(2)
@@ -354,12 +384,13 @@ async def scheduler(source):
         slots = asyncio.Semaphore(config.TASK_CONCURRENCY)
         queued = await asyncio.to_thread(task_store.initialize)
         dispatch(queued, source)
-        poller = asyncio.create_task(poll_schedules(source))
+        pollers = [asyncio.create_task(poll_schedules(source, changes=changes)) for changes in (False, True)]
         try:
             yield
         finally:
-            poller.cancel()
-            await asyncio.gather(poller, return_exceptions=True)
+            for poller in pollers:
+                poller.cancel()
+            await asyncio.gather(*pollers, return_exceptions=True)
             jobs = list(active.values())
             for job in jobs:
                 job.shutting_down = not job.stopping and job.status in ("queued", "running", "waiting", "paused", "pausing")

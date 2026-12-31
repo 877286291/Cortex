@@ -249,3 +249,14 @@ def test_missing_grand_total_uses_only_filtered_rows(root, monkeypatch, summary)
     assert "2668" not in result
     if not summary:
         assert "命中 2 行" in result
+
+
+def test_grouped_sum_with_filename_between_columns_requires_verified_result(root, monkeypatch):
+    (root / "orders.csv").write_text("team,amount\nA,1\nB,2\n")
+    metadata = {}
+    invoke(monkeypatch, [
+        call("analyze_table", source="orders.csv", group_by=["team"], metrics=["sum:amount"]),
+        AIMessage(content="A 组 1，B 组 2。")],
+        "请用 analyze_table 按 team 对 orders.csv 汇总 amount，列出每组金额。", metadata=metadata)
+    assert metadata["acceptance"]["status"] == "checked"
+    assert "analyze_table" in metadata["acceptance"]["checks"]

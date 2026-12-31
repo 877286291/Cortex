@@ -5,6 +5,7 @@ import {Button, Popover} from "@heroui/react";
 import {useRouter, useSearchParams} from "next/navigation";
 import {Suspense, useEffect, useState} from "react";
 
+import type {TaskOptions} from "../lib/tasks";
 import {ChatComposer} from "../components/chat-composer";
 import {ParticleWave} from "../components/particle-wave";
 import {chatStrings} from "../i18n/strings";
@@ -64,11 +65,11 @@ function NewChatInner() {
     setSuggestion((previous) => ({text, seq: (previous?.seq ?? 0) + 1}));
   };
 
-  const handleSubmit = (text: string, files: File[]) => {
+  const handleSubmit = (text: string, files: File[], options?: TaskOptions) => {
     const id = newThreadId();
     const title = text.trim().replace(/\s+/g, " ").slice(0, 30) || "新对话";
     // The first turn rides along with the navigation; the thread page sends it.
-    setPendingChat(id, {text, files});
+    setPendingChat(id, {text, files, options});
     touchThread(id, title, title);
     router.push(`/${id}`);
   };

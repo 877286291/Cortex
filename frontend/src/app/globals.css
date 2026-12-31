@@ -410,6 +410,19 @@ body {
   background: var(--default);
 }
 
+@container (width < 22rem) {
+  .cortex-composer .prompt-input__toolbar-start,
+  .cortex-composer .prompt-input__toolbar-start > div {
+    gap: 0;
+  }
+
+  .cortex-composer .prompt-input__toolbar-start :is(button, .select__trigger) {
+    min-width: 0;
+    width: clamp(32px, 13cqw, 40px);
+    padding-inline: 0;
+  }
+}
+
 .cortex-composer .cortex-send {
   background: var(--accent);
   color: var(--accent-foreground);

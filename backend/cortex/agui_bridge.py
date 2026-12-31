@@ -16,8 +16,9 @@ from typing import AsyncIterator
 from fastapi import APIRouter, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from . import approval, background_runs, config, identity, model_registry, projects, skills, stores, task_store
+from . import approval, background_runs, config, experience, identity, model_registry, projects, skills, stores, task_store
 from .acting import resolve_identity
+from .budget import Limits
 from .agents.coordinator import frame, run as run_agent
 from .thread_history import ThreadHistory  # noqa: F401 (re-exported for tests)
 # The replay domain (HISTORY + frame builders) lives in agui_replay; re-exported
@@ -173,6 +174,13 @@ async def copilotkit(request: Request):
         run_input = body
         thread_id = run_input.get("threadId") or ""
         run_id = run_input.get("runId") or ""
+        if run_input.get("budget") is not None:
+            try:
+                Limits.model_validate(run_input["budget"])
+            except ValueError:
+                return JSONResponse({"message": "请核对任务预算和输入、输出单价"}, status_code=422)
+        if "learning" in run_input and not isinstance(run_input["learning"], bool):
+            return JSONResponse({"message": "learning 必须是布尔值"}, status_code=422)
         model = run_input.get("model")
         if model is not None and (
             not isinstance(model, str) or not await asyncio.to_thread(model_registry.available, uid, model)
@@ -320,6 +328,23 @@ def _skill_item(s: skills.Skill, uid: str, shared: dict[str, skills.Skill]) -> d
         if s.name in shared and skills.has_skill_update(uid, s.name):
             item["update_available"] = True
     return item
+
+
+@router.api_route("/agent/experience", methods=["GET", "DELETE"])
+async def task_experience(request: Request, threadId: str = ""):
+    ident = await resolve_identity(request)
+    if not ident:
+        return _unauthorized()
+    uid = ident[0]
+    try:
+        project = await asyncio.to_thread(projects.for_thread, uid, threadId)
+    except projects.MissingProject:
+        return JSONResponse({"message": "项目会话不存在"}, status_code=404)
+    workspace = project["id"] if project else uid
+    if request.method == "DELETE":
+        await asyncio.to_thread(experience.clear, uid, workspace)
+    rows = await asyncio.to_thread(experience.listing, uid, workspace)
+    return JSONResponse({"items": rows}, headers={"Cache-Control": "private, no-store"})
 
 
 @router.get("/agent/tasks")

@@ -7,6 +7,7 @@
  */
 
 export type PendingChat = {
+  options?: import("./tasks").TaskOptions;
   text: string;
   files: File[];
 };

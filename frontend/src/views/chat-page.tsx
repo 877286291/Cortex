@@ -4,6 +4,7 @@ import {ChatConversation, ChatLoader} from "@heroui-pro/react";
 import {useSearchParams} from "next/navigation";
 import {useCallback, useEffect, useMemo, useRef, useState} from "react";
 
+import {UsageLine} from "../components/task-settings";
 import {ChatComposer} from "../components/chat-composer";
 import {ActionCard} from "../components/action-card";
 import {QuestionCard} from "../components/question-card";
@@ -54,7 +55,7 @@ function tightIds(msgs: readonly ChatMessage[]): Set<string> {
 }
 
 export function ChatPage({threadId}: ChatPageProps) {
-  const {messages, status, error, replaying, send, regenerate, stop, decideApproval, decideQuestion} =
+  const {messages, status, error, usage, replaying, send, regenerate, stop, decideApproval, decideQuestion} =
     useCortexChat(threadId);
   // Both reducers scan every live message; run them only when the messages
   // array actually changed (not on unrelated re-renders of this page).
@@ -216,13 +217,14 @@ export function ChatPage({threadId}: ChatPageProps) {
             </div>
           ) : null}
           {retryNote && <p role="status" className="text-muted mb-2 text-sm">{retryNote}</p>}
+          {usage && <div className="mb-2"><UsageLine usage={usage} /></div>}
           <ChatComposer
             placeholder="继续对话，/ 调用技能，@ 引用文件"
             disabled={replaying || !!retryId}
             prefill={editPrefill?.text ?? null}
             prefillSeq={editPrefill?.seq ?? 0}
             status={status}
-            onSubmit={(text, files) => {setRetryNote(""); void send(text, files);}}
+            onSubmit={(text, files, options) => {setRetryNote(""); void send(text, files, options);}}
             onStop={stop}
           />
         </div>

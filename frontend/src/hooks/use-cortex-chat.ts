@@ -2,6 +2,7 @@
 
 import type {ChatStatus} from "@heroui-pro/react";
 
+import type {TaskOptions, Usage} from "../lib/tasks";
 import type {AguiMessage} from "../lib/api";
 import type {LiveMessage} from "../lib/agui-chat";
 import {agui, workspaceApi} from "../lib/api";
@@ -40,7 +41,8 @@ export interface UseCortexChatResult {
   error: string | null;
   /** True while the thread history is being replayed from the backend. */
   replaying: boolean;
-  send: (text: string, files: File[]) => Promise<void>;
+  usage?: Usage;
+  send: (text: string, files: File[], options?: TaskOptions) => Promise<void>;
   /** Omit the answer ID to retry a stopped last turn. */
   regenerate: (answerId?: string) => Promise<void>;
   stop: () => void;
@@ -63,6 +65,7 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
   const [messages, setMessages] = useState<LiveMessage[]>([]);
   const [status, setStatus] = useState<ChatStatus>("ready");
   const [error, setError] = useState<string | null>(null);
+  const [usage, setUsage] = useState<Usage>();
   const [connection, reconnect] = useState(0);
   const retries = useRef(0);
   const [replaying, setReplaying] = useState(true);
@@ -73,7 +76,7 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
   const messagesRef = useRef<LiveMessage[]>([]);
   const runAbortRef = useRef<AbortController | null>(null);
   const threadRef = useRef(threadId);
-  const sendRef = useRef<(text: string, files: File[]) => Promise<void>>(async () => undefined);
+  const sendRef = useRef<(text: string, files: File[], options?: TaskOptions) => Promise<void>>(async () => undefined);
 
   useEffect(() => {
     threadRef.current = threadId;
@@ -116,6 +119,7 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
     resetRunState();
     // eslint-disable-next-line react-hooks/set-state-in-effect -- state reset tied to the external thread-id input
     update([]);
+    setUsage(undefined);
     setStatus("ready");
     setError(null);
     setReplaying(true);
@@ -141,6 +145,7 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
         threadId,
         (ev) => {
           if (cancelled) return;
+          if (attached && (ev.type === "RUN_FINISHED" || ev.type === "RUN_ERROR")) setUsage(ev.metadata?.usage);
           if (ev.type === "RUN_ATTACHED") {
             attached = true;
             replacing = ev.replacing;
@@ -171,7 +176,7 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
         setReplaying(false);
         // A first turn stashed by the /new page rides along with the navigation.
         const pending = takePendingChat(threadId);
-        if (pending) void sendRef.current(pending.text, pending.files);
+        if (pending) void sendRef.current(pending.text, pending.files, pending.options);
       })
       .catch((err: unknown) => {
         if (flushTimer != null) {
@@ -208,8 +213,9 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
 
   // ── Stream one run into the working buffer (shared by send/regenerate) ───
   const startRun = useCallback(
-    (history: AguiMessage[], opts: {previous?: LiveMessage[]; suffix?: LiveMessage[]} = {}) => {
+    (history: AguiMessage[], opts: {options?: TaskOptions; previous?: LiveMessage[]; suffix?: LiveMessage[]} = {}) => {
       const controller = new AbortController();
+      setUsage(undefined);
       runAbortRef.current = controller;
       let started = false;
       let completed = false;
@@ -231,6 +237,8 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
           threadId,
           runId: newId("run"),
           messages: history,
+          budget: opts.options?.budget,
+          learning: opts.options?.learning,
           autoApprove: getAutoApprove(),
           webSearch: getWebSearch(),
           // Model pinned by the composer's picker at send time.
@@ -247,6 +255,7 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
           // new thread's buffer — TODO_UPDATE included, since the card is
           // per-thread now.
           if (isStale()) return;
+          if (ev.type === "RUN_FINISHED" || ev.type === "RUN_ERROR") setUsage(ev.metadata?.usage);
           if (ev.type === "RUN_FINISHED") completed = ev.outcome?.type !== "cancelled";
           if (ev.type === "RUN_ERROR") failure = ev.message;
           if (!started) {
@@ -303,7 +312,7 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
 
   // ── Send a user turn ──────────────────────────────────────────────────────
   const send = useCallback(
-    async (text: string, files: File[]) => {
+    async (text: string, files: File[], options?: TaskOptions) => {
       const trimmed = text.trim();
       if (status !== "ready" || (!trimmed && !files.length)) return;
 
@@ -352,7 +361,7 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
       update([...messagesRef.current, userMsg, thinking]);
       setStatus("submitted");
       setError(null);
-      void startRun(history);
+      void startRun(history, {options});
     },
     [status, threadId, update, startRun],
   );
@@ -442,5 +451,5 @@ export function useCortexChat(threadId: string): UseCortexChatResult {
     [update],
   );
 
-  return {messages, status, error, replaying, send, regenerate, stop, decideApproval, decideQuestion};
+  return {messages, status, error, usage, replaying, send, regenerate, stop, decideApproval, decideQuestion};
 }

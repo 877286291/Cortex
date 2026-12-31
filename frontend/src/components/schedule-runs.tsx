@@ -7,6 +7,7 @@ import {
 import Link from "next/link";
 import {useEffect, useState} from "react";
 
+import {UsageLine} from "./task-settings";
 import {formatDuration} from "../i18n/strings";
 import {listVersions, versionUrl, type Version} from "../lib/artifacts";
 import {artifactPage, threadProject} from "../lib/projects";
@@ -63,6 +64,7 @@ function Timeline({task}: {task: Task}) {
         执行记录
         <span className="ml-0.5 tabular-nums">{steps.length + (end ? 1 : 0)}</span>
       </summary>
+      <UsageLine usage={task.usage} />
       {task.source && <SourceSummary source={task.source} />}
       <ol className="border-border mt-2 ml-1.5 border-l pl-4">
         {[...steps, ...(end ? [{at: end, label: labels[task.status]}] : [])].map((step, index) => (

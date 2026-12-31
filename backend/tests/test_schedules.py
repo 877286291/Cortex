@@ -125,3 +125,55 @@ def test_unattended_writes_and_commands(clock, monkeypatch):
     with pytest.raises(artifacts.ArchiveError):
         files.edit_text_file("alice", "report.md", "original", "replacement")
     assert (files.workspace_root("alice") / "report.md").read_text() == "original"
+
+
+def test_change_trigger_survives_restart_without_duplicate_jobs(clock):
+    path = config.WORKSPACE_BASE / "alice" / "orders.csv"
+    path.parent.mkdir(parents=True)
+    spec = schedules.Schedule(**(base | dict(frequency="change", watchPath="orders.csv", intervalMinutes=1)))
+    key = schedules.create(spec, alice)["id"]
+
+    def poll():
+        clock[0] += 60000
+        assert not schedules.claim_due()
+        return asyncio.run(schedules.claim_changes())
+
+    assert not poll()
+    path.write_text("first")
+    [(uid, job, request)] = poll()
+    assert uid == "alice" and job["trigger"] == "文件出现" and job["scheduleId"] == key
+    assert not request["body"]["autoApprove"]
+    assert task_store.initialize() == [(uid, job, request)]
+    assert not poll()
+    task_store.save(uid, job | dict(status="completed", endedAt=clock[0]))
+    assert task_store.history(uid, True)[0]["trigger"] == "文件出现"
+    path.write_text("first")
+    assert not poll()
+    schedules.control(key, "pause", alice)
+    path.write_text("second")
+    assert not poll()
+    schedules.control(key, "resume", alice)
+    [(_, job, _)] = poll()
+    assert job["trigger"] == "内容更新"
+    task_store.save(uid, job | dict(status="completed", endedAt=clock[0]))
+    path.unlink()
+    assert poll()[0][1]["trigger"] == "文件删除"
+
+
+def test_monitor_cannot_follow_links_or_escape_and_obeys_event_filter(clock):
+    root = config.WORKSPACE_BASE / "alice"
+    root.mkdir(parents=True)
+    (root / "link").symlink_to(root.parent)
+    def create(path):
+        return schedules.create(schedules.Schedule(**(base | dict(frequency="change", watchEvent="deleted",
+                                                                  watchPath=path))), alice)
+    for path in ("../outside", "/etc/hosts", ".env", "link/secret"):
+        with pytest.raises((ValueError, HTTPException)):
+            create(path)
+    key = create("doc.txt")["id"]
+    (root / "doc.txt").write_text("new")
+    schedules.control(key, "run", alice)
+    assert not asyncio.run(schedules.claim_changes())
+    (root / "doc.txt").unlink()
+    schedules.control(key, "run", alice)
+    assert asyncio.run(schedules.claim_changes())[0][1]["trigger"] == "文件删除"

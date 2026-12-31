@@ -6,6 +6,7 @@ import Link from "next/link";
 import {usePathname} from "next/navigation";
 import {useEffect, useState} from "react";
 
+import {UsageLine} from "./task-settings";
 import {useCortex} from "../lib/cortex-context";
 import {loadTasks, markRead, taskLabels, type Task} from "../lib/tasks";
 
@@ -65,8 +66,9 @@ function Inbox() {
               <div className="min-w-0 flex-1 text-sm">
                 <Link className="block" href={"/" + encodeURIComponent(task.threadId)}
                   onClick={() => { setOpen(false); dismiss(task); }}>
-                  <strong>任务{taskLabels[task.status]}</strong>
+                  <strong>{task.trigger ? task.trigger + " · " : "任务"}{taskLabels[task.status]}</strong>
                   <p className="text-muted truncate">{task.title}</p>
+                  <UsageLine usage={task.usage} />
                 </Link>
                 {task.canRetry && <Link className="text-accent mt-1 inline-block hover:underline"
                   href={"/" + encodeURIComponent(task.threadId) + "?retry=" + encodeURIComponent(task.runId)}

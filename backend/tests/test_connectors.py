@@ -236,3 +236,36 @@ def test_table_fresh_reads_project_authorization_and_provenance(app, monkeypatch
     connectors.revoke(key, "alice")
     assert not schedules.listing(OWNER)[0]["enabled"]
     assert len(calls) == 3
+
+
+def test_watch_ignores_poll_time_and_notifies_only_on_material_change(app, monkeypatch):
+    _, client, _ = app
+    key = connect(client)
+    item = schedules.create(schedules.Schedule(**(PLAN | dict(frequency="change", connectorId=key))), OWNER)
+    events = iter(["A", "A", "B"])
+
+    async def source(*args):
+        import time
+        return dict(issues=[{"number": 1, "title": next(events)}], fetchedAt=time.time_ns(), since=time.time_ns())
+
+    monkeypatch.setattr(connectors, "read", source)
+    assert not asyncio.run(schedules.claim_changes())
+    schedules.control(item["id"], "run", OWNER)
+    assert not asyncio.run(schedules.claim_changes())
+    schedules.control(item["id"], "run", OWNER)
+    queued = asyncio.run(schedules.claim_changes())
+
+    async def worker(*args):
+        yield runs.event({"type": "RUN_FINISHED"})
+
+    async def execute():
+        async def snapshot(*args):
+            return dict(issues=[], repository="example/project", updated=0)
+        monkeypatch.setattr(connectors, "read", snapshot)
+        runs.dispatch(queued, worker, fresh=True)
+        await runs.active["alice", queued[0][1]["threadId"]].worker
+
+    asyncio.run(execute())
+    assert task_store.history("alice", True)[0]["trigger"] == "内容更新"
+    assert client.delete(ROOT + "/" + key).json()["paused"] == 1
+    assert not schedules.listing(OWNER)[0]["enabled"]

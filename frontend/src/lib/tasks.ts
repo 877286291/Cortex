@@ -10,6 +10,8 @@ export type Task = {
   runId: string;
   title: string;
   scheduleId?: string;
+  trigger?: string;
+  usage?: Usage;
   source?: IssueSource | TableSource;
   connectorId?: string;
   canRetry?: boolean;
@@ -49,3 +51,17 @@ export async function taskControl<A extends TaskAction | "retry">(
   if (!res.ok) throw new Error(result.message || "任务操作失败");
   return result;
 }
+
+export type Budget = {
+  maxTokens?: number;
+  timeoutSeconds?: number;
+  maxCost?: number;
+  inputPerMillion?: number;
+  outputPerMillion?: number;
+};
+
+export type TaskOptions = {budget?: Budget; learning?: boolean};
+export type Usage = {
+  inputTokens: number; outputTokens: number; totalTokens: number;
+  calls: number; elapsedMs: number; cost: number | null; estimated: boolean; stoppedBy: string | null;
+};

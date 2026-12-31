@@ -33,6 +33,47 @@ def _convert_delta_with_reasoning(_dict: Mapping[str, Any], default_class):
 _lco_base._convert_delta_to_message_chunk = _convert_delta_with_reasoning
 
 
+class TaskModel(ChatOpenAI):
+    """Meter the underlying call once, including summaries and delegated agents."""
+    def _reserve(self, messages, kwargs):
+        from .background_runs import current_run
+        job = current_run()
+        if job and job.meter:
+            hold = job.meter.prepare(self, messages, kwargs)
+            if job.recovery:
+                # A crash before the provider reports usage must not refund a call.
+                job.persist()
+            return hold
+
+    async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+        hold = self._reserve(messages, kwargs)
+        usage = None
+        truncated = False
+        try:
+            result = await super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
+            if hold and result.generations:
+                usage = result.generations[0].message.usage_metadata
+                truncated = (result.generations[0].generation_info or {}).get("finish_reason") == "length"
+            return result
+        finally:
+            if hold:
+                hold.settle(usage, truncated=truncated)
+
+    async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
+        hold = self._reserve(messages, kwargs)
+        usage = None
+        truncated = False
+        try:
+            async for chunk in super()._astream(messages, stop=stop, run_manager=run_manager, **kwargs):
+                if hold:
+                    usage = chunk.message.usage_metadata or usage
+                    truncated |= (chunk.generation_info or {}).get("finish_reason") == "length"
+                yield chunk
+        finally:
+            if hold:
+                hold.settle(usage, truncated=truncated)
+
+
 def _base_url() -> str:
     return config.MODEL_BASE_URL.rstrip("/") + "/v1"
 
@@ -41,7 +82,7 @@ def _base_url() -> str:
 def _model(name: str, enable: bool | None, effort: str | None) -> ChatOpenAI:
     # LangGraph rebinds tools, replacing kwargs set via model.bind().
     # Keep thinking options on the underlying model instead.
-    return ChatOpenAI(
+    return TaskModel(
         base_url=_base_url(),
         model=name,
         reasoning_effort=effort if enable is not False else None,
@@ -95,7 +136,7 @@ def _external_model(name, endpoint, token):
         await asyncio.to_thread(model_registry.pin_destination, request)
 
     # Independent providers need standard Chat Completions parameters only.
-    return ChatOpenAI(
+    return TaskModel(
         base_url=endpoint, api_key=token or "no-key", model=name,
         timeout=120.0, max_retries=1, use_responses_api=False,
         http_client=httpx.Client(trust_env=False, follow_redirects=False,

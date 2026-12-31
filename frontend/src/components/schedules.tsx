@@ -4,10 +4,12 @@ import {useEffect, useRef, useState} from "react";
 import {LIBRARY_ITEMS} from "../data/chat";
 import {connectorsApi, sourceLabels, type ConnectorKind, type Connector} from "../lib/connectors";
 import {projectsApi, type Project} from "../lib/projects";
-import {taskLabels, type Task} from "../lib/tasks";
+import {BudgetFields, budgetFrom} from "./task-settings";
+import {taskLabels, type Budget, type Task} from "../lib/tasks";
 import {ScheduleRuns} from "./schedule-runs";
 
-const frequencies = {daily: "每天", weekdays: "周一至周五", weekly: "每周", once: "仅一次"};
+const frequencies = {daily: "每天", weekdays: "周一至周五", weekly: "每周", once: "仅一次", change: "变化时触发"};
+const events = {change: "任意变化", created: "文件出现", modified: "内容更新", deleted: "文件删除"};
 const days = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
 type Spec = {
   name: string;
@@ -15,6 +17,10 @@ type Spec = {
   projectId: string | null;
   connectorId?: string | null;
   frequency: keyof typeof frequencies;
+  budget?: Budget | null;
+  intervalMinutes?: number;
+  watchPath?: string | null;
+  watchEvent?: keyof typeof events;
   dayOfWeek: number;
   date: string | null;
   at: string;
@@ -26,6 +32,9 @@ type Plan = {
   connectorName: string | null;
   connectorKind: ConnectorKind;
   enabled: boolean;
+  checkedAt?: number;
+  watchError?: string;
+  baseline?: boolean;
   pending: boolean;
   busy: boolean;
   nextAt: number | null;
@@ -62,12 +71,16 @@ function Editor({plan, projects, connections, weekly, close}: {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const connection = connections.find(item => item.id === spec.connectorId);
+  const watching = spec.frequency === "change";
   return <form className="cortex-panel grid gap-4 p-5 text-sm @lg:grid-cols-2" onSubmit={async e => {
     e.preventDefault();
     setSaving(true);
     try {
       await request(plan ? "/" + plan.id : "", plan ? "PUT" : "POST", {
-        ...spec, date: spec.frequency === "once" ? spec.date : null,
+        ...spec, budget: budgetFrom(new FormData(e.currentTarget)),
+        watchPath: watching && !spec.connectorId ? spec.watchPath?.trim() : null,
+        watchEvent: watching && !spec.connectorId ? spec.watchEvent : "change",
+        date: spec.frequency === "once" ? spec.date : null,
       });
       close(true);
     } catch (err) {
@@ -119,11 +132,30 @@ function Editor({plan, projects, connections, weekly, close}: {
       onChange={e => set({...spec, dayOfWeek: Number(e.target.value)})}>
       {days.map((day, i) => <option key={day} value={i}>{day}</option>)}
     </select></label>}
-    <label>执行时间<input required className={field} type="time" value={spec.at}
+    {watching && <>
+      <label>检查间隔（分钟）<input className={field} type="number" required min={1} max={1440}
+        value={spec.intervalMinutes ?? 15} onChange={e => set({...spec, intervalMinutes: Number(e.target.value)})} /></label>
+      {!spec.connectorId && <>
+        <label>监控文件<input className={field} placeholder="例如，data/orders.csv" maxLength={500} required
+          value={spec.watchPath ?? ""} onChange={e => set({...spec, watchPath: e.target.value})} /></label>
+        <label>触发条件<select className={field} value={spec.watchEvent ?? "change"}
+          onChange={e => set({...spec, watchEvent: e.target.value as Spec["watchEvent"]})}>
+          {Object.entries(events).map(([key, label]) => <option value={key} key={key}>{label}</option>)}
+        </select></label>
+      </>}
+      <p className="text-muted col-span-full">保存后重新建立基准。{spec.connectorId ? "首次成功读取数据源时仅记录基准。" :
+        "填写工作区相对路径，支持尚未创建的文件，最大 16 MiB。"}检测到变化才会执行指令，结束后发送站内通知。</p>
+    </>}
+    {!watching && <><label>执行时间<input required className={field} type="time" value={spec.at}
       onChange={e => set({...spec, at: e.target.value})} /></label>
     <label>时区<input required list="schedule-zones" className={field} value={spec.timezone}
       onChange={e => set({...spec, timezone: e.target.value})} /></label>
     <datalist id="schedule-zones">{zones.map(zone => <option key={zone} value={zone} />)}</datalist>
+    </>}
+    <details className="col-span-full" open={!!spec.budget}>
+      <summary className="cursor-pointer">单次执行预算（可选）</summary>
+      <div className="mt-3"><BudgetFields value={spec.budget} /></div>
+    </details>
     <p className="text-muted col-span-full">每次执行会新建对话。请为成果指定新文件名，避免覆盖。需要授权时，点击「查看记录」后选择「去确认」。{plan && !plan.enabled && "保存后仍保持暂停。"}</p>
     {error && <p role="alert" className="text-danger col-span-full">{error}</p>}
     <div className="col-span-full flex justify-end gap-2">
@@ -196,7 +228,7 @@ export function Schedules({weekly, openSources}: {weekly?: Connector; openSource
       if (saved) refresh(n => n + 1);
     }} /> : <>
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <p className="text-muted text-sm">暂停计划不影响当前任务，也可以手动运行。</p>
+        <p className="text-muted text-sm">按时间或数据变化执行，结果将发送到站内通知。</p>
         <div className="flex flex-wrap gap-2">
           <button className="cortex-secondary" onClick={openSources}>数据源</button>
           <button className="cortex-primary" onClick={() => edit(null)}><Plus />新建定时任务</button>
@@ -210,6 +242,7 @@ export function Schedules({weekly, openSources}: {weekly?: Connector; openSource
       <ul className="cortex-panel divide-separator divide-y empty:hidden">
         {plans?.map(plan => {
           const s = plan.spec;
+          const watching = s.frequency === "change";
           const revoked = !!s.connectorId && !plan.connectorName;
           const project = projects.find(p => p.id === s.projectId);
           return <li key={plan.id} className="space-y-2 p-5 text-sm">
@@ -223,13 +256,17 @@ export function Schedules({weekly, openSources}: {weekly?: Connector; openSource
             {plan.connectorName && <p className="text-muted wrap-anywhere">{sourceLabels[plan.connectorKind]} · {plan.connectorName}</p>}
             {revoked && <p className="text-danger">数据源已撤销，请编辑计划重新绑定。</p>}
             <p className="line-clamp-2 wrap-anywhere">{s.prompt}</p>
-            <p>{frequencies[s.frequency]} {s.frequency === "weekly" ? days[s.dayOfWeek] : s.frequency === "once" ? s.date : ""} {s.at} · {s.timezone}</p>
+            {watching ? <>
+              <p className="wrap-anywhere">{s.watchPath || plan.connectorName} · {events[s.watchEvent ?? "change"]} · 每 {s.intervalMinutes} 分钟检查</p>
+              {plan.watchError ? <p className="text-danger">{plan.watchError}</p> :
+                <p className="text-muted text-xs">{plan.baseline ? "已建立基准" : "等待首次检查"}{plan.checkedAt && " · 上次检查 " + format(plan.checkedAt, s.timezone)}</p>}
+            </> : <p>{frequencies[s.frequency]} {s.frequency === "weekly" ? days[s.dayOfWeek] : s.frequency === "once" ? s.date : ""} {s.at} · {s.timezone}</p>}
             <div className="text-muted flex flex-wrap gap-x-5 gap-y-1 text-xs">
-              {plan.nextAt && <span>下次执行 {format(plan.nextAt, s.timezone)}</span>}
+              {plan.nextAt && <span>{watching ? "下次检查" : "下次执行"} {format(plan.nextAt, s.timezone)}</span>}
               {plan.lastAt && plan.lastStatus && <span>最近执行 {format(plan.lastAt, s.timezone)} · {taskLabels[plan.lastStatus]}</span>}
             </div>
             <div className="flex flex-wrap items-center gap-2 pt-2 @max-lg:[&>button]:px-2">
-              <button className="cortex-secondary" disabled={busy || plan.pending || plan.busy || revoked} onClick={() => act(plan, "run")}>立即运行</button>
+              <button className="cortex-secondary" disabled={busy || plan.pending || plan.busy || revoked || (watching && !plan.enabled)} onClick={() => act(plan, "run")}>{watching ? "立即检查" : "立即运行"}</button>
               {(plan.nextAt || !plan.enabled) && <button className="cortex-secondary" disabled={busy || revoked}
                 onClick={() => act(plan, plan.enabled ? "pause" : "resume")}>{plan.enabled ? "暂停计划" : "恢复计划"}</button>}
               <button className="cortex-secondary" disabled={busy || plan.pending} onClick={() => {

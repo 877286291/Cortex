@@ -1,5 +1,6 @@
 "use client";
 
+import type {TaskOptions, Usage} from "./tasks";
 import {currentProject} from "./projects";
 
 /**
@@ -79,6 +80,7 @@ export type AguiEvent =
         runStartedAt?: number;
         runEndedAt?: number;
         runDurationMs?: number;
+        usage?: Usage;
       };
     }
   | {
@@ -89,6 +91,7 @@ export type AguiEvent =
         runStartedAt?: number;
         runEndedAt?: number;
         runDurationMs?: number;
+        usage?: Usage;
       };
     };
 
@@ -103,7 +106,7 @@ export type AguiMessage =
     }
   | {id: string; role: "tool"; toolCallId: string; name: string; content: string};
 
-export interface RunInput {
+export interface RunInput extends TaskOptions {
   threadId: string;
   runId: string;
   messages: AguiMessage[];
