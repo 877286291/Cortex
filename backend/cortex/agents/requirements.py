@@ -67,6 +67,7 @@ class JsonFields:
 class OutputRequirements:
     """Share validation between chat and a single explicitly named output file."""
     def __init__(self, request, targets):
+        self.check_links = None
         self.json = JsonFields(request)
         self.path = PurePosixPath(next(iter(targets))) if len(targets) == 1 else None
         self.rejected_new_file = ""
@@ -90,6 +91,8 @@ class OutputRequirements:
         return ""
 
     def validate_file(self, path, body, *, writing):
+        if self.check_links and (issue := self.check_links(body)):
+            raise ValueError("报告来源未通过核验，未写入文件。" + issue)
         if self.path != PurePosixPath(path) or self.path.suffix.lower() not in {".json", ".md", ".txt"}:
             return
         problem = self.problem(body, as_json=self.path.suffix.lower() == ".json")
