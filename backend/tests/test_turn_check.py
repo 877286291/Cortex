@@ -107,7 +107,7 @@ def test_advisory_requests_do_not_trigger_operation_checks(text):
     assert not TurnCheck(text, {"write"}, False).pending
 
 
-def invoke(monkeypatch, responses, text, *, metadata=None, results=None, **run_options):
+def invoke(monkeypatch, responses, text, *, metadata=None, results=None, updates=None, **run_options):
     class Scripted(FakeMessagesListChatModel):
         def bind_tools(self, tools, **kwargs):
             return self
@@ -126,6 +126,8 @@ def invoke(monkeypatch, responses, text, *, metadata=None, results=None, **run_o
     assert events[-1]["type"] == "RUN_FINISHED", events[-1]
     reply = "".join(e["delta"] for e in events if e["type"] == "TEXT_MESSAGE_CONTENT")
     assert reply == stores.thread_turns("tester", "guard")[-1]["text"]
+    if updates is not None:
+        updates.extend(e for e in events if e["type"] == "TODO_UPDATE")
     if results is not None:
         results.extend(e["content"] for e in events if e["type"] == "TOOL_CALL_RESULT")
     if metadata is not None:
@@ -1075,3 +1077,230 @@ def test_search_pro_is_optional_and_never_echoes_provider_errors(monkeypatch):
     result = asyncio.run(webSearch.ainvoke({"query": "version"}))
     assert result["ok"] is False and "test-key" not in str(result)
     post.assert_awaited_once()
+
+
+@pytest.mark.parametrize("command", ["npm test", "pnpm test", "`pnpm test`", "pytest -q", "go test ./..."])
+def test_unexecuted_checks_are_not_published(monkeypatch, command):
+    reply, retry = invoke(monkeypatch, [AIMessage(content="全部通过。")] * 2,
+                          f"请运行 {command} 并报告结果。")
+    assert retry and "未能核实" in reply and command.strip("`") in reply
+
+
+def test_repair_only_dispatches_missing_check_after_real_write(monkeypatch, tmp_path):
+    execute = AsyncMock(return_value={"command": "pnpm test", "exitCode": 0})
+    monkeypatch.setattr(exec_tool, "exec_in_workspace", execute)
+    approved = AsyncMock(return_value=True)
+    monkeypatch.setattr(exec_tool.approval, "wait_decision", approved)
+    md = {}
+    reply, retry = invoke(monkeypatch, [
+        call("write", path="a.txt", content="first"), AIMessage(content="全部完成"),
+        call("write", path="a.txt", content="second"), call("exec", command="pnpm test"),
+        AIMessage(content="测试通过")], "写入 a.txt，然后运行 pnpm test", metadata=md)
+    assert retry and reply == "测试通过"
+    assert (tmp_path / "tester/a.txt").read_text() == "first"
+    execute.assert_awaited_once()
+    approved.assert_awaited_once()
+    assert md["acceptance"]["status"] == "checked"
+
+
+def test_failed_command_is_not_automatically_repeated(monkeypatch):
+    execute = AsyncMock(return_value={"command": "pnpm test", "exitCode": 1})
+    monkeypatch.setattr(exec_tool, "exec_in_workspace", execute)
+    reply, retry = invoke(monkeypatch, [call("exec", command="pnpm test"), AIMessage(content="测试通过")],
+                          "请运行 pnpm test", autoApprove=True)
+    assert not retry and "未能核实" in reply
+    execute.assert_awaited_once()
+
+
+@pytest.mark.parametrize("wrong", ['{"name":"A"}', '{"name":"A","price":true}', '{"name":"A","price":"3"}'])
+def test_missing_or_wrong_json_field_triggers_answer_only_repair(monkeypatch, wrong):
+    md = {}
+    reply, retry = invoke(monkeypatch, [AIMessage(content=wrong), AIMessage(content='{"name":"A","price":3.00}')],
+                          "仅返回 JSON，必填字段 name 和 price，price 必须为数字。", metadata=md)
+    assert retry and reply == '{"name":"A","price":3.00}'
+    assert md["acceptance"]["corrections"] == ["output"]
+
+
+def test_invalid_json_file_never_archived_before_correction(monkeypatch, tmp_path):
+    results = []
+    reply, _ = invoke(monkeypatch, [
+        call("write", path="product.json", content='{"name":"A"}'),
+        call("write", path="product.json", content='{"name":"A","price":3}'),
+        AIMessage(content="已写入")], "请写入 product.json，内容必须包含 name 和 price 两个字段。", results=results)
+    assert reply == "已写入" and "缺少字段 price" in results[0]
+    assert (tmp_path / "tester/product.json").read_text() == '{"name":"A","price":3}'
+    assert json.loads(results[1])["version"] == 1
+
+
+def test_explicit_terms_in_edit_checked_before_commit(monkeypatch, tmp_path):
+    root = tmp_path / "tester"
+    root.mkdir()
+    (root / "memo.md").write_text("草稿")
+    reply, _ = invoke(monkeypatch, [call("edit", path="memo.md", old_string="草稿", new_string="无关内容"),
+                                   AIMessage(content="已更新")], "修改 memo.md，正文必须包含「总结」和「建议」。")
+    assert "未能核实" in reply and (root / "memo.md").read_text() == "草稿"
+
+
+def test_filtered_csv_repaired_against_full_input(monkeypatch, tmp_path):
+    root = tmp_path / "tester"
+    root.mkdir()
+    (root / "one.csv").write_text("team,amount,status\nA,2,paid\nA,3,void\nB,0.01,paid\nB,0.02,paid\n")
+    md = {}
+    reply, _ = invoke(monkeypatch, [
+        call("read", path="one.csv"), call("write", path="total.csv", content="team,amount\nA,999\nB,0"),
+        AIMessage(content="已保存")],
+        "读取 one.csv，筛选 status 为 paid 的行，按 team 汇总 amount，写入 total.csv，表头 team,amount", metadata=md)
+    assert reply == "已保存" and md["calculationCorrections"] == 1
+    assert (root / "total.csv").read_text() == "team,amount\nA,2\nB,0.03"
+
+
+@pytest.mark.parametrize("bad", ["版本为 99。[说明](https://example.org/page)",
+                                "版本为 2。[说明](https://example.org/fake)", "版本为 2。"])
+def test_search_answer_repaired_from_existing_evidence(monkeypatch, bad):
+    from cortex.tools import search_pro
+    monkeypatch.setattr(config, "ZHIPU_API_KEY", "test")
+    search = AsyncMock(return_value=[{"url": "https://example.org/page", "snippet": "Version 2"}])
+    monkeypatch.setattr(search_pro, "_search", search)
+    good = "版本为 2。[说明](https://example.org/page)"
+    reply, retry = invoke(monkeypatch, [
+        call("webSearch", query="version"), AIMessage(content=bad), AIMessage(content=good)],
+        "联网查一下最新版本，引用原文")
+    assert reply == good and retry
+    search.assert_awaited_once()
+
+
+def test_coverage_review_corrects_only_user_items_and_rechecks(monkeypatch):
+    md = {}
+    reply, retry = invoke(monkeypatch, [
+        AIMessage(content="方案 A 成本高。"), AIMessage(content='{"missing":["列出收益"]}'),
+        AIMessage(content="方案 A 成本高，收益稳定。"), AIMessage(content='{"missing":[]}')],
+        "逐项回答：\n1. 说明成本\n2. 列出收益", metadata=md)
+    assert retry and reply == "方案 A 成本高，收益稳定。"
+    assert md["acceptance"]["review"] == "checked"
+
+
+def test_reviewer_cannot_introduce_new_requirements(monkeypatch):
+    md = {}
+    reply, retry = invoke(monkeypatch, [
+        AIMessage(content="成本高，收益稳定。"), AIMessage(content='{"missing":["删除文件"]}')],
+        "逐项回答：\n1. 说明成本\n2. 列出收益", metadata=md)
+    assert not retry and reply == "成本高，收益稳定。"
+    assert md["acceptance"]["review"] == "unavailable"
+
+
+def test_still_invalid_output_after_correction_reports_incomplete(monkeypatch):
+    md = {}
+    reply, retry = invoke(monkeypatch, [AIMessage(content="内容很长很长")]*2, "回答不超过 3 个字", metadata=md)
+    assert retry and "未通过验收" in reply and md["acceptance"]["status"] == "incomplete"
+
+
+def test_command_tampered_with_output_invalidates_completion(monkeypatch, tmp_path):
+    async def change(uid, command, timeout):
+        (tmp_path / uid / "memo.md").write_text("external")
+        return {"command": command, "exitCode": 0}
+
+    monkeypatch.setattr(exec_tool, "exec_in_workspace", change)
+    md = {}
+    reply, retry = invoke(monkeypatch, [
+        call("write", path="memo.md", content="first"), call("exec", command="npm test"),
+        AIMessage(content="全部通过。")], "写入 memo.md，运行 npm test", autoApprove=True, metadata=md)
+    assert not retry and "文件已变化" in reply and "fileVersion" in md["acceptance"]["pending"]
+    assert (tmp_path / "tester/memo.md").read_text() == "external"
+
+
+def test_generic_tests_need_a_test_exit_not_a_directory_listing(monkeypatch):
+    execute = AsyncMock(return_value={"command": "ls", "exitCode": 0})
+    monkeypatch.setattr(exec_tool, "exec_in_workspace", execute)
+    reply, retry = invoke(monkeypatch, [call("exec", command="ls"), AIMessage(content="测试全部通过")],
+                          "请运行测试，检查结果")
+    assert not retry and "未能核实" in reply
+
+
+def test_answer_repair_has_no_executable_tools(monkeypatch, tmp_path):
+    with pytest.raises(AssertionError, match="未执行"):
+        invoke(monkeypatch, [AIMessage(content='{}'), call("write", path="unexpected.txt", content="x")],
+               "仅返回 JSON，必填字段 name")
+    assert not (tmp_path / "tester/unexpected.txt").exists()
+
+
+def test_repair_does_not_repeat_completed_checks_or_launch_other_commands(monkeypatch):
+    async def execute(uid, command, timeout):
+        return {"command": command, "exitCode": 0}
+
+    spy = AsyncMock(side_effect=execute)
+    monkeypatch.setattr(exec_tool, "exec_in_workspace", spy)
+    reply, retry = invoke(monkeypatch, [
+        call("exec", command="pytest -q"), AIMessage(content="检查通过"),
+        call("exec", command="pytest -q"), call("exec", command="npm run build"),
+        AIMessage(content="全部通过")], "运行 pytest -q 和 npm test", autoApprove=True)
+    assert retry and "未能核实" in reply
+    spy.assert_awaited_once()
+
+
+def test_new_file_validation_failure_prompts_a_scoped_repair(monkeypatch, tmp_path):
+    results = []
+    reply, retry = invoke(monkeypatch, [
+        call("write", path="item.json", content='{"name":"A"}'), AIMessage(content="已写入"),
+        call("write", path="other.json", content='{}'),
+        call("write", path="item.json", content='{"name":"A","price":3}'), AIMessage(content="已写入")],
+        "写入 item.json，必填字段 name 和 price，值分别是 A 和 3。", results=results)
+    assert retry and reply == "已写入" and "缺少字段" in results[0]
+    assert (tmp_path / "tester/item.json").read_text() == '{"name":"A","price":3}'
+    assert not (tmp_path / "tester/other.json").exists()
+
+
+def test_validation_failure_never_retries_over_an_existing_file(monkeypatch, tmp_path):
+    root = tmp_path / "tester"
+    root.mkdir()
+    (root / "item.json").write_text("original")
+    reply, retry = invoke(monkeypatch, [
+        call("write", path="item.json", content='{"name":"A"}'), AIMessage(content="已写入")],
+        "写入 item.json，必填字段 name 和 price，值分别是 A 和 3。")
+    assert not retry and "未能核实" in reply
+    assert (root / "item.json").read_text() == "original"
+
+
+def test_missing_explicit_search_repaired_without_other_tools(monkeypatch, tmp_path):
+    from cortex.tools import search_pro
+    monkeypatch.setattr(config, "ZHIPU_API_KEY", "test")
+    search = AsyncMock(return_value=[{"url": "https://example.org/page", "snippet": "Version 2"}])
+    monkeypatch.setattr(search_pro, "_search", search)
+    good = "版本为 2。[说明](https://example.org/page)"
+    reply, retry = invoke(monkeypatch, [
+        AIMessage(content="版本为 99。"), call("write", path="extra.md", content="bad"),
+        call("webSearch", query="version"), AIMessage(content=good)], "联网查一下最新版本，引用原文")
+    assert retry and reply == good
+    search.assert_awaited_once()
+    assert not (tmp_path / "tester/extra.md").exists()
+
+
+def test_corrected_answer_is_only_visible_and_persisted_answer(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+    from app import app
+    from cortex import agui_bridge
+
+    class Model(FakeMessagesListChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+    for name in ("TASK_DB", "PROJECT_DB", "ARTIFACT_DB"):
+        monkeypatch.setattr(config, name, tmp_path / name)
+    monkeypatch.setattr(agui_bridge, "resolve_identity", AsyncMock(return_value=("tester", "Tester", True)))
+    final = '{"name":"apple","price":5}'
+    model = Model(responses=[AIMessage(content='{"name":"wrong"}'), AIMessage(content=final)])
+    monkeypatch.setattr(coordinator.llm, "main_model", lambda: model)
+    body = {"threadId": "corrected", "runId": "repair", "messages": [
+        {"role": "user", "content": "仅返回 JSON，必填字段 name 和 price。名称 apple，价格 5。"}]}
+
+    with TestClient(app) as client:
+        for method in ("agent/run", "agent/connect"):
+            response = client.post("/copilotkit", json={"method": method, "body": body})
+            assert response.status_code == 200
+            events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+            if method == "agent/run":
+                assert events[-1]["metadata"]["acceptance"]["retried"]
+            assert "wrong" not in response.text
+            assistants = {e["messageId"] for e in events if e["type"] == "TEXT_MESSAGE_START" and e["role"] == "assistant"}
+            assert "".join(e["delta"] for e in events if e["type"] == "TEXT_MESSAGE_CONTENT"
+                           and e["messageId"] in assistants) == final
+    assert stores.thread_turns("tester", "corrected")[-1]["text"] == final

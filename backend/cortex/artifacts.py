@@ -230,6 +230,18 @@ def changed_deliveries(uid, items, before):
     return changed
 
 
+def stale_outputs(uid, versions):
+    """Compare the current workspace with the exact receipts from this run."""
+    stale = []
+    with _db(uid) as db:
+        for path, version in versions.items():
+            row = db.execute("SELECT digest FROM versions WHERE uid=? AND path=? AND id=?",
+                             (uid, path, version)).fetchone()
+            if not row or initial_digests(uid, [path]).get(path) != row["digest"]:
+                stale.append(path)
+    return stale
+
+
 def _check_office(path, data):
     """Check the exact archive being presented, without extracting any files."""
     parts = _OFFICE_PARTS.get(Path(path).suffix.lower())

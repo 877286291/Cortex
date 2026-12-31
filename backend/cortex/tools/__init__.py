@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from .. import config, identity
 from .fetch import fetchWeb
+from .table import analyze_table
 from .search_pro import webSearch
 from .datetime_tool import date
 from .unit_calc import unit, calculator
@@ -22,6 +23,7 @@ COORDINATOR_TOOLS = [
     unit,
     userMemory,
     calculator,
+    analyze_table,
     exec,
     todo,
     subtasks,
@@ -54,7 +56,7 @@ def coordinator_tools():
         tools = scoped_tools(tools, True)
     if access == "files":
         allowed = {"read", "write", "edit", "grep", "glob", "calculator", "date", "unit",
-                   "project_search", "conversation_search", "askUserQuestion", "present_files"}
+                   "project_search", "conversation_search", "askUserQuestion", "present_files", "analyze_table"}
         tools = [t for t in tools if t.name in allowed]
     if settings.get("skillGrants") is not None:
         # Selected skills can run, but cannot rewrite the account's skill library.
@@ -67,7 +69,7 @@ def coordinator_tools():
 
 __all__ = [
     "webSearch", "fetchWeb", "date", "unit", "userMemory", "calculator", "exec",
-    "todo", "subtasks", "read", "write", "edit", "glob", "grep",
+    "todo", "subtasks", "analyze_table", "read", "write", "edit", "glob", "grep",
     "conversation_search", "project_search", "show_widget", "present_files", "askUserQuestion",
     "browser", "planTask", "list_skills", "get_skill", "save_skill",
     "COORDINATOR_TOOLS", "coordinator_tools",

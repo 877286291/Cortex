@@ -12,6 +12,7 @@ from pathlib import Path
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from .. import artifacts, config, identity
+from .output_format import validate_json_file
 
 NAME = "AGENTS.md"
 MAX_BYTES = 16 * 1024
@@ -112,8 +113,9 @@ def layers(directories):
 class Instructions:
     """One snapshot per run. A new target discovered by a tool adds its own ancestors."""
 
-    def __init__(self, request, refs=()):
+    def __init__(self, request, refs=(), *, requirements=None):
         self.request = request
+        self.requirements = requirements
         self.refs = refs
         self.cache = {}
         self.published = set()
@@ -160,6 +162,17 @@ def needs_json_validation(path):
     rules = _current.get()
     return (rules is not None and str(path).lower().endswith(".json")
             and not re.search(r"原样|逐字|故意|无效示例|反例|verbatim|intentionally invalid", rules.request, re.I))
+
+
+def validate_output(path, body, *, writing=False):
+    rules = _current.get()
+    if str(path).lower().endswith(".json"):
+        if not needs_json_validation(path):
+            return body
+        body = validate_json_file(body, unwrap=writing)
+    if rules and rules.requirements:
+        rules.requirements.validate_file(path, body, writing=writing)
+    return body
 
 
 def before_write(path):

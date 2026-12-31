@@ -19,3 +19,5 @@ Pillow>=10
 tzdata
 cryptography>=43
 aiohttp>=3.13.5,<4
+openpyxl>=3.1.5,<4
+defusedxml>=0.7.1

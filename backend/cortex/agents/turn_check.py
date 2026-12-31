@@ -30,7 +30,7 @@ _READ_ONLY = re.compile(
     r"(?:不要|不准|不得|禁止|不可|无需|别|不)(?:再|做任何|进行任何|做|进行)?(?:改动|改写|动|改|修改|写入|写|编辑|覆盖|删除|更新|保存|生成|创建|新建)|"
     r"\b(?:read[- ]only|do not (?:edit|modify|write|change|touch)|without (?:editing|modifying|changing))\b", re.I)
 _DELIVERY = re.compile(r"交付|发给我|给我下载|提供下载|可下载|作为附件|文件卡片|\b(?:deliver|send me|attach)\b", re.I)
-_READ_TOOLS = frozenset(("read", "glob", "grep", "present_files", "askUserQuestion", "calculator",
+_READ_TOOLS = frozenset(("analyze_table", "read", "glob", "grep", "present_files", "askUserQuestion", "calculator",
                          "date", "unit", "project_search", "conversation_search", "fetchWeb", "webSearch",
                          "list_skills", "get_skill"))
 
@@ -102,15 +102,27 @@ def named_targets(text):
     return targets
 
 
+_CHECK = (r"(?:(?:python3? -m )?pytest|(?:npm|pnpm|yarn|bun) (?:run )?(?:test|build|lint|typecheck)|"
+          r"go test|cargo (?:test|build|check)|ruff check|mvn test|gradle test)")
+_COMMAND = re.compile(
+    rf"(?:`({_CHECK}(?: [\w./:=@-]+)*)`|"
+    rf"({_CHECK}(?: (?!and\b|then\b|please\b|report\b)[a-zA-Z0-9_./:=@-]+)*))"
+    r"(?=\s*(?:$|[，,。、；;！!\n]|\.(?:\s|$)|[\u4e00-\u9fff]|and\b|then\b))", re.I)
+_TEST = re.compile(r"(?:(?:python3? -m )?(?:pytest|unittest)|(?:npm|pnpm|yarn|bun) (?:run )?test|"
+                   r"(?:go|cargo|mvn|gradle|make) test|node --test)(?: [\w./:=@-]+)*")
+
+
 def requested_checks(text):
+    """Recognize explicit test/build commands, never synthesize shell commands from prose."""
     commands = set()
-    for group in re.finditer(
-            r"(?<!不)(?<!不要)(?<!禁止)(?:运行|执行|\brun\b)\s*"
-            r"(`[^`\n]+`(?:\s*(?:和|与|、|,|and\b)\s*`[^`\n]+`)*)", text, re.I):
-        for command in re.findall(r"`([^`]+)`", group[1]):
-            if re.fullmatch(r"(?:(?:python3? -m )?pytest|npm (?:test|run (?:test|build|lint))|"
-                            r"go test|cargo (?:test|build|check))(?: [\w./:-]+)*", command):
-                commands.add(command)
+    for verb in re.finditer(r"(?:运行|执行|跑一下|\brun\b)\s*[:：]?\s*", text, re.I):
+        if re.search(r"(?:不必|别|勿|不|不用|无需|不需要|禁止|跳过|无需实际|never)\s*$",
+                     text[:verb.start()], re.I):
+            continue
+        rest = text[verb.end():]
+        while match := _COMMAND.match(rest):
+            commands.add(match[1] or match[2])
+            rest = re.sub(r"^\s*(?:和|与|、|,|，|以及|并|and\b)\s*", "", rest[match.end():], flags=re.I)
     return commands
 
 
@@ -131,7 +143,9 @@ class TurnCheck:
         self.pending = {}
         self.plan_allowed = not re.search(r"只(?:列|给|报|答|要|回复|输出)|仅(?:返回|给|答)|不解释|只回答|\bonly\b", text, re.I)
         self.failed_commands = set()
+        self.attempted_commands = set()
         self.commands = set()
+        self.test_requested = False
         self.browser_action = None
         self.verify_page = False
         self.interacted = False
@@ -170,6 +184,9 @@ class TurnCheck:
                 self.verify_page = bool(re.search(r"验证|确认|核对|检查|\b(?:verify|check|confirm)\b", text, re.I))
                 self.pending["browser"] = "确认页面操作命中目标元素" + ("，操作后用 snapshot 检查页面结果" if self.verify_page else "")
             self.commands = requested_checks(text)
+            self.test_requested = not self.commands and bool(re.search(
+                r"(?:运行|执行|跑一下|跑一遍|跑)(?:全部|所有|单元|回归)?测试(?:$|[，。！,；\s]|并|后)|"
+                r"\brun (?:the )?(?:unit )?tests?\b", text, re.I))
             self.check_commands()
         if self.read_only:
             self.carry.intersection_update(_READ_TOOLS)
@@ -187,14 +204,31 @@ class TurnCheck:
             self.pending["exec"] = "命令未成功执行"
         elif missing:
             self.pending["exec"] = "核对以下命令的成功退出记录：" + "、".join(sorted(missing))
+        elif self.test_requested and not any(_TEST.fullmatch(cmd) for cmd in self.passed):
+            self.pending["exec"] = "缺少测试命令成功退出的记录"
         else:
             self.pending.pop("exec", None)
+
+    def remaining_checks(self, tool):
+        """Once work has started, a repair may only run an unattempted, requested check."""
+        missing = self.commands - self.passed
+        if (not tool or not missing or self.failed_commands or self.rejected
+                or set(self.pending) != {"exec"} or self.attempted_commands & missing):
+            return None
+
+        async def run_once(command, **kwargs):
+            if command not in missing:
+                raise ValueError("仅可补做尚未执行的指定检查")
+            missing.remove(command)
+            return await tool.coroutine(command=command, **kwargs)
+
+        return tool.model_copy(update={"coroutine": run_once})
 
     def record_files(self, operation, paths):
         self.receipts[operation].update(paths)
         if operation == "write":
             self.receipts["present_files"].difference_update(paths)
-            if self.commands:
+            if self.commands or self.test_requested:
                 self.passed.clear()
                 self.check_commands()
         for key, expected in self.targets.items():
@@ -266,8 +300,10 @@ class TurnCheck:
                     self.pending.pop("browser", None)
         if name == "exec":
             command = data.get("command")
+            self.attempted_commands.add(command)
             if (error or data.get("error") or data.get("ok") is False or data.get("rejected")
-                    or data.get("timedOut") or not command or data.get("exitCode") != 0):
+                    or data.get("timedOut") or not command or type(data.get("exitCode")) is not int
+                    or data.get("exitCode") != 0):
                 self.failed_commands.add(command)
                 self.passed.discard(command)
             else:
@@ -327,7 +363,7 @@ class TurnCheck:
             return True
         if "browser" in self.pending and re.search(r"已(?:提交|点击|验证|输入|填写)|\b(?:clicked|submitted)\b", text, re.I):
             return True
-        if "文件并发冲突" in self.pending.get("subtasks", ""):
+        if "fileVersion" in self.pending or "文件并发冲突" in self.pending.get("subtasks", ""):
             return True
         if self.pending.keys() & {"subtasks", "exec", "browser", "planTask", "conflict"} and re.search(
                 r"全部完成|均已|(?<!未)(?<!没有)成功|(?<!未)(?<!未能)(?<!无法)完成(?!不了)|(?<!未)(?<!没有)通过|搞定|完毕|\b(?:success(?:ful(?:ly)?)?|passed|finished|verified)\b", text, re.I):
@@ -337,6 +373,9 @@ class TurnCheck:
             return True
         if _CLAIM.search(text):
             return True
-        if re.search(r"[?？]|无法|失败|缺少|不能|未能|未找到|请提供|需要确认|cannot|failed|unable", text, re.I):
+        if re.search(r"[?？]|无法|失败|缺少|不能|未能|未找到|未通过|未完成|未运行|没有通过|尚未|未执行|"
+                     r"请提供|需要确认|拒绝|超时|cannot|failed|unable|not (?:run|executed|completed)", text, re.I):
             return False
+        if "analyze_table" in self.pending or "exec" in self.pending and (self.commands or self.test_requested):
+            return True
         return bool(self.pending.keys() & {"conversation_search", "todo", "read"})

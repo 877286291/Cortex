@@ -1,4 +1,4 @@
-"""Verify explicit, unfiltered CSV group sums before committing a generated table."""
+"""Verify explicit CSV group sums before committing a generated table."""
 from __future__ import annotations
 
 import asyncio
@@ -9,27 +9,38 @@ import re
 from decimal import Decimal, ROUND_HALF_UP, localcontext
 from pathlib import PurePosixPath
 
-from .. import files, identity
+from .. import files, identity, online_table
 
 _GROUP = re.compile(r"(?:按|按列|group by\s+)\s*[`'\"“]?([\w-]+?)[`'\"”]?\s*(?:分组)?\s*"
                     r"(?:汇总|合计|求和|sum)\s*[`'\"“]?([\w-]+)", re.I)
 _FILE = re.compile(r"[\w./-]+\.csv\b", re.I | re.ASCII)
 _OUTPUT = re.compile(r"写入|写到|保存到|输出到|导出到|\b(?:write|save|export) (?:to )?", re.I)
-_FILTER = re.compile(r"筛选|过滤|排除|仅|只[算计取]|去重|忽略|不含|平均|四舍五入|换算|"
+_FILTER = re.compile(r"筛选|过滤|排除|仅|只统计|只[算计取]|去重|忽略|不含|平均|四舍五入|换算|条件|大于|小于|且|同时满足|[<>=]|"
                      r"\b(?:where|only|exclude|filter|round|distinct|average)\b", re.I)
+_EQUALITY = re.compile(
+    r"(?:筛选|过滤出|仅保留|只统计|\bwhere\b)\s*[`“\"]?([\w-]+?)[`”\"]?\s*(?:等于|为|==?|\bis\b)\s*"
+    r"(?:[`“\"']([\w.-]+)[`”\"']|([\w.-]+?))\s*(?:的(?:记录|行|数据))?\s*(?=[，,。;；]|$)", re.I)
 _NUMBER = re.compile(r"[+-]?\d{1,24}(?:\.\d{1,12})?")
 
 
-def _table(body, key, value, *, output=False):
+def _table(body, key, value, *, output=False, condition=None):
     """Return None for unsupported input, never infer a zero from missing data."""
     rows = csv.DictReader(io.StringIO(body.lstrip("\ufeff")), strict=True)
     names = rows.fieldnames or []
     if names.count(key) != 1 or names.count(value) != 1:
         return None
+    if condition and names.count(condition[0]) != 1:
+        return None
     result = {}
     with localcontext() as ctx:
         ctx.prec = 50
         for row in rows:
+            if condition:
+                column, wanted = condition
+                if row[column] is None or None in row:
+                    return None
+                if row[column] != wanted:
+                    continue
             k, n = row[key], (row[value] or "").strip()
             if not k or not _NUMBER.fullmatch(n) or None in row or (output and k in result):
                 return None
@@ -38,13 +49,14 @@ def _table(body, key, value, *, output=False):
 
 
 class GroupSum:
-    def __init__(self, sources, target, key, value, *, explicit_header=False):
+    def __init__(self, sources, target, key, value, *, explicit_header=False, condition=None):
         self.sources = sources
         self.target = target
         self.key, self.value = key, value
         self.snapshots = {}
         self.checked = self.blocked = self.corrected = 0
         self.explicit_header = explicit_header
+        self.condition = condition
 
     @classmethod
     def parse(cls, text, previous=""):
@@ -52,19 +64,27 @@ class GroupSum:
             if _FILTER.search(text) or not re.search(r"更新|重新|重算|update|recompute", text, re.I):
                 return None
             text = previous
-        if len(text) > 4096:
+        if len(text) > 4096 or re.search(r"关联|联接|\bjoin\b|\.xlsx|\.json", text, re.I):
             return None
         split = _OUTPUT.split(text)
         group = _GROUP.search(text) if len(split) == 2 else None
-        if not group or _FILTER.search(text):
+        match = _EQUALITY.search(text)
+        rest = text if not match else text[:match.start()] + text[match.end():]
+        if not group or _FILTER.search(rest):
             return None
+        condition = None
+        if match:
+            wanted = match[2] or match[3]
+            if re.search("且|或|并且|以及|不等|大于|小于|的行|的记录", wanted):
+                return None
+            condition = match[1], wanted
         sources, targets = [list(map(PurePosixPath, _FILE.findall(part))) for part in split]
         if (not 1 <= len(sources) <= 8 or len(targets) != 1 or targets[0] in sources
                 or len(set(sources)) != len(sources) or group[1] == group[2]):
             return None
         header = re.search(r"(?:表头|header)\s*[:：]?\s*[\x60'\"]?" + re.escape(group[1])
                            + r"\s*,\s*" + re.escape(group[2]) + r"(?![\w-])", text, re.I)
-        return cls(set(sources), targets[0], *group.groups(), explicit_header=bool(header))
+        return cls(set(sources), targets[0], *group.groups(), explicit_header=bool(header), condition=condition)
 
     def totals(self):
         if self.snapshots.keys() != self.sources:
@@ -82,12 +102,21 @@ class GroupSum:
         if path not in self.sources:
             return data
         self.snapshots.pop(path, None)
-        if (data.get("truncated") or data.get("notice") or data.get("startLine") != 1
-                or data.get("size", 0) > files.MAX_READ_BYTES):
+        if data.get("startLine") != 1 or data.get("totalLines") == -1:
             return data
-        body = "\n".join(line.partition("| ")[2] for line in data["content"].split("\n"))
+        if data.get("truncated") or data.get("size", 0) > files.MAX_READ_BYTES:
+            # The read tool pages text. Compute independently over the bounded full input.
+            with files.resolve_in_workspace(identity.workspace_id(), str(path)).open("rb") as src:
+                raw = src.read(online_table.MAX_BYTES + 1)
+            if len(raw) > online_table.MAX_BYTES:
+                raise ValueError("CSV 超过 2 MiB，请拆分后统计")
+            full = online_table.parse(raw, "csv")
+            data = {**data, "rowCount": full["rowCount"]}
+            body = raw.decode("utf-8")
+        else:
+            body = "\n".join(line.partition("| ")[2] for line in data["content"].split("\n"))
         try:
-            part = _table(body, self.key, self.value)
+            part = _table(body, self.key, self.value, condition=self.condition)
         except csv.Error:
             return data
         if part is None:
@@ -105,7 +134,7 @@ class GroupSum:
         uid = identity.workspace_id()
         for path, (body, _) in self.snapshots.copy().items():
             with files.resolve_in_workspace(uid, str(path)).open('rb') as src:
-                if src.read(files.MAX_READ_BYTES + 1) != body.encode():
+                if src.read(online_table.MAX_BYTES + 1) != body.encode():
                     raise ValueError("源表已变化，请重新读取再汇总。")
         self.checked += 1
         try:
@@ -141,7 +170,7 @@ class GroupSum:
         original = {t.name: t.coroutine for t in tools if t.name in {"read", "write", "edit"}}
 
         async def read(**kwargs):
-            return self.observe(await original["read"](**kwargs))
+            return await asyncio.to_thread(self.observe, await original["read"](**kwargs))
 
         async def write(path, content):
             if PurePosixPath(path.strip()) == self.target:

@@ -25,12 +25,13 @@ def load_tools(group: Literal["files", "web", "state", "skills", "all"] = "all")
 _FILES = "read glob grep"
 _EDIT = _FILES + " write edit present_files"
 _CATALOG = {
-    "files": set((_EDIT + " exec").split()),
+    "files": set((_EDIT + " exec analyze_table").split()),
     "web": {"webSearch", "fetchWeb", "exec"},
     "state": {"todo", "conversation_search", "userMemory", "project_search"},
     "skills": {"list_skills", "get_skill", "save_skill"},
 }
 _GROUPS = (
+    ("analyze_table", r"表格|分组|关联|透视表|工作表|数据分析|\b(?:csv|xlsx|excel|spreadsheet)\b"),
     (_FILES, r"@|[\w-]\.[a-z][a-z0-9]{0,9}(?![a-z0-9])|路径|文件|附件|目录|工作区|查找|读取|那份|表格|"
              r"\b(files?|workspace|folder|directory|read|find|search|attachments?)\b"),
     (_EDIT, r"新建|生成|保存|导出|创建|交付|写入|写到|写成|写进|放到|放在|调到|另存|落盘|备份|修改|改为|改成|替换|编辑|更新|合并|"

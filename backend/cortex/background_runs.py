@@ -216,6 +216,9 @@ class Run:
             self.publish(event({"type": "RUN_ERROR", "message": "任务执行失败，请重试"}))
         finally:
             self.release_slot()
+            if self.snapshot is not None:
+                # Release private records even when a slow SSE consumer retains this Run.
+                self.snapshot = dict(self.snapshot)
             self.ended = int(time.time() * 1000)
             if not self.shutting_down or self.status in ("completed", "failed"):
                 try:

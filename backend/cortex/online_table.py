@@ -152,6 +152,13 @@ def _statistics(name, rows):
     return result
 
 
+class Snapshot(dict):
+    """Only the bounded preview is serializable. Records live in the current run only."""
+    def __init__(self, preview, records):
+        super().__init__(preview)
+        self.records = records
+
+
 def parse(data, kind, path=""):
     try:
         text = data.decode("utf-8-sig")
@@ -188,7 +195,7 @@ def parse(data, kind, path=""):
         result = dict(rowCount=len(rows), columnCount=len(columns), columns=stats, rows=sample, clipped=clipped,
                       sampleCount=len(sample), digest=hashlib.sha256(data).hexdigest())
         json.dumps(result, ensure_ascii=False).encode("utf-8")
-        return result
+        return Snapshot(result, rows)
     except UnicodeError:
         raise SourceError("文件编码无效，请使用 UTF-8") from None
     except (csv.Error, ValueError, RecursionError):
@@ -203,5 +210,6 @@ async def read(name, settings, token, check=None):
     result = await asyncio.to_thread(parse, data, settings["kind"], settings["path"])
     if check:
         await check()
-    return dict(result, kind=settings["kind"], name=name, url=str(url.with_query(None)),
-                path=settings["path"], fetchedAt=dt.datetime.now(dt.timezone.utc).isoformat())
+    result.update(kind=settings["kind"], name=name, url=str(url.with_query(None)),
+                  path=settings["path"], fetchedAt=dt.datetime.now(dt.timezone.utc).isoformat())
+    return result
