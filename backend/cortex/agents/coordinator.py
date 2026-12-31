@@ -463,6 +463,7 @@ class PausableToolNode(ToolNode):
 async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str]:
     """Yield AG-UI SSE frames for one run, streaming live from the LangGraph agent."""
     # System prompt reads the acting user via the contextvar set by the route.
+    memory_observed_at = time.monotonic()
     settings = identity.agent_settings()
     run_input = projects.apply_settings(run_input, settings)
     identity.set_thread_id(thread_id)  # tools (approval gate) read it the same way
@@ -527,7 +528,7 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
     ref_note, skill_note, base_prompt, recent = await asyncio.gather(
         asyncio.to_thread(_file_reference_note, lc_msgs, targets, images),
         asyncio.to_thread(_skill_note, lc_msgs),
-        asyncio.to_thread(build_prompt),
+        asyncio.to_thread(build_prompt, request_text),
         asyncio.to_thread(recent_tools, identity.workspace_id(), thread_id if len(lc_msgs) > 1 else None, request_text, outputs),
     )
     llm.set_run_thinking(*resolve_thinking(
@@ -1338,8 +1339,9 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
         # Unstick any approval-gated tool still waiting (run ended/cancelled).
         approval.reject_all(identity.user_id(), thread_id)
 
-    if succeeded and not replace and settings.get("access") not in {"readonly", "files"}:
+    if (succeeded and not replace and not identity.scheduled() and not snapshot and not check.read_only
+            and "userMemory" not in check.used and settings.get("access") not in {"readonly", "files"}):
         # Best-effort automatic long-term memory: capture durable personal
         # facts into USER.md in the background (non-blocking, failures
         # logged only).
-        fire_auto_remember(uid, user_text)
+        fire_auto_remember(uid, user_text, memory_observed_at)

@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 import threading
+from functools import wraps
 
 from . import config
 from .workspace_sandbox import WorkspaceError, sanitize_user_id
@@ -167,7 +168,7 @@ _PROFILE_FILE = "USER.md"
 PROFILE_MAX_KEY = 20
 PROFILE_MAX_VALUE = 200
 PROFILE_MAX_BYTES = 64 * 1024
-_ROW_RE = re.compile(r"^\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*$")
+_ROW_RE = re.compile(r"^\|\s*([^|]+?)\s*\|\s*((?:\\\||[^|])+?)\s*\|\s*$")
 
 
 def _profile_path(user_id: str) -> Path:
@@ -190,7 +191,7 @@ def parse_facts(text: str) -> list[dict]:
         k, v = m.group(1).strip(), m.group(2).strip()
         if not k or k == "项目" or re.fullmatch(r"-+", k):
             continue
-        out.append({"key": k, "value": v})
+        out.append({"key": k, "value": v.replace("\\|", "|")})
     return out
 
 
@@ -224,7 +225,7 @@ def _foreign_lines(content: str, exists: bool) -> list[str]:
 
 
 def _render(facts, foreign) -> str:
-    rows = "\n".join(f"| {f['key']} | {f['value']} |" for f in facts)
+    rows = "\n".join("| {} | {} |".format(f["key"], f["value"].replace("|", "\\|")) for f in facts)
     out = _profile_header() + (rows + "\n" if rows else "")
     if foreign:
         out += "\n".join(foreign) + "\n"
@@ -238,6 +239,38 @@ def _assert_fact_key(key: str) -> str:
     return k
 
 
+# A delayed extraction must never undo a more recent correction or deletion.
+# Only in-flight extractions need a fence. USER.md remains the single durable store.
+_profile_lock = threading.RLock()
+_profile_edits = {}
+_ALIASES = {"昵称": "称呼", "叫法": "称呼", "回复语言": "语言", "回答语言": "语言",
+            "所在城市": "居住地", "居住城市": "居住地", "居住地点": "居住地"}
+
+
+def fact_key(key):
+    return _ALIASES.get(key, key)
+
+
+def _profile_mutation(fn):
+    @wraps(fn)
+    def guarded(user_id, key, *args, observed_at=None, **kwargs):
+        with _profile_lock:
+            canonical = fact_key(_assert_fact_key(key))
+            stamp = (user_id, canonical)
+            now = time.monotonic()
+            if observed_at is not None and (now - observed_at > 90 or _profile_edits.get(stamp, 0) > observed_at):
+                return {"key": canonical, "changed": False}
+            result = fn(user_id, canonical, *args, **kwargs)
+            _profile_edits[stamp] = now if observed_at is None else observed_at
+            if len(_profile_edits) > 512:
+                for item, ts in list(_profile_edits.items()):
+                    if now - ts > 90:
+                        _profile_edits.pop(item)
+            return result
+    return guarded
+
+
+@_profile_mutation
 def save_fact(user_id: str, key: str, value: str, replace: bool = True) -> dict:
     k = _assert_fact_key(key)
     v = (value or "").strip()
@@ -246,30 +279,33 @@ def save_fact(user_id: str, key: str, value: str, replace: bool = True) -> dict:
     if len(v) > PROFILE_MAX_VALUE:
         raise ValueError(f"value 过长（>{PROFILE_MAX_VALUE} 字）")
     cur = read_profile(user_id)
-    existing = next((f for f in cur["facts"] if f["key"] == k), None)
+    existing = next((f for f in cur["facts"] if fact_key(f["key"]) == k), None)
     if existing and existing["value"] == v:
         return {"key": k, "value": v, "changed": False, "content": cur["content"]}
     if existing and not replace:
         return {"key": k, "value": existing["value"], "changed": False, "content": cur["content"]}
     foreign = _foreign_lines(cur["content"], cur["exists"])
-    facts = [f for f in cur["facts"] if f["key"] != k]
-    row = {"key": k, "value": v.replace("|", "\\|").replace("\n", " ")}
+    facts = [f for f in cur["facts"] if fact_key(f["key"]) != k]
+    row = {"key": k, "value": v.replace("\n", " ").replace("\r", " ")}
     if existing:
         facts.insert(0, row)
     else:
         facts.append(row)
     content = _render(facts, foreign)
+    if len(content.encode()) > PROFILE_MAX_BYTES:
+        raise ValueError("长期记忆已满，请先整理 USER.md")
     _atomic_write_text(_profile_path(user_id), content)
     return {"key": k, "value": v, "changed": True, "content": content}
 
 
+@_profile_mutation
 def delete_fact(user_id: str, key: str) -> dict:
     k = _assert_fact_key(key)
     cur = read_profile(user_id)
-    if not any(f["key"] == k for f in cur["facts"]):
+    if not any(fact_key(f["key"]) == k for f in cur["facts"]):
         return {"key": k, "changed": False, "content": cur["content"]}
     foreign = _foreign_lines(cur["content"], cur["exists"])
-    facts = [f for f in cur["facts"] if f["key"] != k]
+    facts = [f for f in cur["facts"] if fact_key(f["key"]) != k]
     content = _render(facts, foreign)
     _atomic_write_text(_profile_path(user_id), content)
     return {"key": k, "changed": True, "content": content}
@@ -283,6 +319,30 @@ def read_facts_sync(user_id: str) -> list[dict]:
         return parse_facts(p.read_text(encoding="utf8"))
     except Exception:
         return []
+
+
+def recall_facts(user_id, query="", *, budget=1200):
+    """Prioritize direct key matches, then stable preferences and topical overlap."""
+    query = query.casefold()[:4000]
+    if re.search(r"不要(?:使用|参考|调用)(?:长期)?记忆|忽略(?:我的)?(?:长期)?记忆|without memory", query):
+        return []
+    terms = set(re.findall(r"(?=([\u4e00-\u9fff]{2}))", query[:600]))
+    terms.update(re.findall(r"[a-z0-9_-]{2,}", query[:600]))
+
+    def score(item):
+        key = fact_key(item["key"]).casefold()
+        text = (key + " " + item["value"]).casefold()
+        return (key in query, key in {"称呼", "时区", "语言", "偏好", "回复风格"},
+                sum(term in text for term in terms))
+    result = []
+    for fact in sorted(read_facts_sync(user_id), key=score, reverse=True):
+        size = len(fact["key"]) + len(fact["value"]) + 2
+        if size <= budget:
+            budget -= size
+            result.append(fact)
+        if len(result) >= 16:
+            break
+    return result
 
 
 # ── Conversation history (conversations.jsonl) ──────────────────────────────

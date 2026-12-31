@@ -47,7 +47,7 @@ def chat(monkeypatch):
             yield dict(event="on_chat_model_end", metadata=metadata,
                        data={"output": AIMessage(content=text)})
 
-    monkeypatch.setattr(coordinator, "build_prompt", lambda: "test")
+    monkeypatch.setattr(coordinator, "build_prompt", lambda *_: "test")
     monkeypatch.setattr(coordinator, "_skill_note", lambda *_: "")
     monkeypatch.setattr(coordinator, "fire_auto_remember", lambda *_: None)
     monkeypatch.setattr(coordinator.llm, "main_model", lambda: None)

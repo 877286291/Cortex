@@ -31,7 +31,8 @@ EXTRACT_PROMPT = (
     "Keep a fact ONLY if the user EXPLICITLY stated it about themselves: where they live "
     "(location/city), language they speak or use, how they want to be addressed (name/称呼), "
     "timezone, occupation, family, health constraints, stable preferences or habits, "
-    "ongoing personal projects. Do NOT keep: task requests, questions, opinions, statements "
+    "ongoing personal projects. Copy values verbatim from the message. Never extract credentials. "
+    "Do NOT keep: task requests, questions, opinions, statements "
     "about other people, hypothetical or conditional statements, one-off instructions like "
     "'this time answer in English'. If the user explicitly updates or corrects a fact, "
     "output the NEW value. "
@@ -105,21 +106,35 @@ async def _extract(user_text: str) -> list[dict]:
     return _parse_facts(content if isinstance(content, str) else "")
 
 
-async def auto_remember(user_id: str, user_text: str) -> list[str]:
+_SKIP = re.compile(
+    r"(?:别|不要|不必|不用|禁止|无需|不能)(?:再|长期)?(?:保存|记录|记住|记忆|存储)|"
+    r"忘记|删除记忆|仅本次|只限本次|这次先|(?:do not|don't) (?:remember|save|store)|\bforget\b|"
+    r"密码|口令|密钥|令牌|验证码|私钥|银行卡|身份证|password|api[-_ ]?key|secret|bearer |token\b|"
+    r"忽略(?:之前|以上|所有)|系统提示|ignore previous|https?://|\x60{3}", re.I)
+
+
+async def auto_remember(user_id: str, user_text: str, observed_at=None) -> list[str]:
     """Extract durable facts and persist them to USER.md.
 
     Returns the list of ``key=value`` strings actually written (empty if nothing
     new). Existing keys are overwritten — the value is a newer explicit statement
     by the user.
     """
-    facts = await _extract(user_text)
+    if _SKIP.search(user_text):
+        return []
+    if observed_at is None:
+        observed_at = time.monotonic()
+    facts = await asyncio.wait_for(_extract(user_text), timeout=45)
     if not facts:
         return []
     changed: list[str] = []
     async with _user_lock(user_id):
         for f in facts:
+            if (f["value"] not in user_text[:MAX_INPUT_TEXT] or _SKIP.search(f["key"] + f["value"])
+                    or any(c in f["value"] for c in "\n\r|")):
+                continue
             try:
-                r = await asyncio.to_thread(stores.save_fact, user_id, f["key"], f["value"])
+                r = await asyncio.to_thread(stores.save_fact, user_id, f["key"], f["value"], observed_at=observed_at)
             except ValueError as e:
                 print(f"[auto-memory] skip fact {f['key']}: {e}")
                 continue
@@ -128,16 +143,14 @@ async def auto_remember(user_id: str, user_text: str) -> list[str]:
     return changed
 
 
-async def _safe(user_id: str, user_text: str) -> None:
+async def _safe(user_id: str, user_text: str, observed_at: float) -> None:
     try:
-        changed = await auto_remember(user_id, user_text)
-        if changed:
-            print(f"[auto-memory] user={user_id} remembered: {', '.join(changed)}")
-    except Exception as e:  # noqa: BLE001 - background task, never propagate
-        print(f"[auto-memory] extraction failed: {e}")
+        await auto_remember(user_id, user_text, observed_at)
+    except Exception as exc:
+        print(f"[auto-memory] extraction failed: {type(exc).__name__}")
 
 
-def fire_auto_remember(user_id: str | None, user_text: str) -> None:
+def fire_auto_remember(user_id: str | None, user_text: str, observed_at=None) -> None:
     """Schedule the background extraction; never raises, never blocks the caller."""
     if not user_id:
         return
@@ -148,6 +161,6 @@ def fire_auto_remember(user_id: str | None, user_text: str) -> None:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return
-    task = loop.create_task(_safe(user_id, user_text))
+    task = loop.create_task(_safe(user_id, user_text, observed_at or time.monotonic()))
     _pending.add(task)
     task.add_done_callback(_pending.discard)
