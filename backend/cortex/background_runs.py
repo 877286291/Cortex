@@ -21,6 +21,10 @@ slots = asyncio.Semaphore(config.TASK_CONCURRENCY)
 _current = contextvars.ContextVar("current_run", default=None)
 
 
+def current_run():
+    return _current.get()
+
+
 def connected_data():
     run = _current.get()
     return run.snapshot if run else None
@@ -68,10 +72,31 @@ class Run:
     connector_id: str | None = None
     snapshot: dict | None = field(default=None, repr=False)
 
+    recovery: dict | None = field(default=None, repr=False)
+    original: dict | None = field(default=None, repr=False)
+    restarts: int = 0
+
+    def disable_recovery(self):
+        # Synchronous commit before dispatch, including parallel sibling calls.
+        if self.recovery is not None:
+            task_store.save(self.uid, self.summary())
+            self.recovery = None
+        self.original = None
+
+    def save_progress(self, progress):
+        if not self.original or not progress or self.stopping or self.restarts >= 2:
+            return
+        payload = dict(name=identity.user_name(), body=self.original, progress=progress, restarts=self.restarts)
+        if len(json.dumps(payload, ensure_ascii=False).encode()) > 512 * 1024:
+            return
+        self.recovery = payload
+        self.persist()
+
     def control(self, action):
         if self.stopping or self.ended or self.status not in ("queued", "running", "pausing", "paused", "waiting"):
             raise ValueError("任务已结束")
         if action == "stop":
+            self.disable_recovery()
             self.mark("请求停止")
             self.stop()
             return
@@ -90,8 +115,10 @@ class Run:
         self.persist()
 
     def persist(self):
-        save = task_store.save if self.dispatched else task_store.save_queued
-        save(self.uid, self.summary())
+        if self.dispatched:
+            task_store.save(self.uid, self.summary(), self.recovery)
+        else:
+            task_store.save_queued(self.uid, self.summary())
 
     async def checkpoint(self):
         # Parallel tools share one permit. Reacquire it once for the whole run.
@@ -185,9 +212,9 @@ class Run:
             self.dispatched = True
             self.status = "running"
             self.mark("开始执行")
-            # Commit dispatch before invoking the agent. Only queued requests
-            # are ever eligible for automatic replay.
-            task_store.save(self.uid, self.summary())
+            if not self.schedule_id and not self.replacing:
+                self.original = body
+            self.persist()
             if self.connector_id:
                 project = (identity.project() or {}).get("id")
                 self.mark("读取外部数据源")
@@ -198,12 +225,12 @@ class Run:
                     self.mark(f"已读取 {self.snapshot['repository']} 最近更新的 {self.snapshot['updated']} 条议题")
                 await self.checkpoint()
                 await asyncio.to_thread(connectors.lookup, self.uid, self.connector_id, project)
-                task_store.save(self.uid, self.summary())
+                self.persist()
             async for chunk in source(self.thread, self.run_id, body):
                 last = self.timeline[-1]
                 self.publish(chunk)
                 if self.timeline[-1] is not last:
-                    task_store.save(self.uid, self.summary())
+                    self.persist()
             if self.status not in ("completed", "failed", "cancelled"):
                 raise RuntimeError("missing terminal event")
         except connectors.SourceError as exc:
@@ -216,6 +243,7 @@ class Run:
             self.publish(event({"type": "RUN_ERROR", "message": "任务执行失败，请重试"}))
         finally:
             self.release_slot()
+            self.original = self.recovery = None
             if self.snapshot is not None:
                 # Release private records even when a slow SSE consumer retains this Run.
                 self.snapshot = dict(self.snapshot)
@@ -252,7 +280,7 @@ class Run:
                 yield ": keepalive\n\n"
 
 
-def start(uid: str, thread: str, run_id: str, body: dict, source, restored=None, fresh=False) -> Run:
+def start(uid: str, thread: str, run_id: str, body: dict, source, restored=None, fresh=False, recovery=None) -> Run:
     key = (uid, thread)
     if key in active:
         raise ValueError("该会话已有任务正在执行")
@@ -266,6 +294,10 @@ def start(uid: str, thread: str, run_id: str, body: dict, source, restored=None,
         run.title = restored["title"]
         run.started = restored["startedAt"]
         run.timeline = restored["timeline"]
+        if recovery:
+            run.restarts = recovery.get("restarts", 0) + 1
+            run.recovery = dict(recovery, restarts=run.restarts)
+            run.mark("服务重启，检查上次只读进度")
         if restored["status"] == "paused":
             run.pausing = True
             run.status = "paused"
@@ -299,7 +331,7 @@ def dispatch(queued, source, fresh=False):
         context = contextvars.Context()
         context.run(identity.set_identity, uid, request["name"], True)
         context.run(start, uid, summary["threadId"], summary["runId"],
-                    request["body"], source, summary, fresh)
+                    request["body"], source, summary, fresh, request if request.get("progress") else None)
 
 
 async def poll_schedules(source):

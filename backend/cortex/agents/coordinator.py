@@ -48,6 +48,7 @@ from .tool_context import research_note, routed_model, web_scope
 from .tool_results import model_messages
 from .task_review import TaskReview
 from .execution_plan import ExecutionPlan
+from . import resume
 from .turn_check import TurnCheck, recent_tools, scoped_tools
 
 PROTO_VERSION = "1.0"
@@ -449,6 +450,14 @@ def _useful_pages(pages, request, answer):
 class PausableToolNode(ToolNode):
     async def ainvoke(self, input, config=None, **kwargs):
         await background_runs.checkpoint()
+        job = background_runs.current_run()
+        if job and job.original is not None:
+            # Unknown envelope types fail closed, before any tool can mutate the workspace.
+            calls = input if isinstance(input, list) else []
+            if isinstance(input, dict) and input.get("__type") == "tool_call_with_context":
+                calls = [input.get("tool_call")]
+            if not calls or not all(isinstance(c, dict) and c.get("name") in resume.SAFE for c in calls):
+                job.disable_recovery()
         # LangGraph v2 dispatches siblings separately but gives them the same step.
         step = (config or {}).get("metadata", {}).get("langgraph_step")
         if step is None:
@@ -724,7 +733,30 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
 
     rules = instructions.Instructions(request_text, targets, requirements=review.output)
 
+    job = background_runs.current_run()
+    if job and (images or skill_note or derived or calculation or rounded or snapshot):
+        job.disable_recovery()
+    resumed = []
+    if job and job.recovery:
+        resumed = await asyncio.to_thread(resume.restore, job.recovery["progress"], {t.name for t in available})
+        if not resumed:
+            job.mark("资料或权限变化，重新检查只读步骤")
+            job.disable_recovery()
+        else:
+            job.mark("已恢复上次只读进度")
+            for msg in resumed:
+                if isinstance(msg, ToolMessage):
+                    data = json.loads(msg.content)
+                    if msg.name == "read":
+                        plan.reads.add(data["path"])
+                    if msg.name == "analyze_table" and plan.table_matches(data):
+                        plan.analysis = data
+                    check.observe(msg.name, data, False)
+                    plan.observe(msg.name, data, False)
+
     async def prompt(state):
+        if job and job.original is not None and len(state["messages"]) > len(compacted):
+            job.save_progress(resume.capture(state["messages"][len(compacted):]))
         await background_runs.checkpoint()
         messages = await asyncio.to_thread(rules.apply, model_messages(state, pages, request_text))
         if note := plan.note():
@@ -850,6 +882,8 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
             md["formatNormalized"] = answer_format.changed
             md["formatRetry"] = state.get("format_retry", False)
         md["recoveredDeliveries"] = state.get("recovered_deliveries", [])
+        if resumed:
+            md["resumedTools"] = sum(isinstance(msg, ToolMessage) for msg in resumed)
         md["operationRetry"] = state.get("operation_retry", False)
         if calculation and calculation.checked:
             review.criteria.add("groupSum")
@@ -871,7 +905,7 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
         # tool result, captured from the events below). If the model ends the
         # pass with an empty answer, the nudge pass continues from EXACTLY
         # this state — it keeps every file the agent already read.
-        run_msgs: list[BaseMessage] = list(compacted)
+        run_msgs: list[BaseMessage] = [*compacted, *resumed]
 
         stream = AnswerStream()
 
@@ -900,7 +934,7 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
                 raise IncompleteAnswer("模型输出中断，未收到完整回答，请重新生成。")
 
         async def _run_passes():
-            async for ev in _pass(compacted):
+            async for ev in _pass(list(run_msgs)):
                 yield ev
             if not cancel_flag[0] and state.get("continuation"):
                 model.final_only = True
@@ -1300,6 +1334,8 @@ async def run(thread_id: str, run_id: str, run_input: dict) -> AsyncIterator[str
         uid = identity.workspace_id()
         message_id, user_text, question_number = user_turn(run_input)
         replace = bool(run_input.get("regenerate"))
+        if job:
+            job.disable_recovery()
         await record_turn(uid, thread_id, user_text, state["final_text"],
                           reasoning="".join(state["reasoning_parts"]) or None,
                           reasoning_started_at=state["reasoning_first_at"],

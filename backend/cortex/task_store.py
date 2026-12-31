@@ -1,4 +1,4 @@
-"""SQLite journal for the single Cortex worker. Keep request bodies only until dispatch."""
+"""SQLite journal for the single Cortex worker. Keep only queued jobs and bounded read-only checkpoints resumable."""
 import json
 import sqlite3
 import time
@@ -46,8 +46,16 @@ def initialize():
         for uid, thread, run, summary, request in db.execute(
                 "SELECT uid,thread,run,summary,request FROM jobs WHERE finished IS NULL ORDER BY submitted").fetchall():
             data = json.loads(summary)
+            saved = json.loads(request) if request else {}
+            if saved.get("progress") and saved.get("restarts", 0) >= 2:
+                request, saved = None, {}
+            if saved.get("progress") and data["status"] in ("running", "queued", "paused", "pausing"):
+                data["status"] = "paused" if data["status"] in ("paused", "pausing") else "queued"
+                saved["body"]["autoApprove"] = False
+                queued.append((uid, data, saved))
+                continue
             if request and data["status"] in ("queued", "paused"):
-                queued.append((uid, data, json.loads(request)))
+                queued.append((uid, data, saved))
                 continue
             # An in-flight tool may have committed its effects before a crash.
             ended = int(time.time() * 1000)
@@ -91,13 +99,14 @@ def save_queued(uid, summary):
             raise RuntimeError("任务已开始执行")
 
 
-def save(uid, summary):
+def save(uid, summary, checkpoint=None):
     with connection() as db:
         finished = summary["endedAt"]
         unread = int(summary["status"] in ("completed", "failed", "interrupted"))
-        cursor = db.execute("""UPDATE jobs SET summary=?,request=NULL,finished=?,unread=?
+        request = json.dumps(checkpoint, ensure_ascii=False) if checkpoint and not finished else None
+        cursor = db.execute("""UPDATE jobs SET summary=?,request=?,finished=?,unread=?
                              WHERE uid=? AND thread=? AND run=? AND finished IS NULL""",
-                            (json.dumps(summary), finished, unread, uid, summary["threadId"], summary["runId"]))
+                            (json.dumps(summary), request, finished, unread, uid, summary["threadId"], summary["runId"]))
         if cursor.rowcount != 1:
             raise RuntimeError("任务已失效")
         if finished and summary["status"] == "completed":

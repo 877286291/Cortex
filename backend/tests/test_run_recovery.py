@@ -474,3 +474,88 @@ def test_regenerate_middle_answer_keeps_later_turns_on_attach_and_restart(chat, 
         assert await replay_text() == expected
 
     asyncio.run(asyncio.wait_for(scenario(), 6))
+
+
+def test_restart_continues_at_next_model_round_without_replaying_read(monkeypatch):
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+    from langchain_core.messages import ToolMessage
+    started = asyncio.Event()
+    calls = []
+
+    class Model(FakeMessagesListChatModel):
+        def bind_tools(self, *args, **kwargs):
+            return self
+
+        async def _agenerate(self, messages, *args, **kwargs):
+            calls.append(messages[-1])
+            if len(calls) == 2:
+                started.set()
+                await asyncio.Event().wait()
+            return await super()._agenerate(messages, *args, **kwargs)
+
+    model = Model(responses=[AIMessage(content="", tool_calls=[
+        {"name": "read", "args": {"path": "value.txt"}, "id": "r"}]), AIMessage(content="42")])
+    monkeypatch.setattr(coordinator.llm, "main_model", lambda: model)
+    monkeypatch.setattr(coordinator, "fire_auto_remember", lambda *_: None)
+    root = config.WORKSPACE_BASE / "alice"
+    root.mkdir(parents=True)
+    (root / "value.txt").write_text("private-marker 42")
+
+    async def scenario():
+        identity.set_identity("alice", "Alice", True)
+        body = {"messages": [{"role": "user", "content": "读取 value.txt 中的数字"}], "autoApprove": True}
+        async with runs.scheduler(coordinator.run):
+            job = runs.start("alice", "resume", "a", body, coordinator.run)
+            await started.wait()
+            assert job.recovery, (job.original, job.timeline)
+        with task_store.connection() as db:
+            request = db.execute("SELECT request FROM jobs").fetchone()[0]
+            assert request and "private-marker" not in request
+        async with runs.scheduler(coordinator.run):
+            restored = runs.active["alice", "resume"]
+            await restored.worker
+            assert restored.status == "completed"
+            assert len(calls) == 3 and isinstance(calls[-1], ToolMessage)
+            assert "private-marker" in calls[-1].content
+            assert not any('"type": "TOOL_CALL_START"' in chunk for chunk in restored.chunks)
+            assert not any('"autoApprove": true' in chunk for chunk in restored.chunks)
+        assert len(stores.thread_turns("alice", "resume")) == 2
+        with task_store.connection() as db:
+            assert db.execute("SELECT request FROM jobs").fetchone()[0] is None
+    asyncio.run(asyncio.wait_for(scenario(), 8))
+
+
+def test_recovery_invalidated_before_mutation(monkeypatch, tmp_path):
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+    from cortex import files
+    observed = []
+
+    class Model(FakeMessagesListChatModel):
+        def bind_tools(self, *args, **kwargs):
+            return self
+
+    model = Model(responses=[AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": name}])
+                             for name, args in [("calculator", {"expression": "3+4"}),
+                                                ("write", {"path": "out.txt", "content": "7"})]]
+                            + [AIMessage(content="saved")])
+    monkeypatch.setattr(config, "ARTIFACT_DB", tmp_path / "art.db")
+    monkeypatch.setattr(coordinator.llm, "main_model", lambda: model)
+    monkeypatch.setattr(coordinator, "fire_auto_remember", lambda *_: None)
+    original = files.write_text_file
+
+    def checked(*args, **kwargs):
+        with task_store.connection() as db:
+            observed.append(db.execute("SELECT request FROM jobs").fetchone()[0])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(files, "write_text_file", checked)
+
+    async def scenario():
+        identity.set_identity("alice", "Alice", True)
+        async with runs.scheduler(coordinator.run):
+            job = runs.start("alice", "once", "a", {"messages": [
+                {"role": "user", "content": "计算 3+4 写入 out.txt"}]}, coordinator.run)
+            await job.worker
+            assert observed == [None] and job.status == "completed"
+
+    asyncio.run(asyncio.wait_for(scenario(), 6))
