@@ -70,6 +70,25 @@ def matches_file(raw, content):
     return False
 
 
+def _numeric_answer(answer, expression):
+    """Normalize only an exact numeric reply or the identical equation with presentation markup."""
+    text = answer.strip().rstrip("。").strip()
+    def unwrap(value):
+        for marker in ("**", "__", "\x60"):
+            if value.startswith(marker) and value.endswith(marker):
+                return value[len(marker):-len(marker)].strip()
+        return value
+
+    text = unwrap(text)
+    if text.count("=") == 1:
+        lhs, rhs = text.split("=")
+        lhs = unwrap(lhs.strip()).replace("×", "*").replace("÷", "/")
+        if re.sub(r"\s+", "", lhs) != re.sub(r"\s+", "", expression):
+            return None
+        text = unwrap(rhs.strip())
+    return text if re.fullmatch(r"-?\d+(?:\.\d+)?", text) else None
+
+
 def receipt(answer, evidence, *, expected_files=None, expression=None, conflicts=(), error=False):
     writes = {e["path"] for e in evidence if e["ok"] and e["tool"] in ("write", "edit")}
     issues = []
@@ -78,8 +97,12 @@ def receipt(answer, evidence, *, expected_files=None, expression=None, conflicts
         verified = raw in writes and matches_file(raw, content)
         checks.append({"path": raw, "verified": verified})
     if expression:
-        verified = any(e["ok"] and e["tool"] == "calculator" and e.get("expression") == expression
-                       and e.get("result") == answer.strip() for e in evidence)
+        number = _numeric_answer(answer, expression)
+        verified = number is not None and any(
+            e["ok"] and e["tool"] == "calculator" and e.get("expression") == expression
+            and e.get("result") == number for e in evidence)
+        if verified:
+            answer = number
         checks.append({"expression": expression, "verified": verified})
     if conflicts:
         issues.append("文件并发冲突，需重新读取后串行处理")

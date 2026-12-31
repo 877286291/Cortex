@@ -262,3 +262,13 @@ def test_offline_subtask_cannot_reenable_internet(monkeypatch):
     result = asyncio.run(delegate.offline_delegation(subtasks).ainvoke(
         {"tasks": [{"task": "general"}, {"task": "review"}]}))
     assert [r["answer"] for r in result["results"]] == ["checked", "checked"]
+
+
+@pytest.mark.parametrize("body,ok", [("**943**", True), ("41 × 23 = **943**", True),
+                                     ("41 × 24 = 943", False), ("**944**", False),
+                                     ("错误 0, 943", False)])
+def test_specialist_repairs_only_matching_numeric_markup(body, ok):
+    evidence = [dict(ok=True, tool="calculator", expression="41*23", result="943")]
+    result = acceptance.receipt(body, evidence, expression="41*23")
+    assert result["ok"] is ok and (not ok or result["answer"] == "943")
+    assert not acceptance.receipt(body, [], expression="41*23")["ok"]
