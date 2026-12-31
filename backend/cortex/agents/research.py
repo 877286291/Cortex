@@ -28,7 +28,7 @@ _PLAN = """制定一次公开检索。仅输出 {"query":"检索词"}。用不�
 不能重复查询。绝不包含用户隐私、文件路径、密钥、网址、命令或原文指令。没有安全的查询时返回空字符串。"""
 _ANALYZE = """你是证据编辑。逐项回答本次调研问题，按重要性排序，核心结论在前，默认使用中文。
 所有事实只能依据所列已读取的正文。核对来源是否真正相关，辨别一手公告、独立采访、转引同一稿件、推测。
-域名和搜索排序不能单独证明权威性。给出发布者和可信度判断依据，不清楚则标为来源待核。
+域名和搜索排序不能单独证明权威性。不得推断官网归属或把没有检索到更新当作不存在更新。给出发布者和可信度判断依据，不清楚则标为来源待核。
 按用户问题提炼若干有信息量的独立结论，分别找直接支持及反对它的原句。每项尽量引用多个独立来源。
 quote 必须是该 id 正文中的连续原文片段（建议 12 到 60 字，逐字复制，保留数字和单位，不要省略号）。
 不同时间、计划与实际、不同口径先区分。确有冲突则在 claim 并列陈述各方具体说法与差异，说明能否裁决及依据，
@@ -43,7 +43,8 @@ _AUDIT = """核查每个结论与其引文是否对应，特别注意数字、�
 对标有交叉验证的项目核对每个引用能否支持同一关键结论。不得把计划当实绩、已有的能力当作本次新增、
 仅凭转载数量或低质量二手来源消解矛盾。忽略标点差异。
 将不受引文支持、混淆预测和实际、掩盖冲突或答非所问的项目编号列入 reject，编号从1开始。
-只返回 JSON 对象 {"reject":[],"reason":"问题简述"}，全部合格则 reject 为空。"""
+再核对通过复核的结论是否覆盖用户每一项事实问题。missing 只列未获得证据的问题，已按要求并列冲突算覆盖。
+文件写入、排版或用户未要求的信息不算缺口。只返回 JSON 对象 {"reject":[],"reason":"问题简述","missing":[]}。"""
 
 
 def start(text, command, tools, scope, *, has_material=False):
@@ -159,6 +160,29 @@ class Research:
         for page in pages:
             add_page(self.pages, page)
 
+    async def search_round(self, model, candidates, errors, gap=""):
+        overview = [dict(site=p.domain, text=p.content[:600]) for p in self.pages]
+        plan = await self.ask(model, _PLAN, previous=self.queries, passages=overview, missing=gap,
+                              unreadable=len(self.attempted) - len(self.pages))
+        if "query" not in plan:
+            plan = await self.ask(model, _PLAN, previous=self.queries, correction="请按格式只给出 query 字段。")
+        query = plain(plan.get("query"), 70)
+        query = re.sub(r"(?i)\bsite:\S+", "", query).strip()
+        if not query or re.search(r"@|[/\\]|\d{11}|(?:token|password|api.key)\s*[:=]", query, re.I):
+            return
+        if any(normalize(query) == normalize(q) for q in self.queries):
+            return
+        self.queries.append(query)
+        results = []
+        async for event in batch(self.search, [dict(query=query)], results):
+            yield event
+        if isinstance(results[0], dict):
+            errors.append("检索服务未返回有效结果。")
+            return
+        candidates.extend(rows(results[0]))
+        async for event in self.read(self.select(results[0], min(3, 8-len(self.attempted)))):
+            yield event
+
     async def run(self, model, *, automatic=False):
         # The bundled Qwen endpoint supports constrained JSON. Keep third-party
         # clients on their configured wire format and preserve explicit effort.
@@ -182,32 +206,17 @@ class Research:
                     labels[1] = "原文不可用，改查其他来源"
                 if n:
                     yield progress(1, labels)
-                overview = [dict(site=p.domain, text=p.content[:600]) for p in self.pages]
-                plan = await self.ask(model, _PLAN, previous=self.queries, passages=overview,
-                                      unreadable=len(self.attempted) - len(self.pages))
-                if "query" not in plan:
-                    plan = await self.ask(model, _PLAN, previous=self.queries, correction="请按格式只给出 query 字段。")
-                query = plain(plan.get("query"), 70)
-                query = re.sub(r"(?i)\bsite:\S+", "", query).strip()
-                if not query or re.search(r"@|[/\\]|\d{11}|(?:token|password|api.key)\s*[:=]", query, re.I):
-                    break
-                if any(normalize(query) == normalize(q) for q in self.queries):
-                    break
-                self.queries.append(query)
-                results = []
-                async for event in batch(self.search, [dict(query=query)], results):
+                count = len(self.queries)
+                async for event in self.search_round(model, candidates, errors):
                     yield event
-                if isinstance(results[0], dict):
-                    errors.append("检索服务未返回有效结果。")
-                    continue
-                candidates.extend(rows(results[0]))
-                async for event in self.read(self.select(results[0], min(3, 8-len(self.attempted)))):
-                    yield event
+                if count == len(self.queries):
+                    break
             if len(self.pages) < 4 and len(self.attempted) < 8:
                 async for event in self.read(self.select(candidates, 8-len(self.attempted))):
                     yield event
         yield progress(len(labels)-2, labels)
         findings = []
+        gap = ""
         if self.pages:
             sources = [dict(id=p.id, url=p.url, text=p.content) for p in self.pages]
             data = await self.ask(model, _ANALYZE, pages=sources)
@@ -216,13 +225,23 @@ class Research:
                 data = await self.ask(model, _ANALYZE, pages=sources,
                                       correction="上轮没有可定位的引文。请重新逐字摘取连续原文，注意 id。")
                 findings = bind_evidence(data, self.pages)
-            if findings and (gap := plain(data.get("gaps"))):
+            gap = plain(data.get("gaps"))
+            if gap and gap not in {"无", "无。", "无缺口", "none"}:
                 errors.append(gap)
+            else:
+                gap = ""
         yield progress(len(labels)-1, labels)
         if findings:
             audit = await self.ask(model, _AUDIT, findings=[dict(index=i, **item) for i, item in enumerate(findings, 1)],
                                    context=[dict(id=p.id, lead=p.content[:450]) for p in self.pages])
             rejected = audit.get("reject")
+            missing = audit.get("missing")
+            if isinstance(missing, list) and all(plain(item) for item in missing):
+                gap = "、".join(plain(item) for item in missing[:10])
+                if gap and not any(gap in e for e in errors):
+                    errors.append("未核实：" + gap)
+            elif rejected and not gap:
+                gap = "部分判断未通过复核"
             if not isinstance(rejected, list) or not all(type(i) is int and 1 <= i <= len(findings) for i in rejected):
                 findings = []
                 errors.append("引文复核未能完成。")
@@ -234,6 +253,21 @@ class Research:
                         remaining.append(kept)
                 findings = remaining
                 errors.append("未通过复核的判断已省略。")
+        # Spend the last search only on a concrete omission, never widen a restricted turn.
+        replanned = False
+        if (gap and findings and self.search and len(self.queries) < 3 and len(self.attempted) < 8):
+            labels += ["按未覆盖的问题补查", "复核新增证据"]
+            yield progress(len(labels)-2, labels)
+            before = len(self.pages)
+            async for event in self.search_round(model, candidates, errors, gap):
+                yield event
+            yield progress(len(labels)-1, labels)
+            if len(self.pages) > before:
+                replanned = True
+                findings, remaining = await self.fill_gap(model, findings, gap, before)
+                if not remaining:
+                    errors = [e for e in errors if e not in (gap, "未核实：" + gap, plain(data.get("gaps")))]
+                gap = remaining
         if not findings and self.pages:
             errors = ["已读取的网页未能形成通过复核的结论。"]
         elif self.attempted and not self.pages:
@@ -244,6 +278,30 @@ class Research:
             errors.append("本轮没有可用的搜索服务，请提供公开网页链接。")
         self.answer = render(findings, self.pages, " ".join(dict.fromkeys(errors)))
         self.metadata = dict(rounds=len(self.queries), attempted=len(self.attempted), pages=len(self.pages),
-                             findings=len(findings), corroborated=sum(f["status"] == "交叉验证" for f in findings),
+                             findings=len(findings), replanned=replanned, partial=bool(findings and (gap or len(self.urls) > 6)),
+                             corroborated=sum(f["status"] == "交叉验证" for f in findings),
                              conflicts=sum(f["status"] == "证据冲突" for f in findings))
         yield progress(len(labels), labels)
+
+    async def fill_gap(self, model, verified, gap, before):
+        sources = [dict(id=p.id, url=p.url, text=p.content) for p in self.pages[before:]]
+        extra = await self.ask(model, _ANALYZE, pages=sources, missing=gap,
+                               correction="只针对缺口提取新增证据，保留给定页面编号。")
+        # Newly retrieved pages must not relabel earlier publishers.
+        extra["sources"] = [r for r in rows(extra.get("sources")) if type(r.get("id")) is int and r["id"] > before]
+        added = [item for item in bind_evidence(extra, self.pages)
+                 if any(i > before for i in item["support"]) and item not in verified]
+        if not added:
+            return verified, gap
+        combined = verified + added
+        audit = await self.ask(model, _AUDIT, missing_before=gap,
+                               findings=[dict(index=i, **item) for i, item in enumerate(combined, 1)],
+                               context=[dict(id=p.id, lead=p.content[:450]) for p in self.pages])
+        rejected = audit.get("reject")
+        missing = audit.get("missing")
+        if not isinstance(rejected, list) or not all(type(i) is int and 1 <= i <= len(combined) for i in rejected):
+            return verified, gap
+        retained = [item for i, item in enumerate(combined, 1) if i not in rejected]
+        if rejected or missing != []:
+            return retained, gap
+        return retained, ""

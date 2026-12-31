@@ -169,7 +169,14 @@ class Run:
                 data.setdefault("metadata", {})["usage"] = self.meter.summary()
                 chunk = event(data)
             if kind == "RUN_FINISHED":
-                self.status = "cancelled" if (data.get("outcome") or {}).get("type") == "cancelled" else "completed"
+                acceptance = (data.get("metadata") or {}).get("acceptance") or {}
+                if (data.get("outcome") or {}).get("type") == "cancelled":
+                    self.status = "cancelled"
+                elif acceptance.get("status") == "incomplete":
+                    outcome = acceptance.get("outcome")
+                    self.status = outcome if outcome in task_store.INCOMPLETE else "unverified"
+                else:
+                    self.status = "completed"
             elif kind == "RUN_ERROR":
                 self.status = "failed"
                 if self.schedule_id and data.get("message"):
@@ -253,7 +260,7 @@ class Run:
                 self.meter.elapsed = self.meter.summary()["elapsedMs"]
                 self.meter.start = None
             self.ended = int(time.time() * 1000)
-            if not self.shutting_down or self.status in ("completed", "failed"):
+            if not self.shutting_down or self.status in task_store.FINISHED | {"failed"}:
                 try:
                     task_store.save(self.uid, self.summary())
                 except Exception:
@@ -279,7 +286,7 @@ class Run:
             self.publish(chunk)
             if self.timeline[-1] is not last:
                 self.persist()
-        if self.status not in ("completed", "failed", "cancelled"):
+        if self.status not in task_store.FINISHED | {"failed", "cancelled"}:
             raise RuntimeError("missing terminal event")
 
     async def stream(self, replay=False):
@@ -294,7 +301,7 @@ class Run:
                 cursor += 1
                 yield self.chunks[cursor - 1]
             if self.ended is not None:
-                if replay and self.status == "completed":
+                if replay and self.status in task_store.FINISHED:
                     for data in self.suffix:
                         yield event(data)
                 return

@@ -7,7 +7,7 @@ from langchain_core.tools import tool
 
 from .. import identity, files
 from ..agents import parallel_files
-from ..agents.instructions import before_write, validate_output
+from ..agents.instructions import before_write, deliverable, validate_output
 from .reuse import reuse
 
 
@@ -62,6 +62,8 @@ async def write(path: str, content: str) -> dict:
     if path.lower().endswith((".xlsx", ".pptx", ".docx")):
         raise ValueError("未写入，Office 文档必须使用对应格式的生成工具，不能直接写入纯文本")
     checked = await asyncio.to_thread(validate_output, path, content, writing=True)
+    if review := deliverable(path):
+        await review.inspect(path, checked)
     result = await asyncio.to_thread(parallel_files.commit, files.write_text_file, _uid(), path, checked)
     if checked != content:
         result["corrected"] = True
@@ -81,9 +83,19 @@ async def edit(path: str, old_string: str, new_string: str, replace_all: bool = 
     """
     path = parallel_files.tool_path(path)
     await asyncio.to_thread(before_write, path)
+    preview = None
+    if review := deliverable(path):
+        preview, _, _ = await asyncio.to_thread(files.preview_edit, _uid(), path, old_string, new_string, replace_all)
+        await review.inspect(path, preview)
+
+    def validate(body):
+        if preview is not None and preview != body:
+            raise ValueError("文件在验收期间发生变化，请重读后重新提交")
+        validate_output(path, body)
+
     return await asyncio.to_thread(parallel_files.commit, files.edit_text_file, _uid(), path,
                                    old_string, new_string, replace_all,
-                                   validate=lambda body: validate_output(path, body))
+                                   validate=validate)
 
 
 @tool

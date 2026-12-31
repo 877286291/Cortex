@@ -418,7 +418,8 @@ def _thread_rows(rows, thread_id):
 def record_conversation(user_id: str, thread_id=None, user_text=None, assistant_text=None,
                         reasoning=None, reasoning_started_at=None, reasoning_ended_at=None,
                         reasoning_segments=None, *, replace=False, deliveries=None,
-                        message_id=None, question_number=1, used_tools=None, regenerate_before=None) -> None:
+                        message_id=None, question_number=1, used_tools=None, regenerate_before=None,
+                        acceptance_result=None) -> None:
     user_text = _clamp(user_text or "")
     assistant_text = _clamp(assistant_text or "")
     reasoning = (reasoning or "").strip()
@@ -447,6 +448,8 @@ def record_conversation(user_id: str, thread_id=None, user_text=None, assistant_
         # one thinking card per round instead of one crammed blob.
         if reasoning_segments:
             rec["reasoningSegments"] = reasoning_segments
+        if acceptance_result:
+            rec["acceptance"] = acceptance_result
         if used_tools:
             rec["usedTools"] = sorted(used_tools)
         if deliveries:
@@ -580,6 +583,7 @@ def thread_turns(user_id: str, thread_id: str, limit: int = _REPLAY_LIMIT) -> li
                         continue
                     turns.append({"role": role, "text": text, "t": e.get("t") or 0,
                                   **({"messageId": e["messageId"]} if e.get("messageId") else {}),
+                                  **({"acceptance": e["acceptance"]} if e.get("acceptance") else {}),
                                   **({"usedTools": e["usedTools"]} if e.get("usedTools") else {}),
                                   **({"deliveries": e["deliveries"]} if e.get("deliveries") else {}),
                                   "reasoning": reasoning,

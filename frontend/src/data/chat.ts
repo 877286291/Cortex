@@ -143,6 +143,7 @@ export type ChatMessage = {
    */
   runStartedAt?: number;
   runEndedAt?: number;
+  acceptance?: import("../lib/tasks").Acceptance;
 };
 
 export type ChatThread = {

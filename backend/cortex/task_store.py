@@ -104,10 +104,14 @@ def save_queued(uid, summary):
             raise RuntimeError("任务已开始执行")
 
 
+INCOMPLETE = frozenset({"partial", "needs_input", "unverified"})
+FINISHED = INCOMPLETE | {"completed"}
+
+
 def save(uid, summary, checkpoint=None):
     with connection() as db:
         finished = summary["endedAt"]
-        unread = int(summary["status"] in ("completed", "failed", "interrupted"))
+        unread = int(summary["status"] in FINISHED | {"failed", "interrupted"})
         request = json.dumps(checkpoint, ensure_ascii=False) if checkpoint and not finished else None
         cursor = db.execute("""UPDATE jobs SET summary=?,request=?,finished=?,unread=?
                              WHERE uid=? AND thread=? AND run=? AND finished IS NULL""",
@@ -128,7 +132,7 @@ def history(uid, unread=False):
         results = []
         for summary, available in db.execute(sql, (uid,)):
             item = json.loads(summary)
-            if available and item["status"] in ("failed", "interrupted", "cancelled"):
+            if available and item["status"] in INCOMPLETE | {"failed", "interrupted", "cancelled"}:
                 item["canRetry"] = True
             results.append(item)
         return results

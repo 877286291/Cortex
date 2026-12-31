@@ -1,9 +1,10 @@
 "use client";
 
-import {Circle, CircleCheck, Clock, ChevronDown, ChevronUp} from "@gravity-ui/icons";
+import {Circle, CircleCheck, CircleExclamation, Clock, ChevronDown, ChevronUp} from "@gravity-ui/icons";
 import {memo, useState} from "react";
 
 import {chatStrings} from "../i18n/strings";
+import {taskLabels} from "../lib/tasks";
 import type {ThreadTodos} from "../lib/agui-chat";
 import type {TodoItem} from "../lib/api";
 
@@ -61,6 +62,7 @@ export function TaskPanel({info}: {info: ThreadTodos}) {
   const {key, todos} = info;
   const done = todos.filter((t) => t.status === "done").length;
   const allDone = done === todos.length;
+  const warning = info.outcome && info.outcome !== "completed" ? taskLabels[info.outcome] : null;
   const expanded = open ?? !allDone;
 
   return (
@@ -71,16 +73,17 @@ export function TaskPanel({info}: {info: ThreadTodos}) {
         onClick={() => setOpen(!expanded)}
         className="hover:bg-foreground/5 flex w-full cursor-pointer items-center gap-2 px-4 py-2.5 text-left"
       >
-        {allDone && <CircleCheck aria-hidden className="size-4 text-[var(--cortex-success)]" />}
+        {warning && <CircleExclamation aria-hidden className="size-4 text-warning-soft-foreground" />}
+        {allDone && !warning && <CircleCheck aria-hidden className="size-4 text-[var(--cortex-success)]" />}
         <span className="text-foreground text-sm font-medium">
-          {allDone ? chatStrings.taskPanel.allDone : chatStrings.taskPanel.title}
+          {warning ?? (allDone ? chatStrings.taskPanel.allDone : chatStrings.taskPanel.title)}
         </span>
         <span className="text-muted text-xs tabular-nums">
-          {done}/{todos.length}
+          {done}/{todos.length} 步
         </span>
         <span aria-hidden className="bg-border ml-auto h-1 w-20 overflow-hidden rounded-full">
           <span
-            className={`block h-full rounded-full motion-safe:transition-[width] ${allDone ? "bg-[var(--cortex-success)]" : "bg-[var(--cortex-ink)]"}`}
+            className={`block h-full rounded-full motion-safe:transition-[width] ${allDone && !warning ? "bg-[var(--cortex-success)]" : "bg-[var(--cortex-ink)]"}`}
             style={{width: `${(done / Math.max(1, todos.length)) * 100}%`}}
           />
         </span>

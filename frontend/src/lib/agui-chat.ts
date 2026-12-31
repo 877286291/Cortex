@@ -109,6 +109,7 @@ export interface LiveMessage {
    */
   runStartedAt?: number;
   runEndedAt?: number;
+  acceptance?: import("./tasks").Acceptance;
   status: "streaming" | "complete" | "error";
   error?: string;
 }
@@ -491,7 +492,11 @@ export function applyAguiEvent(msgs: LiveMessage[], ev: AguiEvent): LiveMessage[
       const base = endedAt ? closeOpenTimers(msgs, endedAt) : msgs;
       // Freeze the task timer at the run's real end (see stampRunTiming).
       const finished = finalizeAll(stampRunTiming(base, ev.metadata?.runEndedAt ?? null));
-      if (ev.outcome?.type !== "cancelled") return finished;
+      if (ev.outcome?.type !== "cancelled") {
+        const tail = finished.at(-1);
+        if (tail?.role !== "assistant" || !ev.metadata?.acceptance) return finished;
+        return [...finished.slice(0, -1), {...tail, acceptance: ev.metadata.acceptance}];
+      }
       const stopped = clearStaleApprovals(finished);
       const tail = stopped.at(-1);
       // Before the first token, finalizeAll drops the empty placeholder. Keep
@@ -1210,6 +1215,7 @@ export function toUiMessages(msgs: readonly LiveMessage[]): ChatMessage[] {
       id: m.id,
       role: "assistant",
       markdown: m.text || undefined,
+      acceptance: m.acceptance,
       sourceGroup: sourceGroups.get(m.id),
       execution,
       fileGroup: fileGroups.get(m.id),
@@ -1231,6 +1237,7 @@ export interface ThreadTodos {
   /** Id of the activity message carrying this list (panel reset key). */
   key: string;
   todos: TodoItem[];
+  outcome?: import("./tasks").Task["status"];
   /** True while the run that produced the list is still streaming. */
   streaming: boolean;
 }
@@ -1242,10 +1249,14 @@ export interface ThreadTodos {
  * Feeds the TaskPanel docked above the composer.
  */
 export function latestTodosInfo(msgs: readonly LiveMessage[]): ThreadTodos | null {
+  let outcome: ThreadTodos["outcome"];
   for (let i = msgs.length - 1; i >= 0; i--) {
     const m = msgs[i];
+    if (m.role === "user") outcome = undefined;
+    else if (m.status === "error") outcome = "failed";
+    else if (m.acceptance) outcome = m.acceptance.outcome;
     if (m.todos?.length) {
-      return {key: m.id, todos: m.todos, streaming: m.status === "streaming"};
+      return {key: m.id, todos: m.todos, outcome, streaming: m.status === "streaming"};
     }
   }
   return null;

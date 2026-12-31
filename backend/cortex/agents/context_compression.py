@@ -391,7 +391,7 @@ async def record_turn(user_id: str | None, thread_id: str | None, user_text: str
                       reasoning_started_at: int | None = None,
                       reasoning_ended_at: int | None = None,
                       reasoning_segments: list[dict] | None = None, *, replace=False,
-                      deliveries=None, message_id=None, question_number=1, used_tools=None,
+                      deliveries=None, message_id=None, question_number=1, used_tools=None, acceptance_result=None,
                       regenerate_before=None) -> None:
     if not user_id:
         return
@@ -402,7 +402,7 @@ async def record_turn(user_id: str | None, thread_id: str | None, user_text: str
         stores.record_conversation, user_id, thread_id, user_text, assistant_text,
         reasoning, reasoning_started_at, reasoning_ended_at,
         reasoning_segments=reasoning_segments, replace=replace,
-        deliveries=deliveries, message_id=message_id, question_number=question_number, used_tools=used_tools,
+        deliveries=deliveries, message_id=message_id, question_number=question_number, used_tools=used_tools, acceptance_result=acceptance_result,
         regenerate_before=regenerate_before,
     ))
     try:

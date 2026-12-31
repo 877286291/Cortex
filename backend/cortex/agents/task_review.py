@@ -9,6 +9,7 @@ from urllib.parse import urldefrag
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
+from .deliverable import needs_coverage
 from .requirements import OutputRequirements
 
 _URL = re.compile(r"""https?://(?:[^\s()<>"，。；！、【】]+|\([^()\s]*\))+""", re.I)
@@ -36,6 +37,8 @@ class TaskReview:
         self.check_answer = self.json_only or (not self.output.path and
                             bool(self.output.terms or self.output.max_chars))
         self.web = False
+        self.partial = False
+        self.needs_input = False
         self.sources = {}
         self.require_link = bool(re.search(r"引用原文|引用来源|注明来源|附(?:上)?(?:来源|链接)|给出来源|cite (?:the )?sources", request, re.I))
         self.lookup = None
@@ -45,10 +48,11 @@ class TaskReview:
         self.criteria = set(check.pending)
         self.issues = set()
         self.history = []
+        self.rounds = 0
+        self.drafts = set()
         self.semantic = (
             not check.pending and not self.json_only and not self.output.path and len(request) <= 6000
-            and bool(re.search(r"(?:验收标准|验收条件|逐项回答|以下要求|acceptance criteria)\s*[:：\n]", request, re.I)
-                     or len(re.findall(r"(?:^|\n)\s*(?:[-*]|\d{1,2}[.、)])\s*\S", request)) >= 2))
+            and needs_coverage(request))
         self.review_status = "unused"
         self.omissions = []
 
@@ -57,14 +61,22 @@ class TaskReview:
         return self.check_answer or self.web or self.semantic or self.lookup is not None
 
     def observe(self, name, content, error):
-        if name not in {"webSearch", "fetchWeb"}:
+        delivery = self.output.delivery
+        if delivery.enabled and not error and name in {"read", "analyze_table", "project_search", "fetchWeb"}:
+            remaining = 16000 - sum(map(len, delivery.evidence))
+            if remaining > 0:
+                delivery.evidence.append(content[:remaining])
+        if name not in {"webSearch", "fetchWeb", "askUserQuestion"}:
             return
-        self.web = True
+        self.web |= name != "askUserQuestion"
         if error:
             return
         try:
             data = json.loads(content)
         except (ValueError, TypeError, RecursionError):
+            return
+        if name == "askUserQuestion":
+            self.needs_input |= isinstance(data, dict) and data.get("answered") is False
             return
         for item in data if isinstance(data, list) else [data]:
             if not isinstance(item, dict) or item.get("ok") is False or item.get("error"):
@@ -142,9 +154,33 @@ class TaskReview:
         self.history.extend(sorted(problems))
         return "；".join(problems.values())
 
+    def can_revise(self, text, check, state, model):
+        return (self.rounds == 1 and text not in self.drafts and not check.rejected
+                and not check.failed_commands and not model.loop_stopped and not self.needs_input
+                and not state.get("continuation") and not state.get("empty_retry"))
+
     def report(self, check, retried):
         pending = set(check.pending) | self.issues
-        checked = self.criteria | pending
+        delivery = self.output.delivery
+        checked = set(self.criteria)
+        if delivery.checked:
+            checked.add("content")
+        if delivery.blocked:
+            pending.add("content")
+        if self.review_status in {"skipped", "unavailable"}:
+            pending.add("coverage")
+        if self.partial:
+            pending.add("researchCoverage")
+        if self.needs_input:
+            pending.add("input")
+        checked.update(pending)
+        outcome = "completed"
+        if self.needs_input:
+            outcome = "needs_input"
+        elif pending:
+            outcome = "partial" if self.partial or check.receipts["write"] or check.passed else "unverified"
         return {"status": "incomplete" if pending else ("checked" if checked else "not_applicable"),
-                "checks": sorted(checked), "pending": sorted(pending), "review": self.review_status,
-                "retried": retried, "corrections": self.history}
+                "outcome": outcome, "checks": sorted(checked), "pending": sorted(pending), "review": self.review_status,
+                "retried": retried or bool(delivery.retries),
+                "repairRounds": self.rounds + delivery.retries,
+                "corrections": self.history + ["content"] * len(delivery.rejections)}

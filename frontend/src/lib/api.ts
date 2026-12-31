@@ -1,6 +1,6 @@
 "use client";
 
-import type {TaskOptions, Usage} from "./tasks";
+import type {Acceptance, TaskOptions, Usage} from "./tasks";
 import {currentProject} from "./projects";
 
 /**
@@ -74,6 +74,7 @@ export type AguiEvent =
        *  "思考了 N 秒" timer with the real time on replay. Ignored when the
        *  timer is already closed. */
       metadata?: {
+        acceptance?: Acceptance;
         mastra?: {finishReason?: string};
         reasoningEndedAt?: number;
         /** Whole-run bounds (epoch ms) — the "耗时" indicator. */

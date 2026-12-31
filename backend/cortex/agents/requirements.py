@@ -8,6 +8,7 @@ from pathlib import PurePosixPath
 
 from .. import files, identity
 from . import parallel_files
+from .deliverable import Deliverable
 
 _KEY = r'[`"“「\']?([A-Za-z_][A-Za-z0-9_-]{0,63}|[\u4e00-\u9fff]{1,16}?)[`"”」\']?'
 _FIELDS = re.compile(
@@ -68,6 +69,7 @@ class OutputRequirements:
     """Share validation between chat and a single explicitly named output file."""
     def __init__(self, request, targets):
         self.check_links = None
+        self.delivery = Deliverable(request, targets)
         self.json = JsonFields(request)
         self.path = PurePosixPath(next(iter(targets))) if len(targets) == 1 else None
         self.rejected_new_file = ""

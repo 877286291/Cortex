@@ -175,6 +175,12 @@ def validate_output(path, body, *, writing=False):
     return body
 
 
+def deliverable(path):
+    rules = _current.get()
+    if rules and rules.requirements and rules.requirements.delivery.applies(path):
+        return rules.requirements.delivery
+
+
 def before_write(path):
     """Give a newly discovered directory a model round before its first edit."""
     rules = _current.get()

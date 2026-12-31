@@ -129,6 +129,8 @@ def _assistant_turn_frames(message_id: str, turn: dict, thread_id: str = "") -> 
             fin_md["runStartedAt"] = run_started
             fin_md["runEndedAt"] = ended
             fin_md["runDurationMs"] = max(0, ended - run_started)
+    if isinstance(turn.get("acceptance"), dict):
+        fin_md["acceptance"] = turn["acceptance"]
     if fin_md:
         fin["metadata"] = fin_md
     frames.append(fin)

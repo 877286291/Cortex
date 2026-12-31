@@ -16,6 +16,7 @@ import {
   TextShimmer,
   useAppLayout,
 } from "@heroui-pro/react";
+import {taskLabels} from "../lib/tasks";
 import {ExecutionTimeline} from "./execution-timeline";
 import {FileIcon as WorkspaceFileIcon} from "./workspace-tree/file-icon";
 import {Markdown} from "./chat-markdown";
@@ -438,6 +439,14 @@ function ThreadMessageInner({message, onRegenerate, onEdit, tight}: ThreadMessag
             <CortexMark className="text-accent size-6" />
             Cortex
             {runTiming}
+          </div>
+        )}
+        {message.acceptance && message.acceptance.status !== "not_applicable" && (
+          <div className="mb-2 text-xs font-medium">
+            <span className={message.acceptance.outcome === "completed" ? "text-muted" :
+              message.acceptance.outcome === "unverified" ? "text-danger" : "text-warning-soft-foreground"}>
+              {taskLabels[message.acceptance.outcome]}
+            </span>
           </div>
         )}
         {(reasoning || message.execution) && (

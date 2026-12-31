@@ -2,7 +2,14 @@ import type {IssueSource, TableSource} from "./connectors";
 
 export const taskLabels = {
   queued: "排队中", pausing: "暂停中", paused: "已暂停", running: "执行中", waiting: "待确认", completed: "已完成",
-  failed: "失败", interrupted: "已中断", cancelled: "已停止",
+  partial: "部分完成", needs_input: "待补充信息", unverified: "验收未通过",
+  failed: "执行失败", interrupted: "已中断", cancelled: "已停止",
+};
+
+export type Acceptance = {
+  status: "checked" | "incomplete" | "not_applicable";
+  outcome: "completed" | "partial" | "needs_input" | "unverified";
+  pending: string[];
 };
 
 export type Task = {

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import PurePosixPath
 
-from .. import files, identity
+from .. import approval, files, identity
 from ..source_errors import SourceError
 from ..tools.table import sources_unchanged
 from .calculation import _EQUALITY, _GROUP
@@ -19,6 +19,8 @@ _QUOTED = rf'[\x60@「"]?{_PATH}[\x60」"]?'
 _INPUT = re.compile(r"(?:读取|重读|分析|合并|汇总|\bread\b)\s*(?:文件)?\s*"
                     rf"({_QUOTED}(?:\s*(?:、|和|与|及|,|，|and\b)\s*{_QUOTED})*)", re.I)
 _SOURCE = re.compile(rf'(?:^|、|和|与|及|,|，|and\b)\s*[\x60@「"]?({_PATH})', re.I)
+_ALTERNATIVE = re.compile(
+    rf"(?:若|如果|如)\s*({_PATH})\s*(?:不存在|缺失|找不到|未找到)[，, ]*(?:则|就)?(?:改读|改为读取|改用|使用备份)\s*({_PATH})", re.I)
 _TABLE = re.compile(r"分组|筛选|过滤|只统计|仅统计|合计|求和|总额|平均值|最大值|最小值|按.{1,18}(?:汇总|求和|统计)|关联|透视|去重计数|group by|join\b", re.I)
 _GROUP_WITH_SOURCE = re.compile(
     rf"按\s*([\w-]+?)\s*对\s*({_QUOTED})\s*(?:汇总|合计|求和)\s*([\w-]+)", re.I)
@@ -48,6 +50,7 @@ class ExecutionPlan:
         self.allowed = {tool.name for tool in available}
         self.request = request
         self.inputs = set()
+        self.alternatives = {}
         self.calculation = calculation
         self.analysis = None
         self.connected = connected
@@ -62,6 +65,10 @@ class ExecutionPlan:
         inputs = {str(PurePosixPath(item[1])) for m in _INPUT.finditer(before_output)
                   if not re.search(r"(?:不要|禁止|无需|不|别|do not)\s*$", before_output[:m.start()], re.I)
                   for item in _SOURCE.finditer(m[1])}
+        if not calculation and not re.search(r"禁止|仅限|不许|只能|不要|不得", request):
+            for src, dst in _ALTERNATIVE.findall(before_output):
+                if src in inputs and src != dst and ".." not in PurePosixPath(dst).parts and not dst.startswith("/"):
+                    self.alternatives[src] = dst
         if calculation:
             inputs = {str(path) for path in calculation.sources}
         local = bool(re.search(r"\.(?:csv|xlsx|json)(?![a-z0-9])|Excel|工作表", before_output, re.I))
@@ -78,7 +85,7 @@ class ExecutionPlan:
             check.pending["analyze_table"] = "用 analyze_table 完成全表统计，不得用样本推算"
             check.carry.add("analyze_table")
             self._add("analyze_table", "按全表计算并核对筛选范围")
-        elif "read" in self.allowed and (calculation or check.pending or len(inputs) > 1):
+        elif "read" in self.allowed and (calculation or check.pending or self.alternatives or len(inputs) > 1):
             self.inputs = {s for s in inputs if s.lower().endswith((".csv", ".json", ".md", ".txt", ".py", ".js", ".ts"))}
             if len(self.inputs) > 8:
                 self.inputs.clear()
@@ -90,18 +97,41 @@ class ExecutionPlan:
         for action in ("read", "conversation_search", "write", "exec", "browser", "present_files", "userMemory"):
             if action not in check.pending or action not in self.allowed or action == "read" and self.steps:
                 continue
+            if action == "write" and len(check.targets.get("write", ())) == 1:
+                target = next(iter(check.targets["write"]))
+                if PurePosixPath(target).suffix.lower() in (".md", ".txt", ".markdown"):
+                    deps = tuple(range(len(self.steps)))
+                    for item in self.requirements():
+                        self._add("requirement", "核对 " + item, deps, target)
             deps = tuple(range(len(self.steps))) if action in ("write", "exec", "present_files") else ()
             targets = check.commands if action == "exec" else check.targets.get(action, set())
             for target in sorted(targets) or [""]:
                 label = _LABELS[action] + (" " + target if target else "")
                 self._add(action, label, deps, target)
 
+    def requirements(self):
+        items = re.findall(r"(?m)^[ \t]*(?:[-*]|\d{1,2}[.、)])[ \t]*(\S[^\n]*)", self.request)
+        return items if 2 <= len(items) <= 16 else []
+
+    def revise(self, path):
+        """Keep completed inputs and attach a new verification step only to this output."""
+        self.failure("content", "成品未通过验收", "保留已核对的输入，修正工具返回的问题，再提交成品。")
+        for step in self.steps:
+            if step.action == "write" and step.target == path:
+                if not any(self.steps[i].action == "recover_content" for i in step.after):
+                    inputs = tuple(i for i in step.after if self.steps[i].action != "requirement")
+                    step.after += (len(self.steps),)
+                    self._add("recover_content", "修正并复核 " + path, inputs, path)
+                step.done = False
+                step.obstacle = "待修正"
+                break
+
     def track_requirements(self):
         """Use the same numbered requirements as the answer reviewer, with no extra model call."""
         if self.steps or self.hidden:
             return
-        items = re.findall(r"(?m)^[ \t]*(?:[-*]|\d{1,2}[.、)])[ \t]*(\S[^\n]*)", self.request)
-        if 2 <= len(items) <= 16:
+        items = self.requirements()
+        if items:
             for item in items:
                 self._add("answer", item, target=item)
             self._add("review", "核对答复是否逐项覆盖", tuple(range(len(items))))
@@ -147,9 +177,13 @@ class ExecutionPlan:
         lines = ["本轮执行计划由系统跟踪，勿另建 todo。只做用户授权的操作。独立步骤可并行。"]
         for item in self.progress():
             if item["status"] != "done":
-                label = f'回答原文第 {item["id"]} 项' if item["action"] == "answer" else item["text"]
+                label = item["text"]
+                if item["action"] in {"requirement", "answer"}:
+                    label = f'按用户要求核对第 {item["id"]} 步的内容'
                 lines.append(f'{item["id"]}. {label} ' +
                              ("可执行" if item["status"] == "in_progress" else f'依赖 {item["after"]}'))
+        if any(s.action == "requirement" for s in self.steps):
+            lines.append("把用户列出的各项要求落实到指定文件，提交前逐一核对。不要自行添加事实、原因、金额周期或数值。")
         if self.require_table:
             if (group := _GROUP.search(self.request)) and "_" in group[2]:
                 lines.append("下划线是列名的一部分，汇总指标请使用 " + json.dumps("sum:" + group[2], ensure_ascii=False))
@@ -235,12 +269,14 @@ class ExecutionPlan:
             else:
                 self.failure("exec", "检查失败", "保留已完成工作，依据错误输出定位原因。只读检查后再决定如何修正，禁止盲目重放命令。", data.get("command"))
         for step in self.steps:
+            if step.action in {"recover_content", "requirement"} and name in {"write", "edit"}:
+                step.done |= not error and data.get("path") == step.target and not data.get("error")
             if step.action == "recover_read" and name == "read" and not error and "content" in data:
                 step.done |= step.target in (data.get("path"), data.get("resolvedFrom"))
             if step.action == "recover_analyze_table" and name == "analyze_table" and data.get("ok"):
                 step.done |= not self.inputs or data.get("source") in self.inputs
         for step in self.steps:
-            if step.action in {"answer", "review"} or step.action.startswith("recover_"):
+            if step.action in {"answer", "review", "requirement"} or step.action.startswith("recover_"):
                 continue
             if step.action == "read" and step.target:
                 step.done = step.target in self.check.read_paths
@@ -281,7 +317,22 @@ class ExecutionPlan:
                 except FileNotFoundError:
                     self.failure(name, "文件缺失", "核对路径；只有同名文件唯一且路径没有歧义时才继续。", path)
                     key = (name, path)
-                    if (key in self.attempted or "glob" not in self.allowed or not path
+                    backup = self.alternatives.get(path) if name == "read" and path in self.inputs else None
+                    if approval.requires_review(name) or key in self.attempted:
+                        raise
+                    if backup:
+                        self.attempted.add(key)
+                        if len(self.repairs) < 20:
+                            self.repairs[-1].update(alternative=backup)
+                        result = await tool.coroutine(**{**args, "path": backup})
+                        self.inputs.discard(path)
+                        self.inputs.add(backup)
+                        for step in self.steps:
+                            if step.action == "read" and step.target == path:
+                                step.target, step.label = backup, "读取备用资料 " + backup
+                        self.reads.add(backup)
+                        return {**result, "resolvedFrom": path}
+                    if ("glob" not in self.allowed or not path
                             or PurePosixPath(path).name != path or not re.fullmatch(r"[\w .-]+", path)
                             or self.calculation or args.get("join")
                             or not re.search(r"(?<![\w./-])" + re.escape(path) + r"(?![a-zA-Z0-9./-])", self.request, re.ASCII)

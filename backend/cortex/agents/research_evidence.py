@@ -137,7 +137,7 @@ def bind_evidence(data, pages):
             continue
         if against or disputed(claim, support):
             status = "证据冲突"
-        elif re.search(r"存在差异|口径差异|口径不同|表述不同|不等价|不等同|无法.{0,12}裁决", claim):
+        elif re.search(r"存在差异|口径差异|口径不同|表述不同|表述差异|不完全相同|不等价|不等同|无法.{0,12}裁决", claim):
             status = "口径差异"
         else:
             status = "交叉验证" if independent(support, pages) else "独立佐证不足"

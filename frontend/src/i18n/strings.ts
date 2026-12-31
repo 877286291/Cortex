@@ -70,7 +70,7 @@ export const chatStrings = {
     label: "生成的文件",
   },
   taskPanel: {
-    allDone: "全部任务已完成",
+    allDone: "清单步骤已完成",
     progress: (done: number, total: number) => `已完成 ${done}/${total}`,
     title: "任务列表",
   },

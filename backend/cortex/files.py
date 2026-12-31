@@ -221,7 +221,7 @@ def delivery_metadata(path: str, row: dict | None) -> dict:
     return result
 
 
-def edit_text_file(user_id, rel_path, old_string, new_string, replace_all=False, *, validate=None):
+def preview_edit(user_id, rel_path, old_string, new_string, replace_all):
     abs_path = resolve_in_workspace(user_id, rel_path)
     if not abs_path.is_file():
         raise FileNotFoundError("not found (not a file)")
@@ -239,6 +239,11 @@ def edit_text_file(user_id, rel_path, old_string, new_string, replace_all=False,
     if not replace_all and count > 1:
         raise ValueError(f"old_string appears {count} times; add surrounding context to make it unique, or set replace_all=true")
     nxt = text.replace(old_string, new_string) if replace_all else text.replace(old_string, new_string, 1)
+    return nxt, original, count
+
+
+def edit_text_file(user_id, rel_path, old_string, new_string, replace_all=False, *, validate=None):
+    nxt, original, count = preview_edit(user_id, rel_path, old_string, new_string, replace_all)
     if validate:
         validate(nxt)
     row = artifacts.write_with_id(user_id, rel_path, nxt.encode("utf8"), "edit", expected=original)
