@@ -1339,19 +1339,29 @@ def test_nickname_query_does_not_substitute_account_display_name(monkeypatch):
     assert "display-name" in build_prompt("我登录的账号叫什么？")
 
 
-@pytest.mark.parametrize("failed", [True, False])
-def test_readonly_reviewer_notes_do_not_certify_batch(monkeypatch, failed):
+@pytest.mark.parametrize("mode", ["read", "cross_check", "retry", "failed", "no_source", "unsafe"])
+def test_readonly_reviewer_notes_do_not_certify_batch(monkeypatch, mode):
     async def review(prompt, tools, instructions, *, evidence):
-        evidence.append(dict(tool="read", path=prompt, ok=not failed))
+        if mode != "read":
+            evidence.extend(dict(tool=name, ok=True) for name in ("glob", "grep", "project_search"))
+        if mode != "no_source":
+            evidence.append(dict(tool="read", path=prompt, ok=mode != "failed"))
+        if mode == "unsafe":
+            evidence.append(dict(tool="exec", ok=True))
         return f"{prompt} 第 2 行配送=3天，无法与外部数据核对"
 
     monkeypatch.setattr(delegate, "_run_agent", review)
     md = {}
+    rejected = [call("subtasks", tasks=[dict(task=path, role="reviewer", expected_files={path: "bad"})
+                                        for path in ("old.txt", "new.txt")])] if mode == "retry" else []
     reply, _ = invoke(monkeypatch, [
+        *rejected,
         call("subtasks", tasks=[dict(task=path, role="reviewer") for path in ("old.txt", "new.txt")]),
         AIMessage(content="全部完成")], "请用 subtasks 只读审阅 old.txt 和 new.txt", metadata=md)
     assert md["acceptance"]["status"] == "incomplete" and "全部完成" not in reply
-    if failed:
+    if mode == "retry":
+        assert "此前的委派" in reply
+    if mode not in {"read", "cross_check", "retry"}:
         assert "配送=3天" not in reply
     else:
         assert "尚未独立核验" in reply and "old.txt 第 2 行" in reply and "new.txt 第 2 行" in reply

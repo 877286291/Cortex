@@ -174,9 +174,13 @@ def reviewer_notes(data):
                 or not row["answer"].strip()):
             return ""
         evidence = row.get("evidence")
-        if (not isinstance(evidence, list) or not evidence
-                or not all(isinstance(e, dict) and e.get("ok") is True and e.get("tool") == "read"
-                           and e.get("path") for e in evidence)):
+        # Discovery and cross-checks can accompany the actual source read.
+        if (not isinstance(evidence, list)
+                or not all(isinstance(e, dict) and e.get("ok") is True
+                           and e.get("tool") in {"read", "glob", "grep", "project_search",
+                                                 "analyze_table", "calculator", "unit", "date"}
+                           for e in evidence)
+                or not any(e["tool"] == "read" and e.get("path") for e in evidence)):
             return ""
         parts.append(f"第 {index} 项\n\n" + "\n".join("    " + line for line in row["answer"].splitlines()))
     return "\n\n".join(parts)

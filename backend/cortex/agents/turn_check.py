@@ -287,7 +287,9 @@ class TurnCheck:
             issue = "子任务调用失败" if error else review_batch(data)
             if issue:
                 previous = self.pending.get("subtasks")
-                self.reviewer_notes = reviewer_notes(data) if self.read_only and not (previous or error) else ""
+                self.reviewer_notes = reviewer_notes(data) if self.read_only and not error else ""
+                if previous and self.reviewer_notes:
+                    self.reviewer_notes = f"此前的委派未通过核验（{previous}）。\n\n" + self.reviewer_notes
                 self.pending["subtasks"] = f"{previous}；{issue}" if previous else issue
                 return
             # A verified calculation can share a batch with a writer. Only count

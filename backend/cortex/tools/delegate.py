@@ -105,7 +105,8 @@ def readonly_delegation(tool):
                   for spec in tasks]
         return await _batch(scoped, offline=True)
     return tool.model_copy(update={"coroutine": invoke, "description":
-        "Run 2-5 independent read-only tasks. Only reviewer and analyst. No file outputs."})
+        "Run 2-5 independent read-only tasks. Only reviewer and analyst. Put source paths in task. "
+        "Omit expected_files entirely, it is only for writes."})
 
 
 def offline_delegation(tool):
